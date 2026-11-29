@@ -616,6 +616,11 @@ gather() {
         if [[ "$MODE" == (autosave|restore-tab|open) && ( "$tool" != codex || ${args[(Ie)app-server]} == 0 ) ]]; then
           foreground_sid="$sid"
           [[ "$tool" == codex && ${#sessions} -ne 1 ]] && foreground_sid=""
+          # A managed client can be reused by its mark; autosave still needs
+          # observed native identity because a client can switch threads.
+          if [[ "$tool" == codex && ${#sessions} == 1 && -z "$foreground_sid" && "$MODE" != autosave ]]; then
+            foreground_sid="${WINDOW_SESSION[${wid:-none}]:-}"
+          fi
           TAB_ROWS+=("${prefix}${foreground_sid}${suffix}")
         fi
         if [[ "$tool" == codex ]]; then
@@ -876,6 +881,31 @@ resume_cmd() {
   print -r -- "${(j: :)${(@q)RESUME_ARGS}}"
 }
 
+resume_window() {
+  local tool="$1" name="$2" dir="$3" sid="$4" group="$5" profile="$6" cmd wid mark="$4"
+  local -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=() keys=() command=()
+  resume_args "$tool" "$sid" "$group" "$profile"
+  if [[ "$tool" == claude ]]; then
+    if [[ "${RESUME_ARGS[1]}" == env ]]; then
+      keys=(CLAUDE_CONFIG_DIR)
+      WINDOW_ENV=(-e "${RESUME_ARGS[2]}")
+    fi
+    command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${keys[@]}" -- --resume "$sid")
+    cmd="exec ${(j: :)${(@q)command}}"
+    mark="claude:${sid}"
+  else
+    cmd="${(j: :)${(@q)RESUME_ARGS}}"
+    [[ -z "${CODEX_HOME:-}" ]] || WINDOW_ENV=(-e "CODEX_HOME=${CODEX_HOME}")
+  fi
+  wid="$(new_window "$name" "$dir" "$cmd")" || return 1
+  if ! tmux set-option -w -t "$wid" @flakelab_session "$mark" ||
+    [[ "$(tmux show-options -w -v -t "$wid" @flakelab_session 2>/dev/null)" != "$mark" ]]; then
+    print -ru2 -- "Error: window ${wid} resumed ${sid}, but tmux could not record its id"
+    return 1
+  fi
+  print -r -- "$wid"
+}
+
 # One resume line: the cd only where this box has the directory.
 resume_line() {
   local tool="$1" cwd="$2" sid="$3" note="${4:-}" group="${5:-}" profile="${6:-}" cmd
@@ -944,11 +974,7 @@ open_tabs() {
     [[ -d "$tab_cwd" ]] || tab_cwd="$HOME"
     if $use_tmux; then
       if [[ -z "$wid" ]]; then
-        wid="$(new_window "$(window_name "$tool" "$cwd")" "$tab_cwd" "$(resume_cmd "$tool" "$sid" "$group" "$profile")")" || { print -ru2 -- "tmux could not start a window for ${cwd} ${sid}"; continue }
-        # So a session brought back after a restart can be found and closed like a lane.
-        if [[ "$tool" == codex ]] && ! tmux set-option -w -t "$wid" @flakelab_session "$sid" >/dev/null 2>&1; then
-          print -ru2 -- "note: window ${wid} could not be marked with session ${sid}: the table and --close will not know it"
-        fi
+        wid="$(resume_window "$tool" "$(window_name "$tool" "$cwd")" "$tab_cwd" "$sid" "$group" "$profile")" || continue
       fi
       view="$(new_view "$wid")" || { print -ru2 -- "tmux could not open a view on ${wid}"; continue }
       shown[$wid]=1
@@ -1199,7 +1225,7 @@ claude_pane() {
     startcmd="${startcmd#\"}"
     # A flakelab update gives this script a new Nix store path while an older
     # lane stays on the generation in which it started.
-    [[ "$startcmd" == "exec python3 "("${(q)SCRIPT_DIR}"|/nix/store/[0-9a-z](#c32)-scripts)"/lib/claude_lane.py launch "([A-Za-z0-9_]##" ")#"-- --session-id ${sid} "* ]] || { pane=""; state=unknown; return 0 }
+    [[ "$startcmd" == "exec python3 "("${(q)SCRIPT_DIR}"|/nix/store/[0-9a-z](#c32)-scripts)"/lib/claude_lane.py launch "([A-Za-z0-9_]##" ")#"-- --"(session-id|resume)" ${sid}"(|" "*|\") ]] || { pane=""; state=unknown; return 0 }
     [[ "$in_mode" == 0 ]] || { state=blocked; return 0 }
     if [[ "$dead" == 1 ]]; then state=exited; else state=starting; fi
     return 0
@@ -1345,7 +1371,7 @@ kill_lane() {
   want="$(tool_command codex resume "$sid")"
   fmt="#{&&:#{==:#{session_name},${TMUX_SESSION}},#{&&:#{==:#{window_panes},1},#{&&:#{==:#{@flakelab_session},${sid}},#{||:#{==:#{pane_start_command},${want}},#{==:#{pane_start_command},\"${want}\"}}}}}"
   lane_in_time || return 1
-  tmux if-shell -F -t "$wid" "$fmt" "kill-window -t ${wid}" >/dev/null 2>&1 || return 1
+  tmux if-shell -F -t "${TMUX_SESSION}:${wid}" "$fmt" "kill-window -t ${wid}" >/dev/null 2>&1 || return 1
   lane_absent "$wid"
 }
 
@@ -1623,8 +1649,7 @@ restore_tab_foreground() {
   [[ ! -d "$dir" ]] || cd -- "$dir" || return 1
   resume_args "$tool" "$sid" "$group" "$profile"
   if jq -e '.tmux' <<<"$plan" >/dev/null && have_tmux; then
-    wid="$(new_window "$(window_name "$tool" "$PWD")" "$PWD" "$(resume_cmd "$tool" "$sid" "$group" "$profile")")" || return 1
-    if [[ "$tool" == codex ]]; then tmux set-option -w -t "$wid" @flakelab_session "$sid" || return 1; fi
+    wid="$(resume_window "$tool" "$(window_name "$tool" "$PWD")" "$PWD" "$sid" "$group" "$profile")" || return 1
     attach_window "$wid"
   elif [[ "$tool" == codex ]]; then
     tab_state codex "${RESUME_ARGS[@]:1}"

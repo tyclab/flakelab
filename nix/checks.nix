@@ -185,7 +185,7 @@ in
   flakelab-cli = suiteCheckWith [ pkgs.python3 ] "flakelab-cli";
   claude-start = suiteCheckWith [ pkgs.python3 ] "claude-start";
   # One block of cases runs lib/codex_threads.py against its stand-in server.
-  claude-sessions = suiteCheckWith [ pkgs.python3 ] "claude-sessions";
+  claude-sessions = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "claude-sessions";
   claude-wake-parked = suiteCheckWith [ pkgs.jq pkgs.gawk ] "claude-wake-parked";
   codex-threads = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "codex-threads";
   notify = suiteCheck "notify";

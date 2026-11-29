@@ -274,6 +274,27 @@ excludes "a store missing from status gets no wake" "$SENT" "-t %21 "
 excludes "a direct Claude pane with an unknown store also waits" "$SENT" "-t %24 "
 excludes "and no Fable message is sent" "$SENT" "Fable login"
 
+print -r -- "a native session follows its tycswap login link"
+export HOME="${BASE}/home"
+mkdir -p "${BASE}/links" "${HOME}/.claude" "$FDIR"
+ln -s "$HOME/.claude" "${BASE}/links/session"
+proc 3100 "$CV" "" "CLAUDE_SECURESTORAGE_CONFIG_DIR=${BASE}/links/session"
+screen 31 "❯ " "${PARKED[@]}"
+print -r -- "%31 0 claude 3100" > "${PANES}/list"
+status2 4 88 50 on 3 95 20 100
+: > "$TMUX_LOG"
+run
+contains "a link to the default login uses its available account" "$SENT" "send-keys -t %31 -l ${SMSG}"
+ln -sfn "$FDIR" "${BASE}/links/session"
+status2 95 88 100 on 3 10 20 30
+: > "$TMUX_LOG"
+run
+contains "the same session moved to Fable uses that store's account" "$SENT" "send-keys -t %31 -l ${FMSG}"
+ln -sfn "${BASE}/unknown-store" "${BASE}/links/session"
+: > "$TMUX_LOG"
+run
+check "an unresolved or unknown link gets no unrelated account's room" "$SENT" ""
+
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"
 (( FAIL == 0 ))

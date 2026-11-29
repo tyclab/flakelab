@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -14,6 +15,7 @@ def last_turn(path):
     with path.open("rb") as stream:
         offset = stream.seek(0, 2)
         partial = b""
+        compact_output = False
         while offset:
             size = min(offset, 65536)
             offset -= size
@@ -29,8 +31,25 @@ def last_turn(path):
                     return "unknown"
                 if not isinstance(event, dict):
                     return "unknown"
+                message = event.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                local_command = event.get("type") == "user" and event.get("rowSource") == "local"
+                if compact_output:
+                    # Native /compact writes command output as a user record.
+                    # Only its adjacent command confirms that work has ended.
+                    if local_command and isinstance(content, str) and re.fullmatch(
+                        r"<command-name>/compact</command-name>\s*"
+                        r"<command-message>compact</command-message>\s*"
+                        r"<command-args>.*</command-args>", content, re.DOTALL,
+                    ):
+                        return "idle"
+                    return "working"
+                if local_command and isinstance(content, str) and re.sub(
+                    r"\x1b\[[0-9;]*m", "", content,
+                ) == "<local-command-stdout>Compacted </local-command-stdout>":
+                    compact_output = True
+                    continue
                 if event.get("type") == "assistant":
-                    message = event.get("message")
                     reason = message.get("stop_reason") if isinstance(message, dict) else None
                     if event.get("isApiErrorMessage") or reason in (
                         "refusal", "max_tokens", "model_context_window_exceeded",
@@ -40,8 +59,13 @@ def last_turn(path):
                         return "idle"
                     return "working"
                 if event.get("type") == "user" and not event.get("isMeta"):
+                    if (event.get("rowSource") == "harness" and event.get("interruptedMessageId")
+                            and isinstance(message, dict) and message.get("content") == [
+                                {"type": "text", "text": "[Request interrupted by user]"},
+                            ]):
+                        return "idle"
                     return "working"
-    return "starting"
+    return "working" if compact_output else "starting"
 
 
 # Pass provider inputs from this client only. Cloud credentials can have a

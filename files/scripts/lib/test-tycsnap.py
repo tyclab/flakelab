@@ -5,6 +5,7 @@ import importlib.util
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -265,6 +266,8 @@ case "$1" in
   -V|has-session|set-hook|select-window|list-panes|list-sessions) exit 0;;
   new-window) echo '@7';;
   new-session) exit 0;;
+  set-option) printf '%s\\n' "$6" > "$HOME/window-mark";;
+  show-options) cat "$HOME/window-mark";;
   attach-session) printf '%s\\n' "$3" > "$HOME/attached";;
   display-message)
     case "$5" in
@@ -289,6 +292,42 @@ esac
         self.assertEqual(sum(line.startswith("new-window ") for line in log), 1)
         self.assertEqual(sum(line.startswith("attach-session ") for line in log), 2)
         self.assertFalse((self.home / "claude-args").exists())
+        self.assertEqual((self.home / "window-mark").read_text().strip(), "claude:" + SID)
+        self.boot.write_text("bbbbbbbbbbbb")
+        self.state("enter", pid="20")
+        self.cli("--restore-tab", pid="20")
+        resumed = [line for line in (self.home / "tmux-log").read_text().splitlines() if line.startswith("new-window ")]
+        self.assertEqual(len(resumed), 2)
+        for command in resumed:
+            self.assertTrue(command.endswith("/lib/claude_lane.py launch -- --resume " + SID), command)
+
+    def test_close_resolves_a_grouped_window_in_its_owner_session(self):
+        native = os.environ.get("FLAKELAB_TEST_TMUX") or shutil.which("tmux")
+        self.assertTrue(native, "the grouped close regression needs tmux")
+        sock = str(self.home / "tmux.sock")
+        self.stub("tmux", f'exec {shlex.quote(native)} -S {shlex.quote(sock)} "$@"')
+        self.stub("codex", "exec sleep 60")
+        answer = json.dumps(dict(session=SID, finished=True, state="idle", reasons=[], cwd=self.cwd))
+        self.stub("codex-helper", f"printf '%s\\n' {shlex.quote(answer)}")
+        self.env["FLAKELAB_CODEX_THREADS"] = str(self.bin / "codex-helper")
+
+        def tmux(*args):
+            return subprocess.run([str(self.bin / "tmux"), *args], env=self.env,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+
+        self.addCleanup(lambda: subprocess.run([str(self.bin / "tmux"), "kill-server"], env=self.env,
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        wid = tmux("-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{window_id}",
+                   "-s", "agents", "-c", self.cwd, "codex resume " + SID)
+        tmux("set-option", "-w", "-t", "agents:" + wid, "@flakelab_session", SID)
+        tmux("new-window", "-d", "-t", "agents", "sleep 60")
+        tmux("new-session", "-d", "-t", "agents", "-s", "agents-view")
+        server = tmux("display-message", "-p", "-t", "agents-view", "#{pid}")
+        group = tmux("display-message", "-p", "-t", "agents-view", "#{session_id}").removeprefix("$")
+        self.env["TMUX"] = f"{sock},{server},{group}"
+        self.assertEqual(tmux("display-message", "-p", "-t", wid, "#{session_name}"), "agents-view")
+        self.cli("--close", SID)
+        self.assertNotIn(wid, tmux("list-windows", "-a", "-F", "#{window_id}").splitlines())
 
     def test_mistaken_tab_close_this_boot(self):
         self.state("enter")
