@@ -1089,7 +1089,7 @@ check "tag still resolves to the detached commit" "$(git -C "${R}" rev-parse sav
 git -C "${R}" worktree add -q --detach "${WT}" main
 mkdir "${BASE}/retire-git"
 cat > "${BASE}/retire-git/git" <<'EOF'
-#!/usr/bin/env bash
+#!/usr/bin/env zsh
 if [[ "$*" == *" status --porcelain --untracked-files=all" && ! -e "$RETIRE_RACE_MARK" ]]; then
   "$REAL_GIT" "$@" || exit
   touch "$RETIRE_RACE_MARK"
@@ -1101,6 +1101,7 @@ exec "$REAL_GIT" "$@"
 EOF
 chmod +x "${BASE}/retire-git/git"
 OUT="$(REAL_GIT="$(command -v git)" RETIRE_RACE_MARK="${BASE}/retire-race" RETIRE_RACE_WT="${WT}" PATH="${BASE}/retire-git:${PATH}" zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+[[ -f "${BASE}/retire-race" ]] && ok "the concurrent change fixture ran" || bad "the concurrent change fixture ran"
 check "a concurrent HEAD change refuses retirement" "${RC}" "2"
 check "the eligibility recheck names the changed HEAD" "$(print -r -- "${OUT}" | jq -r '.repos[0].worktrees[0].blocker')" "checkout HEAD changed since eligibility check"
 check "the concurrent commit and its checkout survive" "$(git -C "${WT}" rev-parse HEAD)" "$(git -C "${R}" rev-parse concurrent-tip)"
