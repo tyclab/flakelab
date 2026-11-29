@@ -1,0 +1,6 @@
+#!/usr/bin/env zsh
+# Mutable Herdr settings merge; no core, app or user configuration is touched.
+set -euo pipefail
+SCRIPT_DIR=${0:A:h}
+python3 "${SCRIPT_DIR}/lib/test_herdr_config.py"
+exec python3 "${SCRIPT_DIR}/lib/test_herdr_start.py"

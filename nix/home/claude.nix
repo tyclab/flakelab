@@ -215,19 +215,32 @@ let
   # pinned shell repeats on every reading. The subshell gives up the statusline's stdout, or
   # Claude Code would wait for the tick before it draws the line. `start --check` prints one line
   # first when the session runs on the other store than its model's (tycswap DESIGN A108).
+  # Native statusline callbacks carry current model/effort even before the first
+  # prompt and after a session-only selection change. Keep only that small record
+  # for Herdr recovery; last assistant metadata may already be out of date.
   claudeStatuslineObserve = pkgs.writeShellScript "flakelab-claude-statusline" ''
     input=$(cat)
-    (
-      events=$(printf '%s' "$input" | ${lib.getExe pkgs.tycswap} auto --observe --json 2>/dev/null |
-        ${pkgs.gnugrep}/bin/grep -v -E '"event":"(poll|no-switch|all-exhausted)"')
-      [ -n "$events" ] && printf '%s\n' "$events" | ${pkgs.systemd}/bin/systemd-cat -t flakelab-tycswap-observe
-    ) >/dev/null 2>&1 &
-    printf '%s' "$input" | ${lib.getExe pkgs.tycswap} start --check 2>/dev/null
+    ${lib.optionalString (cfg.sessionsBackend == "herdr") ''
+      printf '%s' "$input" | ${lib.getExe pkgs.python3} ${../../files/scripts/lib/claude_selection.py}
+    ''}
+    ${lib.optionalString tycswapHook ''
+      (
+        events=$(printf '%s' "$input" | ${lib.getExe pkgs.tycswap} auto --observe --json 2>/dev/null |
+          ${pkgs.gnugrep}/bin/grep -v -E '"event":"(poll|no-switch|all-exhausted)"')
+        [ -n "$events" ] && printf '%s\n' "$events" | ${pkgs.systemd}/bin/systemd-cat -t flakelab-tycswap-observe
+      ) >/dev/null 2>&1 &
+      printf '%s' "$input" | ${lib.getExe pkgs.tycswap} start --check 2>/dev/null
+    ''}
     printf '%s' "$input" | ${claudeStatuslinePlugin}
   '';
   claudeStatuslineArg = lib.optionalString (statuslineMarketplace != null) (
     "--arg statusline "
-    + lib.escapeShellArg (if tycswapHook then "${claudeStatuslineObserve}" else claudeStatuslinePlugin)
+    + lib.escapeShellArg (
+      if tycswapHook || cfg.sessionsBackend == "herdr" then
+        "${claudeStatuslineObserve}"
+      else
+        claudeStatuslinePlugin
+    )
   );
   claudeStatuslineOurs = ''((.statusLine.command // "") | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$|/statusbar/\\*/ \\| sort -V \\| tail -1\\)statusline-command\\.sh\"$"))'';
   claudeStatuslineJq =

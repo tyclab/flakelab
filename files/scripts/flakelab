@@ -107,7 +107,7 @@ _desc=(
   doctor          'diagnose this distro and print what to run next'
   backup          'back up home-dir data to the backup root (--restore to read it back)'
   tycsnap         'restore this Windows Terminal pane from its saved session or shell'
-  sessions        'the running agent sessions; --start/--attach host one in tmux, --save before a restart, --open after'
+  sessions        'running agents in the configured tmux or Herdr host; --start, --attach, --save and --open'
   notify          'a push (ntfy, a JSON webhook) when a session waits on you; the Claude and Codex hooks call it'
   web             'the dashboard in a browser: the tycswap logins, sessions, switch and start; token-protected'
   mcp             'MCP accounts shared by Claude and Codex: connect, login, status, import-codex'

@@ -178,6 +178,7 @@ rec {
   # python3 runs lib/codex_threads.py (Codex lanes, the table's STATE) and git
   # tells it a lane folder's repository root, which Codex keys trust by.
   claude-sessions = pkgs.writeShellScriptBin "claude-sessions" ''
+    export FLAKELAB_SESSIONS_BACKEND=${lib.escapeShellArg cfg.sessionsBackend}
     ${lib.optionalString (cfg.stateRoot != null) ''
       export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}
     ''}
@@ -190,16 +191,22 @@ rec {
         pkgs.gawk
         pkgs.jq
         pkgs.tmux
-        pkgs.python3
+        (pkgs.python3.withPackages (ps: [ ps.pyte ]))
         pkgs.git
       ]
-    }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}:$HOME/.local/bin:$PATH
+    }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}${
+      lib.optionalString (cfg.sessionsBackend == "herdr") ":${pkgs.herdr-core}/bin"
+    }:$HOME/.local/bin:$PATH
     exec ${zsh} ${s}/claude-sessions "$@"
   '';
 
   # After an auto-switch tick: tells Claude sessions parked on a usage-limit banner
   # to go on once the live account of their store has room for the limit they hit.
   claude-wake-parked = pkgs.writeShellScriptBin "claude-wake-parked" ''
+    export FLAKELAB_SESSIONS_BACKEND=${lib.escapeShellArg cfg.sessionsBackend}
+    ${lib.optionalString (cfg.stateRoot != null) ''
+      export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}
+    ''}
     export PATH=${
       bin [
         pkgs.zsh
@@ -208,6 +215,7 @@ rec {
         pkgs.gawk
         pkgs.jq
         pkgs.tmux
+        (pkgs.python3.withPackages (ps: [ ps.pyte ]))
       ]
     }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}:$PATH
     exec ${zsh} ${s}/claude-wake-parked "$@"

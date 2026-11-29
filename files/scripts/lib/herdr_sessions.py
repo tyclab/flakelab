@@ -1,0 +1,1007 @@
+#!/usr/bin/env python3
+"""Native agent conversations in Herdr; recovery never submits a turn."""
+
+import argparse
+from contextlib import contextmanager, nullcontext
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+import uuid
+
+import codex_threads as codex
+import herdr_launch_hold as admission
+import herdr_recovery as recovery
+from herdr_core import Core, Refusal, RpcError
+
+LIB = Path(__file__).resolve().parent
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+TITLE = re.compile(r"([0-9a-f-]{36}|[0-9a-f-]{29}\.\.\.)")
+
+
+def machine_id():
+    path = Path(os.environ.get("FLAKELAB_MACHINE_ID_FILE", "/etc/machine-id"))
+    value = path.read_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise Refusal("Cannot establish this machine's identity")
+    return value
+
+
+def state_path():
+    if os.environ.get("FLAKELAB_HERDR_STATE"):
+        return Path(os.environ["FLAKELAB_HERDR_STATE"]).absolute()
+    root = os.environ.get("FLAKELAB_STATE_ROOT")
+    base = Path(root) / "claude/sessions" if root else Path.home() / ".local/state/flakelab/sessions"
+    return base / "herdr" / (machine_id() + ".json")
+
+
+class Store:
+    def __init__(self, path=None):
+        self.path = path or state_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def read(self):
+        if not self.path.exists():
+            return {"version": 1, "machine": machine_id(), "sessions": {}}
+        value = json.loads(self.path.read_text())
+        if value.get("version") != 1 or value.get("machine") != machine_id():
+            raise Refusal("The Herdr session save belongs to another machine or format")
+        return value
+
+    @contextmanager
+    def edit(self):
+        with self.path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            value = self.read()
+            yield value["sessions"]
+            temporary = self.path.with_suffix(".new")
+            with temporary.open("w") as stream:
+                os.chmod(temporary, 0o600)
+                json.dump(value, stream, indent=2)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(self.path)
+            descriptor = os.open(self.path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+    def put(self, record):
+        with self.edit() as rows:
+            rows[record["key"]] = record
+
+    def update(self, key, **changes):
+        with self.edit() as rows:
+            rows[key].update(changes)
+            return dict(rows[key])
+
+    def identity(self, key, metadata):
+        metadata = {k: v for k, v in metadata.items() if v is not None or k == "effort"}
+        sid = metadata.get("session")
+        if not UUID.fullmatch(sid or ""):
+            raise Refusal("Native identity observation has no exact conversation ID")
+        with self.edit() as rows:
+            row = rows[key]
+            if not row["open"]:
+                raise Refusal("The conversation was closed while its title changed")
+            row.pop("identity_error", None)
+            old = row.get("session")
+            for other in rows.values():
+                if other.get("binding_key") == key and (sid == old or other.get("session") != sid):
+                    other["terminal"] = None
+            if old == sid or old is None:
+                row.update(metadata)
+                row.pop("current_session", None)
+                row.pop("family_detached", None)
+                return
+            if open_descendants(rows, key) or row.get("current_session"):
+                row["current_session"] = sid
+                other_key = str(uuid.uuid5(uuid.NAMESPACE_URL, key + ":" + sid))
+                existing = rows.get(other_key)
+                if existing:
+                    if existing["open"] and existing.get("binding_key") == key:
+                        existing.update(metadata, terminal=row["terminal"])
+                    elif not existing["open"]:
+                        row["identity_error"] = f"Conversation {sid} was closed; observing its title does not reopen it"
+                else:
+                    rows[other_key] = {**row, **metadata, "key": other_key, "binding_key": key,
+                                       "parent": None, "parent_key": None, "phase": "displaced",
+                                       "name": row["name"] + "-" + sid[:8], "core_name": "displaced-" + other_key[:8]}
+                    for field in ("current_session", "initial_prompt", "identity_error", "family_detached"):
+                        rows[other_key].pop(field, None)
+            else:
+                old_key = str(uuid.uuid5(uuid.NAMESPACE_URL, key + ":" + old))
+                rows[old_key] = {**row, "key": old_key, "open": False, "phase": "replaced", "terminal": None}
+                row.update(metadata)
+
+    def exited(self, key, exit_code=None):
+        """Close the displayed conversation; preserve an old lead's ancestry."""
+        with self.edit() as rows:
+            row = rows[key]
+            current = row.get("current_session")
+            if current:
+                for other in rows.values():
+                    if other.get("binding_key") == key and other.get("session") == current:
+                        other.update(open=False, phase="closed", terminal=None, exit_code=exit_code)
+                row.update(phase="family_detached", family_detached=True)
+            else:
+                row.update(open=False, phase="closed", exit_code=exit_code)
+
+    def family_notice(self, row):
+        rows = self.read()["sessions"]
+        owner = rows.get(row.get("parent_key")) if row.get("parent_key") else rows.get(row["key"])
+        if owner and owner.get("current_session"):
+            if owner.get("family_detached"):
+                return (f"Terminal {owner['terminal']} finished while showing conversation {owner['current_session']}. "
+                        f"Conversation {owner['session']} remains saved and owns these workers. "
+                        "Herdr cannot attach them to a new lead terminal without reparenting.")
+            return (f"Terminal {owner['terminal']} runs conversation {owner['current_session']}; "
+                    f"these workers belong to conversation {owner['session']}. "
+                    "Resume the original conversation in that terminal to reunite them.")
+        return None
+
+    def find(self, target, *, open_only=False):
+        saved = self.read()["sessions"]
+        if target in saved and (not open_only or saved[target]["open"]):
+            return saved[target]
+        rows = [row for row in saved.values()
+                if (not open_only or row["open"]) and target in
+                (row["key"], row.get("session"), row.get("terminal"), row.get("name"))]
+        active = [row for row in rows if row["open"]]
+        if active:
+            rows = active
+        if len(rows) != 1:
+            raise Refusal(f"Expected one saved Herdr agent for {target}; found {len(rows)}")
+        return rows[0]
+
+    @contextmanager
+    def lease(self, key):
+        with self.path.with_name(self.path.stem + "." + key + ".lease").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refusal("This conversation already has a running launcher; not resumed twice") from None
+            yield
+
+
+def open_descendants(rows, key):
+    found, pending, visited = [], [key], set()
+    while pending:
+        parent = pending.pop()
+        if parent in visited:
+            continue
+        visited.add(parent)
+        for row in rows.values():
+            if row.get("parent_key") == parent:
+                pending.append(row["key"])
+                if row["open"]:
+                    found.append(row)
+    return found
+
+
+def for_record(row):
+    return Core(row["socket"], expected=row["core"])
+
+
+def terminal(core, row):
+    if not row.get("terminal"):
+        raise Refusal("This saved conversation has no live terminal")
+    value = core.call("terminal.get", {"terminal": row["terminal"]})
+    if value.get("labels", {}).get("flakelab.record") != row.get("binding_key", row["key"]):
+        raise Refusal("Terminal binding changed; refusing a different conversation")
+    return value
+
+
+def parent_record(store, explicit=None):
+    target = explicit or os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if target:
+        try:
+            return store.find(target, open_only=True)
+        except Refusal:
+            if explicit:
+                raise
+            if any(target in (row.get("session"), row["key"]) for row in store.read()["sessions"].values()):
+                raise Refusal(f"Saved parent conversation {target} is closed or ambiguous; no worker was started") from None
+    tid = os.environ.get("HC_TERMINAL_ID")
+    if tid:
+        matches = [row for row in store.read()["sessions"].values()
+                   if row["open"] and row.get("terminal") == tid
+                   and row.get("socket") == os.environ.get("HC_TERMINAL_SOCKET")]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise Refusal("Ambiguous parent terminal")
+    return None
+
+
+def layout(core, row):
+    if row.get("parent"):
+        return
+    # Only the owned lead tab is merged. Workers stay in the native Agents tree.
+    while True:
+        doc = core.call("doc.get", {"name": "herdr-app"})
+        value = doc["value"] or {}
+        spaces = value.setdefault("spaces", [])
+        space = next((item for item in spaces if item["id"] == "flakelab-agents"), None)
+        if space is None:
+            space = {"id": "flakelab-agents", "name": "Agents", "tabs": []}
+            spaces.append(space)
+        tab_id = "lead-" + row["key"]
+        tabs = space.setdefault("tabs", [])
+        if not any(tab["id"] == tab_id for tab in tabs):
+            tabs.append({"id": tab_id, "name": row["name"], "root": {
+                "id": "root-" + row["key"], "type": "row", "children": [{
+                    "id": "pane-" + row["key"], "type": "block", "content": {"terminal": row["terminal"]}}]}})
+        try:
+            core.call("doc.set", {"name": "herdr-app", "version": doc["version"], "value": value})
+            return
+        except RpcError as error:
+            if error.kind != "conflict":
+                raise
+
+
+def prompt_of(args):
+    if args.prompt_file:
+        return Path(args.prompt_file).read_text()
+    return args.prompt or ""
+
+
+def start(args, store, here=False):
+    with recovery.creation_lock(store):
+        row = create(args, store, here)
+    if here:
+        return supervised_launch(store, row["key"], initial=True)
+    return row
+
+
+def create(args, store, here=False):
+    if args.tool not in ("claude", "codex"):
+        raise Refusal("Choose claude or codex")
+    cwd = str(Path(args.directory or os.getcwd()).resolve())
+    if not Path(cwd).is_dir():
+        raise Refusal(f"No such directory: {cwd}")
+    prompt = prompt_of(args)
+    if args.tool == "codex":
+        ensure_codex()
+    parent = parent_record(store, args.parent)
+    if parent and (parent.get("current_session") or parent.get("binding_key")):
+        raise Refusal("The lead terminal changed conversation while workers live; start the new lead in its own terminal")
+    with (for_record(parent) if parent else Core()) as core:
+        if here:
+            tid = os.environ.get("HC_TERMINAL_ID")
+            if not tid or os.environ.get("HC_TERMINAL_SOCKET") != core.socket:
+                raise Refusal("--here must run in this Herdr core's terminal")
+            existing = core.call("terminal.get", {"terminal": tid})
+            if existing.get("labels", {}).get("flakelab.record"):
+                raise Refusal("This terminal already has a managed conversation")
+            if not parent and existing.get("parent"):
+                parent_info = core.call("terminal.get", {"terminal": existing["parent"]})
+                parent_key = parent_info.get("labels", {}).get("flakelab.record")
+                if not parent_key:
+                    raise Refusal("This Herdr parent has no managed conversation identity")
+                parent = store.find(parent_key, open_only=True)
+                if (parent.get("core") != core.id or parent.get("socket") != core.socket
+                        or parent.get("terminal") != existing["parent"] or parent.get("binding_key")
+                        or parent.get("current_session") or not UUID.fullmatch(parent.get("session") or "")):
+                    raise Refusal("The Herdr parent does not have one matching saved native conversation")
+                inspect(parent, core)  # Verify the actual native ID, not just its saved label.
+            if existing.get("parent") != (parent["terminal"] if parent else None):
+                raise Refusal("This terminal already has a different Herdr parent; adoption cannot reparent it")
+        if parent and terminal(core, parent)["state"] != "live":
+            raise Refusal("The selected parent is no longer live")
+        if parent:
+            # Native /resume can precede the observer callback. Never bind a
+            # new worker to a stale conversation during that interval.
+            inspect(parent, core)
+        key = str(uuid.uuid4())
+        row = {"key": key, "session": str(uuid.uuid4()) if args.tool == "claude" else None,
+               "tool": args.tool, "model": args.model, "effort": args.effort,
+               "cwd": cwd, "name": args.name or args.tool + "-" + key[:8],
+               "parent": parent["session"] if parent else None, "parent_key": parent["key"] if parent else None,
+               "core": core.id, "socket": core.socket, "terminal": None, "open": True,
+               "phase": "creating", "created": time.time()}
+        row["core_name"] = row["name"] if re.fullmatch(r"[a-z0-9_.-]{1,32}", row["name"]) else args.tool + "-" + key[:8]
+        live = core.call("terminal.list", {})["terminals"]
+        if any(item.get("name") == row["core_name"] for item in live):
+            raise Refusal("A live Herdr terminal already has this name")
+        store.put(row)
+        if args.tool == "codex" and prompt.strip():
+            command = [sys.executable, str(LIB / "codex_threads.py"), "start", "--cwd", cwd,
+                       "--name", row["name"]]
+            for flag in ("model", "effort"):
+                if getattr(args, flag):
+                    command += ["--" + flag, getattr(args, flag)]
+            if args.trust:
+                command.append("--trust")
+            result = subprocess.run(command, input=prompt, text=True, capture_output=True)
+            if result.returncode:
+                store.update(key, phase="uncertain", error=result.stderr.strip())
+                raise Refusal(result.stderr.strip())
+            row.update(json.loads(result.stdout))
+            row["phase"] = "created"
+            store.put(row)
+        elif args.tool == "claude":
+            # The brief is consumed once, before native exec, and never read by recovery.
+            row["initial_prompt"] = prompt
+            row["phase"] = "created"
+            store.put(row)
+        else:
+            row["phase"] = "created"
+            store.put(row)
+        labels = {"flakelab.record": key, "flakelab.session": row["session"] or "", "flakelab.tool": row["tool"]}
+        if not parent:
+            labels.update({"herdr.space": "flakelab-agents", "herdr.tab": "lead-" + key})
+        if here:
+            core.call("terminal.label", {"terminal": tid, "labels": labels})
+            core.call("terminal.keep", {"terminal": tid, "keep": True})
+        else:
+            result = core.call("terminal.run", {
+                "argv": [sys.executable, str(LIB / "herdr_sessions.py"), "--launch", key],
+                "cwd": cwd, "name": row["core_name"], "parent": parent["terminal"] if parent else None,
+                "no_parent": not bool(parent), "no_notify": True, "outlive_parent": True, "keep": True,
+                "labels": labels, "env": {"FLAKELAB_HERDR_STATE": str(store.path), "FLAKELAB_HERDR_RECORD": key},
+            })
+            tid = result["terminal"]["address"] if "terminal" in result else result["address"]
+        row = store.update(key, terminal=tid)
+        layout(core, row)
+    return row
+
+
+def native_argv(row, prompt=None, new=False):
+    if row["tool"] == "codex":
+        import herdr_codex
+        if not row.get("session") and not new:
+            raise Refusal("Saved native conversation ID is missing; no fresh session is started")
+        return herdr_codex.argv(row.get("session"), row.get("model"), row.get("effort"))
+    if not UUID.fullmatch(row.get("session") or ""):
+        raise Refusal("Saved native conversation ID is missing or invalid; no fresh session is started")
+    args = ["claude", "--session-id" if prompt is not None else "--resume", row["session"]]
+    if row.get("model"):
+        args += ["--model", row["model"]]
+    if row.get("effort"):
+        args += ["--effort", row["effort"]]
+    if prompt:
+        args.append(prompt)
+    return args
+
+
+def clean_agent_env():
+    from claude_lane import provider_key
+    remove = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_REMOTE_SESSION_ID",
+              "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
+              "CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS",
+              "CLAUDE_CODE_RESUME_PROMPT", "CLAUDE_CODE_RESUME_REASON", "CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS",
+              "CLAUDE_CODE_RESUME_SOURCE_ALIVE", "CLAUDE_CODE_RESUME_FROM_SESSION", "CLAUDE_CODE_WORKER_EPOCH",
+              "CLAUDE_CODE_SESSION_KIND", "CLAUDE_BG_POST_CLEAR_RESPAWN", "CLAUDE_BG_CARRIED_PROMPTS_SHA256",
+              "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+              "CODEX_TOOL_CALL_ID", "TYCSWAP_START_HOLD", "TYCSWAP_START_FAMILY", "TMUX", "TMUX_PANE", "WT_SESSION", "WT_PROFILE_ID"}
+    return {key: value for key, value in os.environ.items() if key not in remove and not provider_key(key)}
+
+
+def ensure_codex():
+    # Native start is idempotent. A fresh start discards stale daemon recovery
+    # snapshots; restart has different semantics and is deliberately never used.
+    env = clean_agent_env()
+    for key in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE", "HC_SOCKET", "HC_SESSION"):
+        env.pop(key, None)
+    result = subprocess.run(["codex", "app-server", "daemon", "start"], env=env,
+                            text=True, capture_output=True, timeout=30)
+    if result.returncode:
+        raise Refusal("Codex's native shared daemon start failed: " + result.stderr.strip())
+
+
+def launch_failed(store, key, error):
+    with store.edit() as rows:
+        owner = rows.get(key)
+        if not owner or not owner["open"]:
+            return
+        owner.update(phase="launch_failed", launch_error=str(error))
+        owner.pop("restore_hold", None)
+        owner.pop("hold_release", None)
+        # A displaced conversation never launched independently. Keep its
+        # recovery intent so the original lead can reunite with its workers.
+
+
+@contextmanager
+def preserve_launch_failure(store, key):
+    attempt = {}
+    try:
+        yield attempt
+    except (Refusal, codex.Refusal, OSError, ValueError, KeyError) as error:
+        if attempt.get("owned"):
+            launch_failed(store, key, error)
+        raise
+
+
+def supervised_launch(store, key, initial=False):
+    import herdr_supervisor
+    return herdr_supervisor.supervise(store, key, lambda **options: launch(store, key, **options), initial=initial)
+
+
+def launch(store, key, initial=False, leased=False):
+    with (nullcontext() if leased else store.lease(key)), preserve_launch_failure(store, key) as attempt:
+        row = store.find(key)
+        if not row["open"]:
+            raise Refusal("This conversation is closed; recovery will not reopen it")
+        tid = os.environ.get("HC_TERMINAL_ID")
+        with for_record(row) as core:
+            if not tid or (row["terminal"] and row["terminal"] != tid):
+                raise Refusal("Recovery terminal does not match its saved conversation")
+            info = core.call("terminal.get", {"terminal": tid})
+            if info.get("labels", {}).get("flakelab.record") != key:
+                raise Refusal("Recovery record does not match the terminal label")
+            if row["terminal"] is None:
+                row = store.update(key, terminal=tid)
+            attempt["owned"] = True
+            if not initial and not UUID.fullmatch(row.get("session") or ""):
+                raise Refusal("Saved native conversation ID is missing or invalid; recovery created nothing")
+            if row["tool"] == "codex":
+                ensure_codex()
+            if not initial:
+                if row["tool"] == "codex":
+                    import herdr_codex
+                    observed = herdr_codex.metadata(row["session"], allow_missing=True)
+                    if not all(observed.get(k) or row.get(k) for k in ("model", "effort")):
+                        raise Refusal("Neither native history nor the save identifies the model and effort")
+                else:
+                    import herdr_claude
+                    observed = herdr_claude.metadata(row)
+                    if not observed.get("transcript"):
+                        raise Refusal("Saved Claude transcript is missing; no fresh conversation is started")
+                    if observed.get("selection_state") != "captured" and not all(
+                            observed.get(k) or row.get(k) for k in ("model", "effort")):
+                        raise Refusal("Neither native selection nor the save identifies Claude's model and effort")
+                row = store.update(key, **selection_changes(observed),
+                                   wake_allowed=False)
+                if row["tool"] == "claude":
+                    row = store.update(key, restore_input=herdr_claude.input_marker(row))
+            prompt = None
+            if initial and row["phase"] == "created" and row["tool"] == "claude":
+                prompt = row.get("initial_prompt", "")
+            with store.edit() as rows:
+                if not rows[key]["open"]:
+                    raise Refusal("The conversation closed before native launch; nothing started")
+                rows[key].pop("initial_prompt", None)
+                rows[key]["phase"] = "running"
+                if initial and row["phase"] == "created":
+                    rows[key]["wake_allowed"] = True
+            # A consumed first brief is never repeated, even if exec fails.
+            args = native_argv(row, prompt, new=initial and row["phase"] == "created")
+            if row.get("restore_hold"):
+                admission.report()
+            child = subprocess.Popen(args, cwd=row["cwd"], env=clean_agent_env())
+            with store.edit() as rows:
+                rows[key].pop("restore_hold", None)
+                rows[key].pop("launch_error", None)
+            stopped = threading.Event()
+            import herdr_codex
+            import herdr_claude
+
+            def on_identity(metadata):
+                store.identity(key, {k: metadata[k] for k in ("session", "model", "effort", "cwd", "name")
+                                     if k in metadata})
+                saved = store.find(key)
+                if not saved.get("current_session"):
+                    with for_record(saved) as labels:
+                        labels.call("terminal.label", {"terminal": tid, "labels": {"flakelab.session": metadata["session"]}})
+                        if any(item["open"] and item.get("binding_key") == key
+                               for item in store.read()["sessions"].values()):
+                            recovery.reconcile(store, labels, restore_terminal)
+
+            watcher = herdr_codex.follow(row["socket"], row["core"], tid, on_identity,
+                                        lambda error: store.update(key, identity_error=str(error)), stopped,
+                                        identity_reader=herdr_claude.current if row["tool"] == "claude" else None)
+            try:
+                result = child.wait()
+            except KeyboardInterrupt:
+                result = child.wait()
+            finally:
+                stopped.set()
+                if watcher:
+                    watcher.join(timeout=2)
+            if result == 0 or not store.find(key)["open"]:
+                store.exited(key, result)
+            else:
+                launch_failed(store, key, f"Native {row['tool']} exited with status {result}; saved conversation retained")
+            return result if result >= 0 else 128 - result
+
+
+def restore_terminal(store, core, row, parent_terminal=None):
+    """Create a native resume launcher, never the original task or a new turn."""
+    native_argv(row)  # Validate exact identity before any terminal mutation.
+    if row["tool"] == "codex":
+        ensure_codex()
+    labels = {"flakelab.record": row["key"], "flakelab.session": row["session"], "flakelab.tool": row["tool"]}
+    if not parent_terminal:
+        labels.update({"herdr.space": "flakelab-agents", "herdr.tab": "lead-" + row["key"]})
+    result = core.call("terminal.run", {
+        "argv": [sys.executable, str(LIB / "herdr_sessions.py"), "--restore", row["key"]],
+        "cwd": row["cwd"], "name": row.get("core_name") or row["name"], "parent": parent_terminal,
+        "no_parent": parent_terminal is None, "no_notify": True, "outlive_parent": True, "keep": True,
+        "labels": labels, "env": {"FLAKELAB_HERDR_STATE": str(store.path), "FLAKELAB_HERDR_RECORD": row["key"]},
+    })
+    tid = result.get("terminal", result)["address"]
+    return core.call("terminal.get", {"terminal": tid})
+
+
+def reconcile(store, expected=None):
+    # Only the configured core is considered. Other saved sockets are never
+    # probed, and Herdr retains ownership of already-bound lost terminals.
+    with Core(expected=expected) as core:
+        results = recovery.reconcile(store, core, restore_terminal)
+        for result in results:
+            if result["state"] in ("restored", "reused"):
+                layout(core, store.find(result["key"]))
+            row = store.find(result["key"])
+            if row["open"] and row.get("restore_hold"):
+                result.update(state="held", **hold_summary(row))
+            held = held_children(store, row)
+            if held:
+                result["held_workers"] = held
+        return results
+
+
+def recover(store):
+    tid = os.environ.get("HC_TERMINAL_ID")
+    key = os.environ.get("FLAKELAB_HERDR_RECORD")
+    if not key and tid:
+        with Core() as core:
+            labels = core.call("terminal.get", {"terminal": tid}).get("labels", {})
+            key = labels.get("flakelab.record")
+    if key:
+        return supervised_launch(store, key)
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    os.execv(shell, [shell, "-l"])
+
+
+def hold_summary(row):
+    hold = row["restore_hold"]
+    return {"reason": hold["reason"], "resume_command": admission.command(row["session"]),
+            "notice": f"Held: {hold['reason']}. To open it explicitly (it may continue working): "
+                      + admission.command(row["session"])}
+
+
+def held_children(store, row):
+    return [{"session": child["session"], "name": child["name"], **hold_summary(child)}
+            for child in open_descendants(store.read()["sessions"], row["key"])
+            if child.get("restore_hold")]
+
+
+def selection_changes(observed):
+    # Claude explicitly reports null effort for models without an effort level.
+    # Missing/unobserved values must not replace previously verified settings.
+    return {key: observed[key] for key in ("model", "effort")
+            if observed.get(key) is not None
+            or (key == "effort" and observed.get("selection_state") == "captured")}
+
+
+def inspect(row, core, store=None):
+    info = terminal(core, row)
+    if info["state"] != "live":
+        if row.get("phase") == "launch_failed":
+            return {"session": row["session"], "tool": row["tool"], "name": row["name"], "state": "unavailable",
+                    "herdr": info, "error": row["launch_error"], "notice": "Native launch failed; saved conversation retained."}
+        return {"session": row["session"], "state": "exited", "herdr": info}
+    if row.get("restore_hold"):
+        result = {"state": "held", **hold_summary(row)}
+    elif row["tool"] == "claude":
+        import herdr_claude
+        actual = herdr_claude.current(info)["session"]
+        if actual != row["session"]:
+            raise Refusal(f"Terminal {row['terminal']} runs conversation {actual}; saved conversation "
+                          f"{row['session']} still owns its workers. No command was sent.")
+        result = herdr_claude.observe(row, info)
+    else:
+        server = codex.Server()
+        try:
+            thread = codex.read(server, row["session"])
+            title = info.get("title", "")
+            match = TITLE.fullmatch(title)
+            if not match or not row["session"].startswith(match[1].removesuffix("...")):
+                current = row.get("current_session") or title
+                raise Refusal(f"Terminal {row['terminal']} runs conversation {current}; saved conversation "
+                              f"{row['session']} still owns its workers. No command was sent.")
+            result = {"state": codex.state_of(server, thread), "model": thread.get("model"),
+                      "effort": thread.get("reasoningEffort"), "native": {
+                          key: thread.get(key) for key in ("id", "model", "reasoningEffort", "status", "parentThreadId")}}
+        finally:
+            server.close()
+    if store:
+        changes = selection_changes(result)
+        if changes:
+            store.update(row["key"], **changes)
+    notice = store.family_notice(row) if store else None
+    if result.get("notice"):
+        notice = result["notice"] + (" " + notice if notice else "")
+    held = held_children(store, row) if store else []
+    if held:
+        worker_notice = "Held workers: " + "; ".join(f"{item['name']} ({item['session']}): {item['reason']}"
+                                                     for item in held)
+        notice = (notice + " " if notice else "") + worker_notice
+    import herdr_helpers
+    helpers = herdr_helpers.inventory(row)
+    return {"session": row["session"], "tool": row["tool"], "name": row["name"], "parent": row["parent"],
+            "terminal": row["terminal"], "herdr": info, "in_process_helpers": helpers,
+            **({"held_workers": held} if held else {}),
+            **result, **({"notice": notice} if notice else {})}
+
+
+def message(row, core, text, steer=False):
+    if not row["open"]:
+        raise Refusal("This conversation is closed; no message was sent")
+    state = inspect(row, core)
+    if state["state"] not in ("idle", "working"):
+        raise Refusal("No message sent while the agent is " + state["state"])
+    if row["tool"] == "claude":
+        import herdr_claude
+        return herdr_claude.message(row, text, "now" if steer else "next")
+    server = codex.Server()
+    try:
+        params = {"threadId": row["session"], "input": [{"type": "text", "text": text}]}
+        thread = server.call("thread/read", {"threadId": row["session"], "includeTurns": True})["thread"]
+        native = codex.state_of(server, thread)
+        if native == "working":
+            turns = [turn for turn in thread["turns"] if turn["status"] == "inProgress"]
+            if len(turns) != 1:
+                raise Refusal("Cannot identify the one running turn; no message sent")
+            return server.call("turn/steer", {**params, "expectedTurnId": turns[0]["id"]})
+        if native != "idle":
+            raise Refusal("The native conversation began waiting; no message sent")
+        # The native thread owns its current selection. An observer may not yet
+        # have saved a recent model/effort change; sending must not undo it.
+        return server.call("turn/start", params)
+    finally:
+        server.close()
+
+
+def compact(row, core):
+    if not row["open"]:
+        raise Refusal("This conversation is closed; no compaction was submitted")
+    state = inspect(row, core)
+    if state["state"] != "idle":
+        raise Refusal("Compaction requires idle; observed " + state["state"])
+    if row["tool"] == "claude":
+        import herdr_claude
+        return herdr_claude.lifecycle(row, core, "/compact")
+    server = codex.Server()
+    try:
+        if codex.state_of(server, codex.read(server, row["session"])) != "idle":
+            raise Refusal("Codex is no longer idle")
+        return server.call("thread/compact/start", {"threadId": row["session"]})
+    finally:
+        server.close()
+
+
+def close(row, core, store):
+    requested = row
+    row = store.find(row["key"])
+    if not row["open"]:
+        return {"session": row["session"], "state": row["phase"]}
+    identity_fields = ("session", "tool", "core", "socket", "terminal", "parent", "parent_key",
+                       "binding_key", "current_session", "phase", "restore_hold")
+
+    def unchanged(current, expected=row):
+        if not current["open"] or any(current.get(field) != expected.get(field) for field in identity_fields):
+            raise Refusal(f"Close target changed from conversation {expected.get('session')} to "
+                          f"{current.get('session')}; no close command was sent")
+
+    def no_workers(rows):
+        children = open_descendants(rows, row["key"])
+        if children:
+            raise Refusal("Close the saved workers first: " + ", ".join(item["name"] for item in children))
+
+    def finished(observed):
+        return observed["state"] == "exited" or (row.get("phase") == "launch_failed" and observed["herdr"]["state"] != "live")
+
+    def intent(phase, pending_exit=False):
+        # Native work checks and the first two Claude input guards run outside
+        # this lock. Once committed, every cooperating worker start sees closed.
+        with recovery.creation_lock(store):
+            current = store.find(row["key"])
+            unchanged(current)
+            no_workers(store.read()["sessions"])
+            if pending_exit:
+                # Acquiring the lock may have waited: recheck the exact draft
+                # and PID before Enter, not only the earlier idle observation.
+                final = herdr_claude.input_guard(current, core, "/exit")
+                if any(final["native"].get(field) != state["native"].get(field) for field in ("pid", "procStart")):
+                    raise Refusal("Native Claude changed during close; Enter was not sent")
+            else:
+                final = inspect(current, core)
+            if (phase == "closed" and not finished(final)) or (phase != "closed" and final["state"] != state["state"]):
+                raise Refusal("Close state changed; no close command was sent")
+            if final["state"] == "held":
+                hold = current["restore_hold"]
+                expected = {field: hold.get(field) for field in ("pid", "start", "exe")}
+                if (hold.get("session") != current["session"] or final["herdr"].get("pid") != expected["pid"]
+                        or admission.process(expected["pid"]) != expected):
+                    raise Refusal("The held launcher process changed; its terminal was not closed")
+            if row["tool"] == "claude" and final["state"] == "held":
+                import herdr_supervisor
+                herdr_supervisor.assert_no_live_claude(current)
+            elif row["tool"] == "codex" and final["state"] == "held":
+                server = codex.Server()
+                try:
+                    if codex.state_of(server, codex.read(server, row["session"])) not in ("idle", "unloaded"):
+                        raise Refusal("Held Codex began native work; its terminal was not closed")
+                finally:
+                    server.close()
+            with store.edit() as rows:
+                unchanged(rows[row["key"]])
+                no_workers(rows)
+                rows[row["key"]].update(open=False, phase=phase)
+
+    unchanged(row, requested)
+    no_workers(store.read()["sessions"])
+    state = inspect(row, core)
+    if finished(state):
+        intent("closed")
+        return {"session": row["session"], "state": "closed"}
+    if state["state"] not in ("idle", "held"):
+        raise Refusal("Close requires idle; observed " + state["state"])
+    if row["tool"] == "claude" and state["state"] == "idle":
+        import herdr_claude
+        result = herdr_claude.lifecycle(row, core, "/exit", before_submit=lambda: intent("closing", pending_exit=True))
+        # The launcher records closed only after wait() observes native exit.
+        return {**result, "state": store.find(row["key"])["phase"]}
+    if row["tool"] == "claude":
+        if row["restore_hold"].get("kind") != "launch_failure":
+            raise Refusal("This Claude conversation has no failed-launch hold")
+    else:
+        check = codex.close_check(SimpleNamespace(id=row["session"], after_stop=False))
+        if not check["finished"]:
+            raise Refusal("Cannot close: " + "; ".join(check["reasons"]))
+    # Durable intent precedes the kill, so a crash between them cannot reopen it.
+    intent("closing")
+    result = core.call("terminal.kill", {"terminal": row["terminal"]})
+    store.update(row["key"], phase="closed")
+    return result
+
+
+def wait(row, core, store, seconds):
+    if seconds < 0:
+        raise Refusal("--timeout must not be negative")
+    deadline = time.monotonic() + seconds
+    # Subscribe before checking native state; a completion between them is queued.
+    with for_record(row) as events:
+        events.call("events.subscribe", {"terminal": row["terminal"]})
+        while True:
+            result = inspect(row, core, store)
+            if result["state"] not in ("working", "starting"):
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {**result, "timeout": True}
+            events.sock.settimeout(remaining)
+            try:
+                events.event()
+            except (TimeoutError, socket.timeout):
+                return {**result, "timeout": True}
+
+
+def snapshot(store, open_views=False):
+    if open_views:
+        reconcile(store)
+    result = []
+    for row in store.read()["sessions"].values():
+        if not row["open"]:
+            continue
+        if not row.get("terminal"):
+            result.append({"session": row["session"], "tool": row["tool"], "name": row["name"],
+                           **({"state": "held", **hold_summary(row)} if row.get("restore_hold") else {
+                               "state": "saved", "notice": "Saved conversation awaits a recovery terminal"})})
+            continue
+        try:
+            with for_record(row) as core:
+                observed = inspect(row, core, store)
+                if open_views:
+                    layout(core, row)
+                if observed["state"] == "exited":
+                    info = observed["herdr"]
+                    if not (info.get("keep") and info.get("reason") in recovery.LOST):
+                        store.exited(row["key"])
+                    observed["notice"] = store.family_notice(row)
+                result.append(observed)
+        except (Refusal, codex.Refusal) as error:
+            result.append({"session": row["session"], "tool": row["tool"], "name": row["name"],
+                           "state": "conversation_changed" if row.get("current_session") else "unavailable",
+                           "error": str(error), "notice": store.family_notice(row)})
+    return result
+
+
+def wake_eligible(store, row):
+    import herdr_claude
+    if not row.get("wake_allowed", False):
+        marker = herdr_claude.input_marker(row)
+        if marker is None or marker == row.get("restore_input"):
+            raise Refusal("Restored conversation awaits explicit input; no automatic wake message is allowed")
+        row = store.update(row["key"], wake_allowed=True)
+    return row
+
+
+def legacy(argv, store, capture=False):
+    ids = [row["session"] for row in store.read()["sessions"].values() if row.get("session")]
+    env = {**os.environ, "FLAKELAB_SESSIONS_BACKEND": "tmux", "FLAKELAB_SESSIONS_EXCLUDE_IDS": ":".join(ids)}
+    return subprocess.run(["zsh", str(LIB.parent / "claude-sessions"), *argv], env=env,
+                          text=True, stdout=subprocess.PIPE if capture else None)
+
+
+def dispatch(argv):
+    store = Store()
+    flag = argv[0] if argv else ""
+    if flag in ("--start", "--here", "--state", "--send", "--steer", "--compact", "--reconcile", "--resume-held",
+                "--import-plan", "--import", "--help", "-h"):
+        return main(argv)
+    if flag == "--close" and any(argument.startswith("-") for argument in argv[1:]):
+        raise Refusal("Herdr close accepts exact targets only; --force and --archive are not supported. No session was changed.")
+    if flag == "--close" and len(argv) > 2:
+        failed = 0
+        for target in argv[1:]:
+            failed = dispatch(["--close", target]) or failed
+        return failed
+    if flag in ("--close", "--read", "--wait", "--attach") and len(argv) > 1:
+        try:
+            row = store.find(argv[1])
+        except Refusal:
+            return legacy(argv, store).returncode
+        if flag == "--attach":
+            with for_record(row) as core:
+                inspect(row, core)
+                return subprocess.run(["hc", "attach", row["terminal"]],
+                                      env={**os.environ, "HC_SOCKET": core.socket}).returncode
+        return main(argv)
+    if flag in ("", "--json", "--save", "--autosave", "--open", "--resume"):
+        rows = snapshot(store, flag == "--open")
+        if flag == "--json":
+            previous = legacy(argv, store, True)
+            if previous.returncode:
+                return previous.returncode
+            print(json.dumps([*json.loads(previous.stdout), *rows]))
+            return 0
+        if flag == "--resume":
+            for row in store.read()["sessions"].values():
+                if row["open"]:
+                    if row.get("restore_hold"):
+                        print(hold_summary(row)["notice"])
+                    elif row.get("session"):
+                        print("flakelab sessions --attach " + row["session"])
+                    else:
+                        print(f"# {row['name']} ({row['key']}): native conversation ID is not yet known")
+        elif flag != "--autosave":
+            for row in rows:
+                print(f"{row.get('tool', 'agent'):7} {row['session']} {row.get('name', ''):24} {row['state']} (Herdr)")
+                if row.get("notice") or row.get("error"):
+                    print("  " + (row.get("notice") or row["error"]))
+                helpers = row.get("in_process_helpers", {})
+                if helpers.get("count"):
+                    print(f"  {helpers['count']} in-process helper histories retained with this conversation")
+        result = legacy(argv, store)
+        return 0 if rows and flag in ("--open", "--resume") and result.returncode == 1 else result.returncode
+    return legacy(argv, store).returncode
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--dispatch"]:
+        return dispatch(argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--start", dest="tool", choices=("claude", "codex"))
+    mode.add_argument("--here", dest="here", choices=("claude", "codex"))
+    mode.add_argument("--import-plan", metavar="FILE", help="check an explicit migration manifest without saving or launching")
+    mode.add_argument("--import", dest="import_file", metavar="FILE", help="save a validated migration manifest; --open launches it separately")
+    for flag in ("state", "read", "send", "steer", "compact", "close", "wait", "launch", "restore", "wake-screen", "wake-send", "resume-held"):
+        mode.add_argument("--" + flag)
+    for flag in ("open", "save", "autosave", "json", "recover-terminal", "wake-list", "reconcile"):
+        mode.add_argument("--" + flag, action="store_true")
+    parser.add_argument("directory", nargs="?")
+    prompts = parser.add_mutually_exclusive_group()
+    prompts.add_argument("--prompt")
+    prompts.add_argument("--prompt-file")
+    for flag in ("model", "effort", "name", "parent"):
+        parser.add_argument("--" + flag)
+    parser.add_argument("--expect-core", help="require this exact core ID (mandatory for import)")
+    parser.add_argument("--trust", action="store_true")
+    parser.add_argument("--detach", action="store_true")
+    parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--lines", type=int, default=0)
+    args = parser.parse_args(argv)
+    if args.expect_core and not (args.import_plan or args.import_file or args.reconcile):
+        raise Refusal("--expect-core applies to --import-plan, --import and --reconcile")
+    store = Store()
+    if args.import_plan or args.import_file:
+        import herdr_import
+        if not args.expect_core:
+            raise Refusal("Migration requires --expect-core with the reviewed target core ID")
+        manifest = json.loads(Path(args.import_plan or args.import_file).read_text())
+        with Core(expected=args.expect_core) as core:
+            result = herdr_import.import_manifest(store, core, manifest, apply=bool(args.import_file))
+        print(json.dumps(result))
+        return 0 if result["ready"] else 1
+    if args.resume_held:
+        row = store.find(args.resume_held, open_only=True)
+        with for_record(row) as core:
+            if terminal(core, row)["state"] != "live":
+                raise Refusal("The held terminal is no longer live; no launcher was signaled")
+            print(json.dumps(admission.release(store, args.resume_held)))
+        return 0
+    if args.reconcile:
+        print(json.dumps(reconcile(store, args.expect_core)))
+        return 0
+    if args.launch:
+        return supervised_launch(store, args.launch, initial=True)
+    if args.restore:
+        return supervised_launch(store, args.restore)
+    if args.recover_terminal:
+        return recover(store)
+    if args.wake_list:
+        import herdr_claude
+        for row in store.read()["sessions"].values():
+            if row["open"] and row["tool"] == "claude" and row.get("terminal"):
+                try:
+                    row = wake_eligible(store, row)
+                    with for_record(row) as core:
+                        state = herdr_claude.observe(row, terminal(core, row))
+                    print(f"h{row['key']} 0 claude {state['native']['pid']}")
+                except (Refusal, OSError, KeyError):
+                    continue
+        return 0
+    if args.wake_screen or args.wake_send:
+        import herdr_claude
+        row = store.find(args.wake_screen or args.wake_send, open_only=True)
+        row = wake_eligible(store, row)
+        with for_record(row) as core:
+            terminal(core, row)
+            if args.wake_screen:
+                print(herdr_claude.wake_screen(row, core))
+                return 0
+            result = herdr_claude.wake(row, core, prompt_of(args))
+        print(json.dumps(result))
+        return 0
+    if args.here:
+        args.tool, args.prompt, args.directory = args.here, args.directory, None
+    if args.tool:
+        result = start(args, store, bool(args.here))
+    elif target := next((getattr(args, name) for name in ("state", "read", "send", "steer", "compact", "close", "wait")
+                         if getattr(args, name)), None):
+        row = store.find(target)
+        with for_record(row) as core:
+            if args.read:
+                inspect(row, core)
+                result = core.call("terminal.read", {"terminal": row["terminal"], "lines": args.lines})
+            elif args.send or args.steer:
+                text = prompt_of(args)
+                if not text.strip():
+                    raise Refusal("A message needs --prompt or --prompt-file")
+                result = message(row, core, text, bool(args.steer))
+                store.update(row["key"], wake_allowed=True)
+            elif args.compact:
+                result = compact(row, core)
+            elif args.close:
+                result = close(row, core, store)
+            else:
+                if args.wait:
+                    result = wait(row, core, store, args.timeout)
+                else:
+                    result = inspect(row, core, store)
+    else:
+        result = snapshot(store, args.open)
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Refusal, codex.Refusal, OSError, ValueError, KeyError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        sys.exit(1)
