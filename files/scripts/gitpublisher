@@ -206,13 +206,20 @@ fi
 
 # The push already updated an existing MR; opening a second is a duplicate.
 ACTION=opened
-gitnet_retry glab mr list --repo "${project}" --source-branch "${BRANCH}" \
-    --output json --per-page 100 \
-  || die "glab mr list failed for ${BRANCH} (after retry, ${GITNET_WHY}): ${GITNET_OUT}"
-[[ -z "${GITNET_OUT//[[:space:]]/}" ]] && GITNET_OUT="[]"
 typeset -i open_n=0
-open_n="$(print -r -- "${GITNET_OUT}" | jq 'length' 2>/dev/null || print -n -- -1)"
-(( open_n < 0 )) && die "could not parse the open MR list for ${BRANCH}: ${GITNET_OUT}"
+iid=""
+read_open_mr() {
+  local -a list_args=(--repo "${project}" --source-branch "${BRANCH}" --output json --per-page 100)
+  [[ -n "${TARGET}" ]] && list_args+=(--target-branch "${TARGET}")
+  gitnet_retry glab mr list "${list_args[@]}" \
+    || die "glab mr list failed for ${BRANCH} (after retry, ${GITNET_WHY}): ${GITNET_OUT}"
+  [[ -z "${GITNET_OUT//[[:space:]]/}" ]] && GITNET_OUT="[]"
+  open_n="$(print -r -- "${GITNET_OUT}" | jq 'if type == "array" then length else -1 end' 2>/dev/null || print -n -- -1)"
+  (( open_n < 0 )) && die "could not parse the open MR list for ${BRANCH}: ${GITNET_OUT}"
+  (( open_n > 1 )) && die "multiple open MRs for ${BRANCH}; cannot select the publication result: ${GITNET_OUT}"
+  iid="$(print -r -- "${GITNET_OUT}" | jq -r '.[0].iid // empty' 2>/dev/null)"
+}
+read_open_mr
 (( open_n > 0 )) && ACTION=updated
 
 if [[ "${ACTION}" == opened ]]; then
@@ -229,13 +236,14 @@ if [[ "${ACTION}" == opened ]]; then
   [[ -n "${TARGET}" ]] && create_args+=(--target-branch "${TARGET}")
   gitnet_retry glab mr create --repo "${project}" "${create_args[@]}" \
     || die "glab mr create failed (after retry, ${GITNET_WHY}): ${GITNET_OUT}"
+  read_open_mr
 fi
 
 # Read the MR back rather than scraping create's chatter, so the reported URL is one
-# the forge confirmed; by now the MR exists, so a failed read-back must say so.
+# the forge confirmed. A reused branch can also name historical closed MRs.
+[[ -n "${iid}" ]] || die "MR ${ACTION} for ${BRANCH} but its open MR ID could not be read back: ${GITNET_OUT}"
 url=""
-iid=""
-if gitnet_retry glab mr view "${BRANCH}" --repo "${project}" --output json; then
+if gitnet_retry glab mr view "${iid}" --repo "${project}" --output json; then
   url="$(print -r -- "${GITNET_OUT}" | jq -r '.web_url // empty' 2>/dev/null)"
   iid="$(print -r -- "${GITNET_OUT}" | jq -r '.iid // empty' 2>/dev/null)"
 fi

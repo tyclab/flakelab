@@ -150,6 +150,30 @@ excludes "nothing is installed" "${OUT}" "SHIM_INSTALLED"
 excludes "nothing is repointed" "${OUT}" "SHIM_REPOINTED"
 excludes "no hooksPath is set again" "${OUT}" "HOOKSPATH_SET"
 
+for broken in python executor shebang; do
+  print -r -- ""
+  print -r -- "a pre-push shim with a dead ${broken}, beside a healthy pre-commit"
+  r="$(mkrepo "dead-push-${broken}")"; : > "${r}/.pre-commit-config.yaml"
+  shims "${r}" "${FAKE_PC_PYTHON}"
+  case ${broken} in
+    python)
+      sed -i "s|^INSTALL_PYTHON=.*|INSTALL_PYTHON=/nix/store/gone-python3/bin/python3|" "${r}/.git/hooks/pre-push" ;;
+    executor)
+      # Nixpkgs' hook keeps INSTALL_PYTHON but execs the packaged pre-commit.
+      print -r -- 'ARGS=(hook-impl --config=.pre-commit-config.yaml --hook-type=pre-push)' >> "${r}/.git/hooks/pre-push"
+      print -r -- 'exec /nix/store/gone-pre-commit/bin/pre-commit "${ARGS[@]}"' >> "${r}/.git/hooks/pre-push" ;;
+    shebang)
+      sed -i '1c\#!/nix/store/gone-bash/bin/bash' "${r}/.git/hooks/pre-push" ;;
+  esac
+  run --repos-dir "${r}"
+  check "repair exits 0" "${RC}" "0"
+  contains "the dead pre-push is repointed" "${OUT}" "SHIM_REPOINTED ${r}"
+  contains "the managed pair is reinstalled" "$(calls)" "pre-commit install --overwrite -t pre-commit -t pre-push in dead-push-${broken}"
+  run --repos-dir "${r}"
+  check "the repaired pair is idempotent" "${RC}" "0"
+  check "a second sweep does not reinstall" "$(calls)" ""
+done
+
 print -r -- ""
 print -r -- "a failed install is the run's failure"
 r="$(mkrepo broken)"; : > "${r}/.pre-commit-config.yaml"
