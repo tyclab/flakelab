@@ -382,6 +382,20 @@ tool_command() {
 }
 
 typeset -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=()
+claude_window_environment() {
+  local keys var
+  keys="$(python3 "${SCRIPT_DIR}/lib/claude_lane.py" keys)" || return 1
+  [[ -z "$keys" ]] || provider_keys=("${(@f)keys}")
+  for var in "${provider_keys[@]}"; do
+    case "$var" in
+      CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR|CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR)
+        [[ -z "${(P)var}" ]] || { print -ru2 -- "Error: tmux cannot inherit the caller's open file descriptor in ${var}"; return 2 } ;;
+      CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR) WINDOW_ENV+=(-e "${var}=${(P)var}") ;;
+      *) PRIVATE_WINDOW_ENV+=("$var") ;;
+    esac
+  done
+}
+
 tmux_window() {
   if (( ${#PRIVATE_WINDOW_ENV} )); then
     python3 "${SCRIPT_DIR}/lib/claude_lane.py" window "${PRIVATE_WINDOW_ENV[@]}" -- "$@"
@@ -890,14 +904,14 @@ resume_cmd() {
 
 resume_window() {
   local tool="$1" name="$2" dir="$3" sid="$4" group="$5" profile="$6" cmd wid mark="$4"
-  local -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=() keys=() command=()
+  local -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=() provider_keys=() command=()
   resume_args "$tool" "$sid" "$group" "$profile"
   if [[ "$tool" == claude ]]; then
     if [[ "${RESUME_ARGS[1]}" == env ]]; then
-      keys=(CLAUDE_CONFIG_DIR)
-      WINDOW_ENV=(-e "${RESUME_ARGS[2]}")
+      local -x CLAUDE_CONFIG_DIR="${RESUME_ARGS[2]#*=}"
     fi
-    command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${keys[@]}" -- --resume "$sid")
+    claude_window_environment || return $?
+    command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- --resume "$sid")
     cmd="exec ${(j: :)${(@q)command}}"
     mark="claude:${sid}"
   else
@@ -1106,7 +1120,7 @@ ask_start() {
 # A managed task's pane execs the regular launcher, which execs Claude on Linux.
 # Its pane PID is therefore the native registry PID, including on a routed login.
 start_claude_lane() {
-  local dir="$1" name="$2" sid wid var cmd
+  local dir="$1" name="$2" sid wid cmd
   local -a args=()
   $LANE_TRUST && { print -ru2 -- "Error: --trust is for --start codex; Claude handles its own trust dialog"; return 2 }
   sid="$(python3 -c 'import uuid; print(uuid.uuid4())')" || return 1
@@ -1115,17 +1129,8 @@ start_claude_lane() {
   [[ -n "$LANE_EFFORT" ]] && args+=(--effort "$LANE_EFFORT")
   [[ -n "$LANE_NAME" ]] && args+=(--name "$LANE_NAME")
   local -a provider_keys=()
-  local helper="${SCRIPT_DIR}/lib/claude_lane.py" keys
-  keys="$(python3 "$helper" keys)" || return 1
-  [[ -z "$keys" ]] || provider_keys=("${(@f)keys}")
-  for var in "${provider_keys[@]}"; do
-    case "$var" in
-      CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR|CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR)
-        [[ -z "${(P)var}" ]] || { print -ru2 -- "Error: tmux cannot inherit the caller's open file descriptor in ${var}"; return 2 } ;;
-      CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR) WINDOW_ENV+=(-e "${var}=${(P)var}") ;;
-      *) PRIVATE_WINDOW_ENV+=("$var") ;;
-    esac
-  done
+  local helper="${SCRIPT_DIR}/lib/claude_lane.py"
+  claude_window_environment || return $?
   local -a command=(python3 "$helper" launch "${provider_keys[@]}" -- "${args[@]}" --)
   cmd="exec ${(j: :)${(@q)command}}"
   if [[ -n "$LANE_PROMPT_FILE" ]]; then
