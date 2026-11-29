@@ -54,7 +54,7 @@ class Core:
             value = self.info if params["terminal"] == self.info["address"] else self.others[params["terminal"]]
             value["labels"].update(params["labels"])
             return value
-        if method == "terminal.keep":
+        if method in ("terminal.keep", "events.subscribe"):
             return {}
         if method == "terminal.kill":
             self.info = {**self.info, "state": "finished", "reason": "killed", "signal": 1}
@@ -301,6 +301,43 @@ class Sessions(unittest.TestCase):
                 self.assertEqual([m for m, _ in self.server.calls], ["thread/read"])
                 self.assertNotIn("terminal.kill", [m for m, _ in self.core.calls])
                 self.assertTrue(self.store.find(self.row["key"])["open"])
+
+    def test_wait_cli_succeeds_only_for_completed_idle_work(self):
+        states = {
+            "idle": {"type": "idle"},
+            "working": {"type": "active", "activeFlags": []},
+            "approval": {"type": "active", "activeFlags": ["waitingOnApproval"]},
+            "question": {"type": "active", "activeFlags": ["waitingOnUserInput"]},
+            "error": {"type": "systemError"},
+            "unloaded": {"type": "notLoaded"},
+            "held": {"type": "idle"},
+            "exited": {"type": "idle"},
+        }
+        for state, status in states.items():
+            with self.subTest(state=state):
+                self.store.put(self.row)
+                self.server.thread["status"] = status
+                self.core.info["state"] = "finished" if state == "exited" else "live"
+                if state == "held":
+                    self.store.update(self.row["key"], restore_hold=self.hold())
+                with patch.object(hs, "Store", return_value=self.store), \
+                        patch.object(hs, "for_record", return_value=self.core), \
+                        patch("sys.stdout", new_callable=io.StringIO) as output:
+                    result = hs.dispatch(["--wait", SID, "--timeout", "0"])
+                observed = json.loads(output.getvalue())
+                self.assertEqual(observed["state"], state)
+                self.assertEqual(observed.get("timeout", False), state == "working")
+                self.assertEqual(result, 0 if state == "idle" else 1)
+        self.assertTrue(all(method == "thread/read" for method, _ in self.server.calls))
+        self.assertTrue(all(method in ("terminal.get", "events.subscribe") for method, _ in self.core.calls))
+
+    def test_state_cli_can_report_working_without_a_failed_exit(self):
+        self.server.thread["status"] = {"type": "active", "activeFlags": []}
+        with patch.object(hs, "Store", return_value=self.store), \
+                patch.object(hs, "for_record", return_value=self.core), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(hs.dispatch(["--state", SID]), 0)
+        self.assertEqual(json.loads(output.getvalue())["state"], "working")
 
     def test_close_preserves_live_workers_and_native_background_jobs(self):
         self.store.put({**self.row, "key": "child", "session": "other", "parent_key": self.row["key"]})

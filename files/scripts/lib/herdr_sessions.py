@@ -996,7 +996,7 @@ def main(argv=None):
     else:
         result = snapshot(store, args.open)
     print(json.dumps(result))
-    return 0
+    return 1 if args.wait and result["state"] != "idle" else 0
 
 
 if __name__ == "__main__":
