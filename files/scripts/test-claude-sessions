@@ -19,6 +19,7 @@ unset -m 'ANTHROPIC_*' 'CLAUDE_CODE_USE_*' 'AWS_*' 'GOOGLE_*' 'GCLOUD_*' 'CLOUDS
 
 SCRIPT_DIR="${0:A:h}"
 CMD="${SCRIPT_DIR}/claude-sessions"
+export FLAKELAB_TEST_TMUX="$(command -v tmux || true)"
 typeset -i PASS=0 FAIL=0
 
 ok()       { print -r -- "  ok   $1"; (( PASS++ )); return 0 }
@@ -285,12 +286,12 @@ export FAKE_TMUX_HAS=1
 FAKE_PGREP_NONE=1 run_tmux --open
 check "--open with tmux exits 0" "${RC}" "0"
 check "--open with tmux opens a window per session" "$(grep -c '^new-window' "${TMUX_LOG}")" "3"
-check "--open records the session on the Codex window it creates, and on no Claude window" "$(grep -c '^set-option .*@flakelab_session' "${TMUX_LOG}")/$(grep -cE "^set-option -w -t @[0-9]+ @flakelab_session ${SID_X}\$" "${TMUX_LOG}")" "1/1"
+check "--open records each native session on its restored window" "$(grep -c '^set-option .*@flakelab_session' "${TMUX_LOG}")/$(grep -cE "^set-option -w -t @[0-9]+ @flakelab_session claude:${SID_A}\$" "${TMUX_LOG}")" "3/1"
 OPEN_WID="$(awk -F"$US" -v sid="$SID_X" '$2 == "codex resume " sid {print $1}' "${TMUX_CREATED}")"
 check "--open marks the actual created Codex window" "$(PATH="${TMUXBIN}:${PATH}" tmux show-options -w -v -t "$OPEN_WID" @flakelab_session)" "$SID_X"
 PATH="${TMUXBIN}:${PATH}" tmux set-option -w -t @999 @flakelab_session "$SID_X" >/dev/null 2>&1
 check "the recovery stand-in refuses a mark on a nonexistent window" "$?" 1
-contains "the window runs the resume command in the session's directory" "$(<"${TMUX_LOG}")" "-n claude-work_dir -e PATH=${TMUXBIN}:${PATH} -c ${WORK} claude --resume ${SID_A}"
+contains "the window resumes through the managed launcher without a prompt" "$(<"${TMUX_LOG}")" "-n claude-work_dir -e PATH=${TMUXBIN}:${PATH} -c ${WORK} exec python3 ${(q)SCRIPT_DIR}/lib/claude_lane.py launch -- --resume ${SID_A}"
 check "with the caller's PATH handed to it, whoever started the server" "$(grep -c '^new-window -d -P -F #{window_id} -t agents -n [a-z_-]* -e PATH=' "${TMUX_LOG}")" "3"
 check "--open with tmux opens a view per window" "$(grep -c '^new-session -d -t agents -s agents-' "${TMUX_LOG}")" "3"
 check "the view is set to go away with its client, by a hook" "$(grep -c -E '^set-hook -t agents-10-[0-9]+ client-detached kill-session -t agents-10-[0-9]+$' "${TMUX_LOG}")" "1"
@@ -330,6 +331,19 @@ contains "and the codex session's" "$(<"${TMUX_LOG}")" "select-window -t agents-
 check "a tab attaches each of those views" "$(wt_rows | grep -c 'agents-')" "2"
 contains "a running session outside the agents server is named, not resumed" "${ERR}" "claude ${SID_A} is already running (pid 100), not resumed again"
 contains "--open counts the tabs it opened" "${ERR}" "opened 2 tab(s)"
+
+# A shared-server client owns no rollout; its managed window is still reusable.
+mv "${PROC}/500/fd/3" "${BASE}/codex-rollout-fd"
+printf 'codex\0resume\0%s\0' "$SID_X" > "${PROC}/500/cmdline"
+cp "$TMUX_PANES" "${BASE}/panes-before-mark"
+print -r -- "50${US}agents${US}@5${US}codex-codex_proj${US}${SID_X}" >> "$TMUX_PANES"
+: > "$TMUX_LOG"; : > "$WT_LOG"
+run_tmux --open
+check "--open reuses an ID-less managed Codex client" "$(grep -c '^new-window' "$TMUX_LOG")" 0
+contains "the managed Codex window receives the view" "$(wt_rows)" "agents-5-"
+mv "${BASE}/codex-rollout-fd" "${PROC}/500/fd/3"
+rm "${PROC}/500/cmdline"
+mv "${BASE}/panes-before-mark" "$TMUX_PANES"
 
 # A window a client already shows gets no second tab.
 export TMUX_SESSIONS="${BASE}/tmux-sessions"
@@ -489,7 +503,7 @@ FAKE_PGREP_NONE=1 run --open "${BASE}/elsewhere.txt"
 contains "--open starts that tab in the home directory" "$(wt_rows)" "claude"$'\t'"${HOME}"$'\t'"${SID_A}"
 : > "${WT_LOG}"; : > "${TMUX_LOG}"
 FAKE_PGREP_NONE=1 run_tmux --open "${BASE}/elsewhere.txt"
-contains "--open with tmux starts that window in the home directory" "$(<"${TMUX_LOG}")" "-c ${HOME} claude --resume ${SID_A}"
+contains "--open with tmux starts that managed resume in the home directory" "$(<"${TMUX_LOG}")" "-c ${HOME} exec python3 ${(q)SCRIPT_DIR}/lib/claude_lane.py launch -- --resume ${SID_A}"
 unset WSL_DISTRO_NAME
 
 # ---------------------------------------------------------------------------
@@ -744,7 +758,8 @@ FAKE_PGREP_NONE=1 with_stopped 310 320 -- run --open "${BASE}/groups.txt"
 contains "a direct tab carries the saved group into native resume selection" "$(wt_rows)" "${SID_M}"$'\t-\tfable'
 : > "$TMUX_LOG"
 FAKE_PGREP_NONE=1 with_stopped 310 320 -- run_tmux --open "${BASE}/groups.txt"
-contains "tmux tabs resume a group session on the default login" "$(<"$TMUX_LOG")" "claude --resume ${SID_N}"
+contains "tmux resumes a retired group on the default login" "$(<"$TMUX_LOG")" "exec python3 ${(q)SCRIPT_DIR}/lib/claude_lane.py launch -- --resume ${SID_M}"
+contains "tmux preserves a group not yet retired through its managed resume" "$(<"$TMUX_LOG")" "-e CLAUDE_CONFIG_DIR=${OPUS_PROFILE} -c ${WORK} exec python3 ${(q)SCRIPT_DIR}/lib/claude_lane.py launch CLAUDE_CONFIG_DIR -- --resume ${SID_N}"
 unset WSL_DISTRO_NAME
 
 print -r -- "{\"type\":\"user\",\"cwd\":\"${WORK}\"}" > "${HOME}/.claude/projects/-work/${SID_A}.jsonl"
@@ -945,17 +960,17 @@ case "$1" in
     # decides on. The stand-in holds the window's row as it is at this moment and takes the
     # format at its word: one pane, and it must compare the recorded session and the start
     # command with exactly what the row has. Only then is the row removed.
-    [[ "$2 $3" == "-F -t" && $# == 6 && "$6" == "kill-window -t $4" ]] || unknown "$@"
+    [[ "$2 $3" == "-F -t" && $# == 6 && "$6" == "kill-window -t ${4#agents:}" ]] || unknown "$@"
     [[ -n "${FAKE_TMUX_BEFORE_KILL:-}" ]] && eval "${FAKE_TMUX_BEFORE_KILL}"
     [[ -n "${FAKE_TMUX_MOVE:-}" ]] && : > "${TMUX_MOVED}"
-    row="$(awk -F"$US" -v w="$4" '$1 == w' "${TMUX_WINDOWS}")"
+    row="$(awk -F"$US" -v w="${4#agents:}" '$1 == w' "${TMUX_WINDOWS}")"
     [[ -n "$row" ]] || exit 1
     IFS="$US" read -r wid wname wsid panes startcmd <<<"$row"
     if [[ ( ! -e "${TMUX_MOVED}" || "$5" != *"#{==:#{session_name},agents}"* ) && "$panes" == 1 && "$5" == *"#{==:#{window_panes},1}"* && "$5" == *"#{==:#{@flakelab_session},${wsid}}"* &&
-          "$5" == *"#{==:#{pane_start_command},${startcmd}}"* && " ${FAKE_TMUX_KILL_FAILS:-} " != *" $4 "* ]]; then
-      print -r -- "kill-window -t $4" >> "${TMUX_LOG}"
+          "$5" == *"#{==:#{pane_start_command},${startcmd}}"* && " ${FAKE_TMUX_KILL_FAILS:-} " != *" $wid "* ]]; then
+      print -r -- "kill-window -t $wid" >> "${TMUX_LOG}"
       [[ -n "${EVENTS:-}" ]] && print -r -- "tmux kill-window" >> "${EVENTS}"
-      awk -F"$US" -v w="$4" '$1 != w' "${TMUX_WINDOWS}" > "${TMUX_WINDOWS}.new"
+      awk -F"$US" -v w="$wid" '$1 != w' "${TMUX_WINDOWS}" > "${TMUX_WINDOWS}.new"
       mv "${TMUX_WINDOWS}.new" "${TMUX_WINDOWS}"
     fi
     exit 0 ;;
@@ -1133,6 +1148,33 @@ print -r -- '{"type":"assistant","isApiErrorMessage":true}' >> "$clog"
 check "provider failure stays distinct from a finished reply" "$(cstate)" error
 print -r -- '{"type":"assistant","message":{"stop_reason":"refusal"}}' >> "$clog"
 check "a provider refusal reports an error on this session" "$(cstate)" error
+interruption='{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"rowSource":"harness","interruptedMessageId":"msg_fixture"}'
+print -r -- "$interruption" >> "$clog"
+check "a native interruption leaves an idle prompt closable" "$(cstate)" idle
+crecord busy
+check "an interruption event cannot override a busy native process" "$(cstate)" timeout
+crecord idle
+print -r -- "$interruption" | jq -c 'del(.rowSource)' >> "$clog"
+check "a typed interruption lookalike is still a pending turn" "$(cstate)" timeout
+print -r -- "$interruption" | jq -c 'del(.interruptedMessageId)' >> "$clog"
+check "an unconfirmed harness lookalike is still a pending turn" "$(cstate)" timeout
+print -r -- "$interruption" | jq -c '.message.content += [{type:"text",text:"do more work"}]' >> "$clog"
+check "an interruption mixed with new work is still a pending turn" "$(cstate)" timeout
+compact_command='{"type":"user","rowSource":"local","message":{"role":"user","content":"<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args>preserve the task</command-args>"}}'
+compact_output='{"type":"user","rowSource":"local","message":{"role":"user","content":"<local-command-stdout>\u001b[2mCompacted \u001b[22m</local-command-stdout>"}}'
+print -rl -- "$compact_command" "$compact_output" >> "$clog"
+check "native local compaction completion leaves an idle prompt" "$(cstate)" idle
+crecord busy
+check "local compact output cannot override a busy native process" "$(cstate)" timeout
+crecord idle
+print -r -- "$compact_command" >> "$clog"
+print -r -- "$compact_output" | jq -c 'del(.rowSource)' >> "$clog"
+check "typed compact output cannot claim completion" "$(cstate)" timeout
+print -rl -- '{"type":"assistant","message":{"stop_reason":"end_turn"}}' "$compact_output" >> "$clog"
+check "local compact output without its command cannot claim completion" "$(cstate)" timeout
+print -r -- "$compact_command" | jq -c '.message.content |= sub("/compact";"/other")' >> "$clog"
+print -r -- "$compact_output" >> "$clog"
+check "another local command cannot claim compaction completion" "$(cstate)" timeout
 print -r -- '{"type":"assistant","message":{"stop_reason":"end_turn"}}' >> "$clog"
 printf 'fixture reply\n────\n❯ unsent words\n────\n' > "$CLAUDE_CAPTURE"
 check "unsent terminal input blocks closing an otherwise idle turn" "$(cstate)" blocked
@@ -1140,8 +1182,13 @@ run_lane --close "$csid"
 check "close refuses that pending input" "${RC}" 1
 excludes "refusal sends no keys" "$(<"${TMUX_LOG}")" "send-keys"
 printf 'fixture reply\n────\n❯ \n────\n' > "$CLAUDE_CAPTURE"
+print -r -- "$interruption" >> "$clog"
+print -r -- "agents${US}claude:${csid}${US}1${US}%28${US}8059${US}0${US}0${US}exec python3 ${(q)SCRIPT_DIR}/lib/claude_lane.py launch CLAUDE_CONFIG_DIR -- --resume ${csid}" > "$CLAUDE_PANES"
+run_lane --read "$csid"
+contains "a restored managed Claude retains its read handle" "$OUT" "fixture reply"
+check "a restored interrupted Claude can be waited on" "$(cstate)" idle
 LC_ALL=C run_lane --close "$csid"
-check "a native graceful exit returns success in the C locale" "${RC}" 0
+check "a restored interrupted Claude exits gracefully in the C locale" "${RC}" 0
 contains "its resume stays on the custom profile" "${OUT}" "'CLAUDE_CONFIG_DIR=${cprofile}'"
 contains "its resume uses that credential store and native executable" "${OUT}" "CLAUDE_SECURESTORAGE_CONFIG_DIR=${BASE}/native-store ${HOME}/.local/bin/claude --resume ${csid}"
 contains "its resume requires the caller's original provider configuration" "${OUT}" 'test "${ANTHROPIC_API_KEY+set}" = set'
@@ -1300,7 +1347,7 @@ run_lane --close lane-a
 check "a finished lane closes with exit 0" "${RC}" "0"
 check "after one look at its session" "$(<"${HELPER_LOG}")" "close-check ${SID_L}"
 check "its window is removed" "$(kills)" "kill-window -t @6 "
-check "by a kill that tmux itself guards with pane count, session and start command" "$(grep -c "^if-shell -F -t @6 #{&&:#{==:#{session_name},agents},#{&&:#{==:#{window_panes},1},#{&&:#{==:#{@flakelab_session},${SID_L}},#{||:#{==:#{pane_start_command},codex resume ${SID_L}},#{==:#{pane_start_command},\"codex resume ${SID_L}\"}}}}} kill-window -t @6\$" "${TMUX_LOG}")" "1"
+check "by a kill guarded in the owning session's context" "$(grep -c "^if-shell -F -t agents:@6 #{&&:#{==:#{session_name},agents},#{&&:#{==:#{window_panes},1},#{&&:#{==:#{@flakelab_session},${SID_L}},#{||:#{==:#{pane_start_command},codex resume ${SID_L}},#{==:#{pane_start_command},\"codex resume ${SID_L}\"}}}}} kill-window -t @6\$" "${TMUX_LOG}")" "1"
 check "stdout is the command that reopens it" "${OUT}" "cd ${(q)WORK} && codex resume ${SID_L}"
 fresh; windows
 run_lane --close argv
