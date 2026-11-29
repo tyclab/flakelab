@@ -228,6 +228,15 @@ Read for this topic; paths below are relative to the repository root unless stat
   selection is the named branches, so a 0 there says those went, not that the
   repo is clean: a plan with candidates exits 1, the act that removed its
   names exits 0.
+  To retire a specific linked checkout while retaining its branch, plan with
+  `gitcleaner --repo <clone> --worktree <absolute-path> --json`, then repeat
+  that selection with `--yes`. Repeat `--worktree` for several checkouts in
+  the same clone. This mode performs no fetch, fast-forward, prune, or branch
+  deletion; ordinary branch eligibility rules remain unchanged. Detached
+  commits must be reachable from an existing branch or tag. Main/default
+  checkouts, uncommitted or untracked files, locks, and readable Linux process
+  working directories block removal. The selected `worktrees` JSON rows carry
+  `sha`, `branch`, `kept_ref`, and `blocker`; an unknown path is an error.
 - `gitpublisher` supports GitLab remotes only. For this GitHub repository,
   use `git push` and `gh pr create` after the same local checks. On GitLab,
   `gitpublisher` publishes the working tree as an MR (branch, commit through

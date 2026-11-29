@@ -1020,6 +1020,105 @@ check "it is gone from the server, the fork's and the reopened PR's are not" "$(
   "${ALL_REMOTE/left-merged /}"
 unset GITCLEANER_REQUESTS_DIR GITCLEANER_OPEN_TARGET GITCLEANER_PROTECTED GITCLEANER_RECORD_DEFAULT
 
+build_fixture retire; R="${FIXTURE_ROOTS}/repo"; WT="${BASE}/retired checkout"
+git -C "${R}" worktree add -q --detach "${WT}" main
+git -C "${R}" worktree add -q "${BASE}/retired-unpublished" local-only
+RETIRED_SHA="$(git -C "${R}" rev-parse local-only)"
+BEFORE_REFS="$(git -C "${R}" show-ref)"
+BEFORE_WORKTREES="$(git -C "${R}" worktree list --porcelain)"
+# A local checkout retirement does not need a working remote or prune stale entries.
+git -C "${R}" remote set-url origin "${BASE}/does-not-exist.git"
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --worktree "${BASE}/retired-unpublished" --json < /dev/null 2>/dev/null)"; RC=$?
+check "explicit worktree plan reports work left" "${RC}" "1"
+check "the plan includes both detached and unpublished checkouts" "$(print -r -- "${OUT}" | jq -r '.found.worktrees')" "2"
+check "the plan retains the unpublished branch" "$(print -r -- "${OUT}" | jq -r '.repos[0].worktrees[1].kept_ref')" "refs/heads/local-only"
+check "the plan changes no checkout registrations" "$(git -C "${R}" worktree list --porcelain)" "${BEFORE_WORKTREES}"
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --worktree "${BASE}/retired-unpublished" --worktree "${WT}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+check "explicit worktree retirement exits zero" "${RC}" "0"
+check "repeating a path removes it only once" "$(print -r -- "${OUT}" | jq -r '.removed.worktrees')" "2"
+[[ ! -e "${WT}" && ! -e "${BASE}/retired-unpublished" ]] && ok "both selected directories are removed" || bad "both selected directories are removed"
+check "every ref is retained, including unpublished commits" "$(git -C "${R}" show-ref)" "${BEFORE_REFS}"
+check "unpublished branch still resolves to its exact commit" "$(git -C "${R}" rev-parse local-only)" "${RETIRED_SHA}"
+contains "an unrelated stale registration is not pruned" "$(git -C "${R}" worktree list --porcelain)" "wt-gone"
+
+git -C "${R}" worktree add -q --detach "${WT}" main
+print -r -- changed >> "${WT}/f"
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+check "dirty selected checkout is held back" "${RC}" "1"
+check "dirty checkout blocker is reported" "$(print -r -- "${OUT}" | jq -r '.repos[0].worktrees[0].blocker')" "uncommitted or untracked changes"
+contains "tracked changes are preserved" "$(cat "${WT}/f")" "changed"
+git -C "${WT}" restore f
+print -r -- unpublished > "${WT}/untracked"
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+check "untracked files block retirement" "${RC}" "1"
+check "untracked content is preserved" "$(cat "${WT}/untracked")" "unpublished"
+rm "${WT}/untracked"
+git -C "${R}" worktree lock --reason "agent pid $$" "${WT}"
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+check "live worktree lock blocks retirement" "${RC}" "1"
+check "the lock remains intact" "$(print -r -- "${OUT}" | jq -r '.repos[0].worktrees[0].blocker')" "locked agent pid $$"
+git -C "${R}" worktree unlock "${WT}"
+OUT="$(cd "${WT}" && zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+check "the caller's active checkout is protected" "${RC}" "1"
+check "active checkout reason is reported" "$(print -r -- "${OUT}" | jq -r '.repos[0].worktrees[0].blocker')" "active working directory"
+if [[ -d /proc/self ]]; then
+  (cd "${WT}" && exec sleep 30) &
+  ACTIVE_PID=$!
+  for attempt in {1..50}; do
+    [[ "$(readlink "/proc/${ACTIVE_PID}/cwd" 2>/dev/null)" == "${WT}" ]] && break
+    sleep 0.01
+  done
+  OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+  kill "${ACTIVE_PID}"; wait "${ACTIVE_PID}" 2>/dev/null
+  check "another process's active checkout is protected" "${RC}" "1"
+  check "the holding process is named" "$(print -r -- "${OUT}" | jq -r '.repos[0].worktrees[0].blocker')" "active process ${ACTIVE_PID}"
+fi
+print -r -- unique > "${WT}/unique"
+git -C "${WT}" add unique; git -C "${WT}" commit -qm detached-only
+DETACHED_SHA="$(git -C "${WT}" rev-parse HEAD)"
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+check "detached commits held only by HEAD or reflog block retirement" "${RC}" "1"
+check "unreachable detached HEAD is retained" "$(git -C "${WT}" rev-parse HEAD)" "${DETACHED_SHA}"
+check "reachability blocker is reported" "$(print -r -- "${OUT}" | jq -r '.repos[0].worktrees[0].blocker')" "detached HEAD is not reachable from a branch or tag"
+git -C "${R}" tag saved-detached "${DETACHED_SHA}"
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+check "an existing tag preserves a detached checkout's commits" "${RC}" "0"
+check "the retained tag is named" "$(print -r -- "${OUT}" | jq -r '.repos[0].worktrees[0].kept_ref')" "refs/tags/saved-detached"
+check "tag still resolves to the detached commit" "$(git -C "${R}" rev-parse saved-detached)" "${DETACHED_SHA}"
+
+git -C "${R}" worktree add -q --detach "${WT}" main
+mkdir "${BASE}/retire-git"
+cat > "${BASE}/retire-git/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *" status --porcelain --untracked-files=all" && ! -e "$RETIRE_RACE_MARK" ]]; then
+  "$REAL_GIT" "$@" || exit
+  touch "$RETIRE_RACE_MARK"
+  "$REAL_GIT" -C "$RETIRE_RACE_WT" commit --allow-empty -qm concurrent
+  "$REAL_GIT" -C "$RETIRE_RACE_WT" tag concurrent-tip
+  exit 0
+fi
+exec "$REAL_GIT" "$@"
+EOF
+chmod +x "${BASE}/retire-git/git"
+OUT="$(REAL_GIT="$(command -v git)" RETIRE_RACE_MARK="${BASE}/retire-race" RETIRE_RACE_WT="${WT}" PATH="${BASE}/retire-git:${PATH}" zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+check "a concurrent HEAD change refuses retirement" "${RC}" "2"
+check "the eligibility recheck names the changed HEAD" "$(print -r -- "${OUT}" | jq -r '.repos[0].worktrees[0].blocker')" "checkout HEAD changed since eligibility check"
+check "the concurrent commit and its checkout survive" "$(git -C "${WT}" rev-parse HEAD)" "$(git -C "${R}" rev-parse concurrent-tip)"
+git -C "${R}" worktree remove "${WT}"
+
+git -C "${R}" switch -q local-only
+git -C "${R}" worktree add -q "${WT}" main
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --worktree "${R}" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+check "main and default checkouts cannot be retired" "${RC}" "1"
+check "both checkout guards are reported" "$(print -r -- "${OUT}" | jq -r '[.repos[0].worktrees[].blocker] | join(",")')" "default branch checkout,main checkout"
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${BASE}/unknown" --yes --json < /dev/null 2>/dev/null)"; RC=$?
+check "an unregistered selection fails instead of claiming success" "${RC}" "2"
+check "failed selection marks JSON unsuccessful" "$(print -r -- "${OUT}" | jq -r '.ok')" "false"
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree relative --json < /dev/null 2>/dev/null)"; RC=$?
+check "relative worktree paths are rejected" "${RC}" "2"
+OUT="$(zsh "${CLEANER}" --repo "${R}" --worktree "${WT}" --only local-only --json < /dev/null 2>/dev/null)"; RC=$?
+check "branch and worktree selections cannot be combined" "${RC}" "2"
+
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"
 (( FAIL == 0 ))
