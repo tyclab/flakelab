@@ -236,7 +236,10 @@ Read for this topic; paths below are relative to the repository root unless stat
   commits must be reachable from an existing branch or tag. Main/default
   checkouts, uncommitted or untracked files, locks, and readable Linux process
   working directories block removal. The selected `worktrees` JSON rows carry
-  `sha`, `branch`, `kept_ref`, and `blocker`; an unknown path is an error.
+  `sha`, `branch`, `kept_ref`, `blocker`, and `ignored`; an unknown path is an error.
+  `ignored` (also on `parked` rows) lists the gitignored files and directories
+  the removal deletes, since `git worktree remove` takes them without asking:
+  read it in the plan before `--yes`.
 - `gitpublisher` supports GitLab remotes only. For this GitHub repository,
   use `git push` and `gh pr create` after the same local checks. On GitLab,
   `gitpublisher` publishes the working tree as an MR (branch, commit through

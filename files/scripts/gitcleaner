@@ -96,6 +96,12 @@ tag. Main and default-branch checkouts, dirty/untracked files, locks, and
 checkouts in use by a process (readable /proc cwd on Linux) block removal.
 Plan with --json first, then repeat the selection with --yes; guards run again.
 
+Removing a worktree deletes its gitignored files (secrets, local builds), which
+no status shows. Each worktree row names them under `ignored` (a wholly ignored
+directory as one entry), in the plan and again in the run that removes it; a
+parked worktree's row does the same. A checkout whose ignored files cannot be
+listed is not removed.
+
 Every deletion prints the SHA it removed, so the undo is the
 `git branch <name> <sha>` (or, for a server branch, the `git push`) already on
 your screen.
@@ -280,10 +286,28 @@ pid_alive() {
   ps -p "$1" >/dev/null 2>&1
 }
 
+# `git worktree remove` deletes gitignored files without asking, and a clean `git status` never shows them
+# (secrets, .env, local builds). ignored_paths <checkout> lists what a removal would take: IGNORED holds the
+# paths, a wholly ignored directory as one entry ("node_modules/"); IGNORED_JSON is the same list as
+# one-line JSON, which a tab-separated record carries for any path. Unreadable fails: no list, no removal.
+ignored_paths() {
+  local _raw
+  IGNORED=() IGNORED_JSON="[]"
+  _raw="$(git -C "$1" ls-files -z --others --ignored --exclude-standard --directory 2>/dev/null)" || return 1
+  IGNORED=(${(0)_raw})
+  IGNORED_JSON="$(print -rn -- "${(pj:\0:)IGNORED}" | jq -R -s -c 'split("\u0000") | map(select(length > 0))')" || return 1
+}
+
+# The ignored paths as the person reads them, after a verb (default "deletes"): nothing when there are none.
+ignored_note() {
+  (( ${#IGNORED} )) || return 0
+  print -rn -- "; ${1:-deletes} ${#IGNORED} ignored: ${(j:, :)${(@q+)IGNORED}}"
+}
+
 # Selection preserves refs; unlike --unpark, it never makes a branch eligible for deletion.
 selected_worktree_state() {
   local repo="$1" wt="$2" line listed_path="" dirty proc_cwd active_cwd
-  WT_SHA="" WT_BRANCH="" WT_BLOCKER="" WT_KEEP_REF=""
+  WT_SHA="" WT_BRANCH="" WT_BLOCKER="" WT_KEEP_REF="" IGNORED=() IGNORED_JSON="[]"
   if ! git -C "${repo}" worktree list --porcelain -z > "${WORKDIR}/worktrees"; then
     WT_BLOCKER="cannot read worktree list"; return 2
   fi
@@ -304,6 +328,8 @@ selected_worktree_state() {
   [[ -d "${wt}" && -f "${wt}/.git" && -n "${WT_SHA}" ]] || {
     WT_BLOCKER="linked checkout is missing or unreadable"; return 2
   }
+  # Listed for a held-back checkout too: the run that removes it once the blocker is gone names them again.
+  ignored_paths "${wt}" || { WT_BLOCKER="cannot list ignored files"; return 2 }
   if ! dirty="$(git -C "${wt}" status --porcelain --untracked-files=all 2>/dev/null)"; then
     WT_BLOCKER="cannot read checkout status"; return 2
   fi
@@ -332,8 +358,9 @@ selected_worktree_state() {
 }
 
 clean_selected_worktrees() {
-  local repo="$1" default_branch wt sha branch keep_ref action out
-  local WT_SHA WT_BRANCH WT_BLOCKER WT_KEEP_REF
+  local repo="$1" default_branch wt sha branch keep_ref action out verb
+  local WT_SHA WT_BRANCH WT_BLOCKER WT_KEEP_REF IGNORED_JSON
+  local -a IGNORED
   local -i state_rc
   default_branch="$(git -C "${repo}" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null)"
   default_branch="${default_branch#origin/}"
@@ -351,7 +378,7 @@ clean_selected_worktrees() {
     if (( state_rc == 0 )) && [[ "${MODE}" != report ]]; then
       action=kept
       if [[ "${MODE}" == ask ]]; then
-        prompt_keys "remove worktree ${wt} (keep ${keep_ref})?" "y/N/q"
+        prompt_keys "remove worktree ${wt} (keep ${keep_ref}$(ignored_note))?" "y/N/q"
         [[ "${PROMPT_KEY}" == [qQ] ]] && QUIT_ALL=1
       fi
       if [[ "${MODE}" == delete || "${PROMPT_KEY-}" == [yY] ]]; then
@@ -374,9 +401,10 @@ clean_selected_worktrees() {
     elif (( state_rc == 1 )); then
       action=blocked
     fi
-    say "  ${action} worktree ${wt} ${sha} (${WT_BLOCKER:-keep ${keep_ref}})"
+    verb=deletes; [[ "${action}" == removed ]] && verb=deleted
+    say "  ${action} worktree ${wt} ${sha} (${WT_BLOCKER:-keep ${keep_ref}}$(ignored_note "${verb}"))"
     WT_BLOCKER="${WT_BLOCKER//[$'\t\r\n']/ }"
-    rec_line SELECTED_WT "${wt}" "${action}" "${sha}" "${branch}" "${keep_ref}" "${WT_BLOCKER}"
+    rec_line SELECTED_WT "${wt}" "${action}" "${sha}" "${branch}" "${keep_ref}" "${WT_BLOCKER}" "${IGNORED_JSON}"
   done
   return 0
 }
@@ -790,42 +818,50 @@ clean_repo() {
     if ! branch_unchanged "${_b}"; then
       _out="branch tip changed since eligibility check"
       print -r -u2 -- "  ${C_RED}FAILED${C_RESET} to unpark ${_b}: ${_out}"
-      rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" failed "${_out}"
+      rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" failed "${_out}" "${IGNORED_JSON}"
       (( FAILED_BRANCHES++ )); return
     fi
     if [[ "${_wt}" == "${repo}" ]]; then
       if ! _out="$(git -C "${repo}" switch -q "${default_branch}" 2>&1)"; then
         print -r -u2 -- "  ${C_RED}FAILED${C_RESET} to switch ${repo} to ${default_branch}: ${_out}"
-        rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" failed "${_out}"
+        rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" failed "${_out}" "${IGNORED_JSON}"
         (( FAILED_BRANCHES++ )); return
       fi
       say "  ${C_GREEN}switched${C_RESET} to ${default_branch} ${C_DIM}(was ${_b})${C_RESET}"
     else
+      # Read again at the removal: the record names what this removal took, not what the plan saw.
+      if ! ignored_paths "${_wt}"; then
+        _out="cannot list ignored files"
+        print -r -u2 -- "  ${C_RED}FAILED${C_RESET} to remove worktree ${_wt}: ${_out}"
+        rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" failed "${_out}" "${IGNORED_JSON}"
+        (( FAILED_BRANCHES++ )); return
+      fi
       [[ -n "${_lock}" ]] && git -C "${repo}" worktree unlock "${_wt}" >/dev/null 2>&1
       if ! _out="$(git -C "${repo}" worktree remove "${_wt}" 2>&1)"; then
         [[ -n "${_lock}" ]] && git -C "${repo}" worktree lock --reason "${${_lock#locked}# }" "${_wt}" >/dev/null 2>&1
         print -r -u2 -- "  ${C_RED}FAILED${C_RESET} to remove worktree ${_wt}: ${_out}"
-        rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" failed "${_out}"
+        rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" failed "${_out}" "${IGNORED_JSON}"
         (( FAILED_BRANCHES++ )); return
       fi
-      say "  ${C_GREEN}removed worktree${C_RESET} ${_wt}"
+      say "  ${C_GREEN}removed worktree${C_RESET} ${_wt}${C_DIM}$(ignored_note deleted)${C_RESET}"
     fi
     if ! branch_unchanged "${_b}"; then
       _out="branch tip changed since eligibility check"
     elif git -C "${repo}" branch -D "${_b}" >/dev/null 2>&1; then
       say "  ${C_GREEN}deleted${C_RESET} ${_b} ${C_DIM}(${_why}) — restore: git -C ${repo} branch ${_b} ${_sha}${C_RESET}"
-      rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" unparked ""
+      rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" unparked "" "${IGNORED_JSON}"
       (( GONE_PARKED++ ))
       return
     else
       _out="branch -D refused"
     fi
     print -r -u2 -- "  ${C_RED}FAILED${C_RESET} to delete ${_b}: ${_out}"
-    rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" failed "${_out}"
+    rec_line PARKED "${_b}" "${_why}" "${_sha}" "${_wt}" failed "${_out}" "${IGNORED_JSON}"
     (( FAILED_BRANCHES++ ))
   }
 
-  local wt lock pid what blocker hint question
+  local wt lock pid what blocker hint question IGNORED_JSON
+  local -a IGNORED
   local -i may_act=0
   for line in "${parked[@]}"; do
     (( QUIT_ALL )) && break
@@ -833,13 +869,14 @@ clean_repo() {
     b="${line%%$'\t'*}"; reason="${line#*$'\t'}"
     wt="${held_path[${b}]}"; lock="${held_lock[${b}]-}"
     sha="$(git -C "${repo}" rev-parse --short "${checked_sha[${b}]}" 2>/dev/null)"
-    blocker=""
+    blocker="" IGNORED=() IGNORED_JSON="[]"
     if [[ "${wt}" == "${repo}" ]]; then
       what="checked out here"
       [[ -n "$(git -C "${repo}" status --porcelain --untracked-files=no 2>/dev/null)" ]] && blocker="uncommitted changes"
     else
       what="worktree ${wt}"
-      [[ -n "$(git -C "${wt}" status --porcelain 2>/dev/null)" ]] && blocker="uncommitted or untracked changes"
+      ignored_paths "${wt}" || blocker="cannot list ignored files"
+      [[ -z "${blocker}" && -n "$(git -C "${wt}" status --porcelain 2>/dev/null)" ]] && blocker="uncommitted or untracked changes"
       # A lock names its holder's pid when a tool set it (Claude Code does); one that names none, or a live one, stands.
       if [[ -z "${blocker}" && -n "${lock}" ]]; then
         pid=""; [[ "${lock}" =~ 'pid ([0-9]+)' ]] && pid="${match[1]}"
@@ -856,17 +893,17 @@ clean_repo() {
       elif [[ "${wt}" == "${repo}" ]]; then hint="switch to ${default_branch} first, or --unpark"
       else hint="remove the worktree first, or --unpark"
       fi
-      say "  ${C_YELLOW}parked${C_RESET} ${b} ${C_DIM}(${reason}; ${what}) — ${hint}${C_RESET}"
-      rec_line PARKED "${b}" "${reason}" "${sha}" "${wt}" "$([[ -n "${blocker}" ]] && print blocked || print reported)" "${blocker}"
+      say "  ${C_YELLOW}parked${C_RESET} ${b} ${C_DIM}(${reason}; ${what}$(ignored_note)) — ${hint}${C_RESET}"
+      rec_line PARKED "${b}" "${reason}" "${sha}" "${wt}" "$([[ -n "${blocker}" ]] && print blocked || print reported)" "${blocker}" "${IGNORED_JSON}"
       continue
     fi
-    question="remove worktree ${wt} and delete ${b} (${reason})?"
+    question="remove worktree ${wt} and delete ${b} (${reason}$(ignored_note))?"
     [[ "${wt}" == "${repo}" ]] && question="switch to ${default_branch} and delete ${b} (${reason})?"
     # Moving a checkout is asked one at a time: "a" agreed to deleting branches, not to this.
     if confirm "${question}" each; then
       unpark "${b}" "${reason}" "${sha}" "${wt}" "${lock}"
     else
-      rec_line PARKED "${b}" "${reason}" "${sha}" "${wt}" kept ""
+      rec_line PARKED "${b}" "${reason}" "${sha}" "${wt}" kept "" "${IGNORED_JSON}"
       (( QUIT_ALL )) || say "  ${C_DIM}kept${C_RESET} ${b} ${C_DIM}(${what})${C_RESET}"
     fi
   done
@@ -925,8 +962,8 @@ render_json() {
       --arg skipped "$(grep -m1 $'^SKIP\t' "${rec}" 2>/dev/null | cut -f3)" \
       --argjson branches "$(grep $'^BRANCH\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({name: .[0], reason: .[1], sha: .[2], action: .[3]})')" \
       --argjson worktrees "$(grep $'^WT\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({entry: .[0], action: .[1]})')" \
-      --argjson selected_worktrees "$(grep $'^SELECTED_WT\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({entry: .[0], action: .[1], sha: .[2], branch: (.[3] | select(length > 0)) // null, kept_ref: (.[4] | select(length > 0)) // null, blocker: (.[5] | select(length > 0)) // null})')" \
-      --argjson parked "$(grep $'^PARKED\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({name: .[0], reason: .[1], sha: .[2], checkout: .[3], action: .[4], blocker: (if (.[5] // "") == "" then null else .[5] end)})')" \
+      --argjson selected_worktrees "$(grep $'^SELECTED_WT\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({entry: .[0], action: .[1], sha: .[2], branch: (.[3] | select(length > 0)) // null, kept_ref: (.[4] | select(length > 0)) // null, blocker: (.[5] | select(length > 0)) // null, ignored: ((.[6] // "[]") | fromjson)})')" \
+      --argjson parked "$(grep $'^PARKED\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({name: .[0], reason: .[1], sha: .[2], checkout: .[3], action: .[4], blocker: (if (.[5] // "") == "" then null else .[5] end), ignored: ((.[6] // "[]") | fromjson)})')" \
       --argjson remote "$(grep $'^REMOTE\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({name: .[0], reason: .[1], sha: .[2], action: .[3], blocker: (if (.[4] // "") == "" then null else .[4] end)})')" \
       '{path: $path,
         default_branch: (if $default_branch == "" then null else $default_branch end),
