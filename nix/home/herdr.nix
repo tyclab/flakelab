@@ -19,6 +19,17 @@ let
     "CLAUDE_CODE_SESSION_ID"
     "CLAUDE_CODE_REMOTE_SESSION_ID"
     "CLAUDE_CODE_EXECPATH"
+    "CLAUDE_CODE_RESUME_INTERRUPTED_TURN"
+    "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS"
+    "CLAUDE_CODE_RESUME_PROMPT"
+    "CLAUDE_CODE_RESUME_REASON"
+    "CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS"
+    "CLAUDE_CODE_RESUME_SOURCE_ALIVE"
+    "CLAUDE_CODE_RESUME_FROM_SESSION"
+    "CLAUDE_CODE_WORKER_EPOCH"
+    "CLAUDE_CODE_SESSION_KIND"
+    "CLAUDE_BG_POST_CLEAR_RESPAWN"
+    "CLAUDE_BG_CARRIED_PROMPTS_SHA256"
     "CLAUDE_CONFIG_DIR"
     "CLAUDE_SECURESTORAGE_CONFIG_DIR"
     "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"
@@ -54,11 +65,16 @@ let
   '';
   start = pkgs.writeShellScript "flakelab-herdr-start" ''
     unset ${lib.concatStringsSep " " identity}
+    export FLAKELAB_SESSIONS_BACKEND=herdr
+    ${lib.optionalString (cfg.stateRoot != null) ''
+      export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}
+    ''}
     # Login startup supplies agent launchers; WSLg defaults require real sockets.
     exec ${pkgs.python3}/bin/python3 ${../../files/scripts/lib/herdr_start.py} \
       ${lib.optionalString flakelab.isWsl "--wsl"} \
       ${lib.escapeShellArg (lib.getExe osConfig.users.users.${cfg.username}.shell)} \
-      ${pkgs.herdr-core}/bin/hc
+      ${pkgs.herdr-core}/bin/hc \
+      ${sessionPython}/bin/python3 ${../../files/scripts}/lib/herdr_sessions.py --reconcile
   '';
   coreSettings = lib.optionalAttrs native { shell = [ "${recovery}" ]; };
   programRuns = lib.optionalAttrs (native && cfg.installHerdrApp) {
@@ -102,7 +118,13 @@ in
 
   systemd.user.services = lib.optionalAttrs native {
     flakelab-herdr-start = lib.recursiveUpdate neverRestartedByActivation {
-      Unit.Description = "flakelab: start Herdr for saved conversation recovery";
+      Unit = {
+        Description = "flakelab: start Herdr for saved conversation recovery";
+        # Dependency startup at boot is allowed. sd-switch must also leave a
+        # newly installed unit alone; X-RestartIfChanged only protects old ones.
+        RefuseManualStart = true;
+        RefuseManualStop = true;
+      };
       Service = {
         Type = "oneshot";
         RemainAfterExit = true;

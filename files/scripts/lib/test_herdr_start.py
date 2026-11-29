@@ -3,10 +3,12 @@
 
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from herdr_start import wslg_environment
+from herdr_start import main, wslg_environment
 
 
 class WslgEnvironmentTests(unittest.TestCase):
@@ -55,6 +57,31 @@ class WslgEnvironmentTests(unittest.TestCase):
 
     def test_missing_fallbacks_remove_stale_displays_only(self):
         self.assertEqual(self.environment({"DISPLAY": ":8", "WAYLAND_DISPLAY": "/missing", "HC_SESSION": "private"}), {"HC_SESSION": "private"})
+
+    def test_failed_core_start_does_not_run_recovery(self):
+        core = self.root / "fake core"
+        core.write_text("#!/bin/sh\nexit 7\n")
+        core.chmod(0o700)
+        marker = self.root / "recovery"
+        with patch("sys.argv", ["herdr_start", "/bin/sh", str(core), "touch", str(marker)]), patch("os.execvpe") as execute:
+            main()
+        args = execute.call_args.args[1]
+        # Use the system shell without login setup for the disposable command.
+        result = subprocess.run(["sh", "-c", *args[2:]], check=False)
+        self.assertEqual(result.returncode, 7)
+        self.assertFalse(marker.exists())
+
+    def test_recovery_argv_is_literal_after_successful_core_start(self):
+        core = self.root / "fake core"
+        core.write_text('#!/bin/sh\n[ "$1 $2" = "server start" ]\n')
+        core.chmod(0o700)
+        marker = self.root / "literal $(false) marker"
+        with patch("sys.argv", ["herdr_start", "/bin/sh", str(core), "touch", str(marker)]), patch("os.execvpe") as execute:
+            main()
+        args = execute.call_args.args[1]
+        result = subprocess.run(["sh", "-c", *args[2:]], check=False)
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(marker.exists())
 
 
 if __name__ == "__main__":

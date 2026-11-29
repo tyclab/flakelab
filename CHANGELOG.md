@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Added
 
+- Optional `sessionsBackend = "herdr"` runs Claude and Codex leads and workers in Herdr's built-in agent tree, with native messages, state, compact and close controls. Recovery retains conversation IDs, current model/effort and parent relationships without replaying briefs; Codex goals/queued input and failed launches stay visible until explicitly resumed. Codex keeps its shared app-server, and Claude keeps the normal tycswap launcher. Existing tmux lanes require an explicit import and client handoff.
 - Bare `claude` at an interactive zsh prompt offers Mythos, Fable and Opus. Enter keeps the configured model. A queued `tycswap start --next mythos` takes precedence.
 - The terminal menu offers the commands available on this target, including MCP accounts, notifications, the Windows tray, provisioning and repository tools. Choose an action and its flags to run the same command as in a shell.
 - On WSL, TycSnap remembers Windows Terminal panes across restarts, including shell directories, saved titles, foreground sessions and attached tmux windows. Use `flakelab tycsnap` to recover saved tabs or retry a restore. Use `flakelab tycsnap --name TITLE` to name a pane.

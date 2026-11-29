@@ -2,6 +2,10 @@
 
 set -uo pipefail
 
+if [[ "${FLAKELAB_SESSIONS_BACKEND:-tmux}" == herdr ]]; then
+  exec python3 "${0:A:h}/lib/herdr_sessions.py" --dispatch "$@"
+fi
+
 #
 # claude-sessions — the agent sessions running in this distro (Claude Code,
 # Codex): list them, host them in tmux so they outlive their
@@ -609,6 +613,7 @@ gather() {
       IFS="$US" read -r wid wname <<<"$host"
       for record in "${sessions[@]}"; do
         IFS="$US" read -r sid cwd <<<"$record"
+        [[ -n "$sid" && ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
         prefix="${tool}${US}${p}${US}${age:-0}${US}"
         suffix="${US}${cwd}${US}${wid:-}${US}${wname:-}${US}${group}${US}${profile}"
         # A managed window names the lane it launched. Codex can change the
@@ -629,6 +634,7 @@ gather() {
           [[ -n "$sid" ]] && { [[ "${args[2]:-}" == app-server || -n "${WINDOW_SESSION[${wid:-none}]:-}" ]] && ASK[$sid]=1 }
         fi
         [[ -z "$sid" ]] && print -ru2 -- "note: ${tool} pid ${p} in ${cwd} has no local session id: starting or a client of a shared server; nothing to save or resume by this pid"
+        [[ -n "$sid" && ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
         ROWS+=("${prefix}${sid}${suffix}")
       done
     done
@@ -808,6 +814,7 @@ collect_pairs() {
     while IFS= read -r line; do
       [[ "$line" == \#* || -z "$line" ]] && continue
       parse_line "$line" || { print -ru2 -- "Error: invalid snapshot line in ${src}"; return 1 }
+      [[ ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${PL_SID}:"* ]] && continue
       PAIRS+=("${PL_TOOL}${US}${PL_CWD}${US}${PL_SID}${US}${PL_GROUP}${US}${PL_PROFILE}")
     done < "$src"
   else
@@ -1632,6 +1639,10 @@ restore_tab_foreground() {
     fi
   fi
   sid="$(jq -r '.agent.session // empty' <<<"$plan")"
+  if [[ -n "$sid" && ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]]; then
+    print -r -- "${sid} is managed in Herdr; no duplicate Windows Terminal session was opened."
+    return 0
+  fi
   [[ -n "$sid" ]] || return 0
   tool="$(jq -r '.agent.tool' <<<"$plan")"
   group="$(jq -r '.agent.group' <<<"$plan")"

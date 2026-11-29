@@ -203,6 +203,10 @@ rec {
   # After an auto-switch tick: tells Claude sessions parked on a usage-limit banner
   # to go on once the live account of their store has room for the limit they hit.
   claude-wake-parked = pkgs.writeShellScriptBin "claude-wake-parked" ''
+    export FLAKELAB_SESSIONS_BACKEND=${lib.escapeShellArg cfg.sessionsBackend}
+    ${lib.optionalString (cfg.stateRoot != null) ''
+      export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}
+    ''}
     export PATH=${
       bin [
         pkgs.zsh
@@ -211,6 +215,7 @@ rec {
         pkgs.gawk
         pkgs.jq
         pkgs.tmux
+        (pkgs.python3.withPackages (ps: [ ps.pyte ]))
       ]
     }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}:$PATH
     exec ${zsh} ${s}/claude-wake-parked "$@"

@@ -198,6 +198,24 @@ class Follow(NativeCase):
         self.stop.set()
         thread.join(3)
         self.assertFalse(thread.is_alive())
+
+    def test_native_registry_identity_changes_without_a_title_change(self):
+        # Claude's registry updates sessionId in the same PID file on /resume;
+        # the terminal title need not contain either UUID.
+        selected = {"session": SID, "model": "claude-fable-5-2", "effort": "xhigh"}
+        thread = hc.follow(self.core.path, self.core.id, "t1", self.identities.put,
+                           self.errors.put, self.stop, identity_reader=lambda _: dict(selected))
+        try:
+            self.assertEqual(self.identities.get(timeout=3)["session"], SID)
+            selected.update(session=OTHER, effort="high")
+            self.core.event("heartbeat", {"seq": 11})
+            changed = self.identities.get(timeout=3)
+            self.assertEqual((changed["session"], changed["effort"]), (OTHER, "high"))
+            self.assertEqual(self.native.calls, [])
+        finally:
+            self.stop.set()
+            thread.join(3)
+        self.assertFalse(thread.is_alive())
         self.assertTrue(all(method in ("hello", "events.subscribe", "terminal.get") for method, _ in self.core.calls))
 
     def test_missed_snapshot_skips_old_events_and_switches_identity(self):

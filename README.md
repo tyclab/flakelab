@@ -260,7 +260,7 @@ them all, and the table has the daily ones.
 | `flakelab clone`          | clone / fetch GitLab group, GitHub owner and extra repos                     |
 | `flakelab doctor`         | diagnose a provisioned distro                                                |
 | `flakelab backup`         | payload + optional shared state root                                         |
-| `flakelab sessions`       | running agent sessions; `--start`/`--attach` host one in tmux; `--close`     |
+| `flakelab sessions`       | running agents in tmux or Herdr; `--start`, `--attach`, `--close`            |
 | `tycswap`                 | the account switcher: stored logins per agent CLI; a switch without a logout |
 | `flakelab notify`         | a push (ntfy, a JSON webhook) when a session waits on you; the hooks call it |
 | `flakelab web`            | the dashboard in a browser: tycswap logins, sessions, switch, start          |
@@ -579,7 +579,7 @@ snapshots the running agent sessions (Claude Code, Codex) every
 `sessionsAutosaveInterval` (default 5 min), one file per box and boot (the file
 name carries the hostname and the machine id, so two boxes that share a
 hostname and a synced state root never read each other's). After a crash,
-`flakelab sessions --resume` prints — and on WSL `--open` reopens — every
+With the default tmux backend, `flakelab sessions --resume` prints — and on WSL `--open` reopens — every
 session that was open here; `flakelab sessions --recent` lists the ones closed
 in the last day.
 
@@ -768,7 +768,7 @@ directory; it is not restored and can be deleted by hand. A box that still
 holds a cswap store at `~/.local/share/claude-swap` copies it once with
 `tycswap migrate`.
 
-A session need not die with its terminal either: `flakelab sessions --start
+A session need not die with its terminal either: with `sessionsBackend = "tmux";` (the default), `flakelab sessions --start
 claude` (or `codex`) runs it in a window of the `agents` tmux session
 and attaches; close the tab, drop the SSH connection, and
 `flakelab sessions --attach` from any terminal joins it again. The table's
@@ -803,11 +803,65 @@ core alone. Both are pinned to a release in `flake.nix` as upstream's prebuilt
 binaries; neither updates a copy it cannot write, so a new release reaches a
 box through a bump of those pins.
 
+`sessionsBackend = "herdr";` starts new Claude and Codex conversations as native
+Herdr terminals. The app's built-in Agents tree groups workers under their lead;
+selecting a worker reaches its native client. Codex connects to the shared local
+app-server, and Claude starts through the normal tycswap launcher. Changing this
+option does not migrate running tmux sessions.
+
+Migration uses an explicit JSON manifest with `version: 1` and a `sessions`
+array. Every row names `session` (the full native UUID), `tool`, `cwd`, `name`,
+`model`, `effort`, and `parent` (an exact UUID, or null for an explicit root).
+Include every external ancestor. `flakelab sessions --import-plan FILE
+--expect-core ID` checks the whole graph without changing it; `--import FILE
+--expect-core ID` saves it atomically. Neither command stops an old client or
+opens a new one. Running external Claude clients block import. After the approved
+client handoff, `--reconcile --expect-core ID` opens the saved conversations.
+
+An agent starts a worker with `flakelab sessions --start codex DIR --prompt-file
+BRIEF --model gpt-6-astra --effort ultra --name WORKER` (or `--start claude` with
+its model and effort). Its native session identity supplies the parent; `--parent
+UUID` selects one explicitly. `--state UUID`, `--read UUID`, `--wait UUID`,
+`--send UUID --prompt-file MESSAGE`, `--steer UUID --prompt-file MESSAGE`,
+`--compact UUID` and `--close UUID` operate on the same saved conversation.
+Questions and approvals remain in their native flows; control commands do not
+answer them. Closing a lead requires closing its external workers first.
+
+Herdr recovery retains native IDs, models, effort and parent relationships in a
+machine-specific save. It never replays the original brief. On Codex 0.172.0,
+native resume can continue an active goal or dispatch queued input, so these
+conversations remain visible as **held** with the reason and an explicit
+`flakelab sessions --resume-held UUID` command. That command permits work to
+continue. Saved goals and queued messages remain untouched while held; a lead's
+row also lists held workers. Ordinary idle conversations reopen without input.
+Claude's native statusline callback records the current model and session effort,
+including changes before the next reply. An overridden statusline may leave these
+unobserved; recovery requires previously saved explicit settings in that case.
+The native callback has a 300 ms debounce, so a crash before it runs can lose a
+last-moment selection change. A failed launch with a known native ID keeps its
+terminal and parent relationship alive, shows the error, and waits for
+`--resume-held UUID`. Each explicit release permits one attempt to resume that
+same conversation; it never repeats the original brief. A missing native ID
+cannot be retried as a fresh conversation.
+
+Every worker that needs independent access and restoration is an external lane
+started through `flakelab sessions`. In-process helpers retain the history and
+parent state the native client keeps; the table reports retained helper history
+counts, not running helper processes. They do not become separate Herdr terminals.
+
+A new conversation while workers run belongs in a new lead terminal. If a lead
+uses native `/new` or `/resume` in its existing terminal, the saved original
+conversation still owns its workers. Their controls remain available, and the
+table explains the mismatch. Returning to the original conversation in that same
+terminal reunites the family. Herdr's immutable parent relationship prevents
+moving those running workers under a replacement lead terminal.
+
 On a wsl box the app runs in the distro and shows through WSLg: the Windows
 Start menu lists it as Herdr under the distro's name once WSL has started
-again after the switch. The core keeps the environment of whatever started it,
-so start the app from the Start menu or a login shell, not from inside a coding
-agent's session.
+again after the switch. A systemd drop-in removes agent and terminal identities
+from newly started cores. With the Herdr session backend, login startup also
+starts the core and reconciles saved conversations. Activation does not start or
+stop that boot service, restart an already running core, or move its terminals.
 
 ## Proxmox VM
 

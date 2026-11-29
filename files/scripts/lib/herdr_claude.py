@@ -12,6 +12,7 @@ import subprocess
 import time
 import uuid
 
+import claude_selection
 from herdr_core import Refusal
 
 
@@ -60,6 +61,25 @@ def registry(session):
     if len(found) != 1:
         raise Refusal(f"Expected one live native Claude for {sid}; found {len(found)}")
     return found[0]
+
+
+def current(terminal_info):
+    """The registry follows /resume and /clear in the same native process."""
+    found = []
+    for path in (HOME / ".claude/sessions").glob("*.json"):
+        try:
+            row = json.loads(path.read_text())
+            if (path.stat().st_uid == os.getuid() and isinstance(row, dict)
+                    and _process(row) and _descendant(row["pid"], terminal_info.get("pid"))):
+                session_id(row.get("sessionId"))
+                found.append(row)
+        except (OSError, ValueError, TypeError):
+            continue
+    if terminal_info.get("state") != "live" or len(found) != 1:
+        raise Refusal(f"Expected one live native Claude in the Herdr terminal; found {len(found)}")
+    native = found[0]
+    return {"session": native["sessionId"], "native": native,
+            **metadata(native["sessionId"], native=native)}
 
 
 def _descendant(pid, ancestor):
@@ -137,19 +157,25 @@ def input_marker(session):
     return None
 
 
-def metadata(session):
-    """Actual model and per-turn effort, not the launcher's mutable model alias."""
+def metadata(session, *, native=None):
+    """Current native selection; the last response is only historical evidence."""
+    selection = claude_selection.read(session_id(session), native)
+    result = {"selection_state": "captured" if selection else "unobserved"}
+    if selection:
+        result.update({key: selection[key] for key in ("model", "effort", "version", "observed_at")})
+        result["selection_native"] = selection["native"]
     path = _transcript(session)
     if path is None:
-        return {}
+        return result
+    result["transcript"] = str(path)
     for event in _events(path):
         if (isinstance(event, dict) and event.get("type") == "assistant"
                 and not event.get("isSidechain") and not event.get("isApiErrorMessage")):
             model = (event.get("message") or {}).get("model")
             if model and model != "<synthetic>":
-                return {"model": model, "effort": event.get("perTurnEffort", event.get("effort")),
-                        "version": event.get("version"), "transcript": str(path)}
-    return {"transcript": str(path)}
+                result.update(last_model=model, last_effort=event.get("perTurnEffort", event.get("effort")))
+                break
+    return result
 
 
 def observe(session, terminal_info):
@@ -172,7 +198,7 @@ def observe(session, terminal_info):
         state = "working"
     return {"state": state, "native": {key: native.get(key) for key in (
         "sessionId", "pid", "procStart", "status", "statusUpdatedAt", "version",
-        "messagingSocketPath")}, **metadata(session)}
+        "messagingSocketPath")}, **metadata(session, native=native)}
 
 
 def _messagable(row, idle_only=False):
@@ -469,7 +495,7 @@ def input_guard(session, core, expected=""):
     return after
 
 
-def lifecycle(session, core, command):
+def lifecycle(session, core, command, *, before_submit=None):
     if command not in ("/compact", "/exit"):
         raise Refusal("Only native compact or exit is a lifecycle command")
     before = input_guard(session, core)
@@ -478,5 +504,7 @@ def lifecycle(session, core, command):
     if (before["native"]["pid"], before["native"]["procStart"]) != (
             after["native"]["pid"], after["native"]["procStart"]):
         raise Refusal("Claude changed before submission; Enter was not sent")
+    if before_submit:
+        before_submit()
     core.call("terminal.keys", {"terminal": session["terminal"], "keys": ["enter"]})
     return {"session": session_id(session), "submitted": command}

@@ -106,6 +106,9 @@ def _displaced_ready(store, core, row):
     sid = owner.get("session") or ""
     title = info.get("title", "") if info else ""
     matches = title == sid or (len(title) == 32 and title.endswith("...") and sid.startswith(title[:-3]))
+    if info and owner.get("tool") == "claude":
+        import herdr_claude
+        matches = herdr_claude.current(info).get("session") == sid
     if (not info or info.get("state") != "live" or owner.get("current_session")
             or info.get("labels", {}).get("flakelab.session") != sid or not matches):
         raise Refusal("The original lead still runs another conversation or has not confirmed its native identity")
@@ -114,8 +117,15 @@ def _displaced_ready(store, core, row):
 
 
 def _final(store, row, info):
+    if row.get("phase") == "launch_failed":
+        return {"state": "unavailable", "terminal": row.get("terminal"),
+                "error": row.get("launch_error", "Native launch failed; saved conversation retained")}
     if info and info.get("keep") and info.get("reason") in LOST:
         return {"state": "pending", "terminal": info["address"], "error": "Herdr owns this lost terminal's recovery"}
+    if row.get("current_session"):
+        store.exited(row["key"])
+        return {"state": "unavailable", "terminal": row.get("terminal"),
+                "error": "The original conversation remains saved; its workers cannot follow a new lead terminal"}
     store.update(row["key"], open=False, phase="closed")
     return {"state": "closed", "terminal": row.get("terminal"), "error": "The recorded terminal finished or was removed"}
 

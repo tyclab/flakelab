@@ -144,7 +144,7 @@ def _events(path, expected, terminal, stop_event):
                     yield method, params
 
 
-def follow(core_socket, core_id, terminal, on_identity, on_error, stop_event):
+def follow(core_socket, core_id, terminal, on_identity, on_error, stop_event, identity_reader=None):
     """Start a read-only observer. Callbacks run in its daemon thread.
 
     on_identity receives confirmed native metadata and owns durable binding.
@@ -171,20 +171,22 @@ def follow(core_socket, core_id, terminal, on_identity, on_error, stop_event):
                         if kind == "retry" and last_error is None:
                             continue
                         if kind == "event" and event.get("type") in ("finished", "removed", "lost"):
-                            error("The observed Codex terminal ended or was lost")
+                            error("The observed native terminal ended or was lost")
                             return
                         if kind == "event" and event.get("type") not in ("title", "status", "turn", "restarted", "labels"):
                             continue
                         try:
                             current = control.call("terminal.get", {"terminal": terminal})
                             if current.get("address") != terminal or current.get("state") != "live":
-                                raise Refusal("The observed Codex terminal is not live")
+                                raise Refusal("The observed native terminal is not live")
                             title = current.get("title", "")
-                            identity = resolve(title)
+                            identity = identity_reader(current) if identity_reader else resolve(title)
                             # Resolution can race a native /new or /resume.
                             latest = control.call("terminal.get", {"terminal": terminal})
-                            if latest.get("state") != "live" or latest.get("title") != title:
-                                raise Refusal("Codex changed conversation while its identity was being resolved")
+                            if (latest.get("state") != "live" or latest.get("pid") != current.get("pid")
+                                    or (identity_reader is None and latest.get("title") != title)
+                                    or (identity_reader is not None and identity_reader(latest) != identity)):
+                                raise Refusal("Native client changed conversation while its identity was being resolved")
                             if stop_event.is_set():
                                 return
                             if identity != previous or last_error is not None:
@@ -197,6 +199,6 @@ def follow(core_socket, core_id, terminal, on_identity, on_error, stop_event):
             # Subscription reconnects are read-only; each starts with a snapshot.
             stop_event.wait(1)
 
-    thread = threading.Thread(target=run, name="herdr-codex-identity", daemon=True)
+    thread = threading.Thread(target=run, name="herdr-native-identity", daemon=True)
     thread.start()
     return thread

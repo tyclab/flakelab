@@ -133,6 +133,20 @@ class Recovery(unittest.TestCase):
         self.assertTrue(self.store.find("lead")["open"])
         self.assertEqual(self.created, [])
 
+    def test_finished_switched_terminal_closes_shadow_not_saved_original_owner(self):
+        owner = self.row(terminal="t1", phase="running", current_session=NEW)
+        self.core.add(owner, address="t1", state="finished", reason="exited", keep=True)
+        self.row("shadow", NEW, terminal="t1", binding_key="lead", phase="displaced")
+        self.row("worker", CHILD, terminal="t2", parent=OLD, parent_key="lead", phase="running")
+        self.core.add(self.store.find("worker"), address="t2", parent="t1")
+        result = self.run_recovery()
+        self.assertEqual(result["lead"]["state"], "unavailable")
+        self.assertEqual(result["shadow"]["state"], "closed")
+        self.assertEqual(result["worker"]["state"], "reused")
+        self.assertTrue(self.store.find("lead")["open"])
+        self.assertFalse(self.store.find("shadow")["open"])
+        self.assertEqual(self.created, [])
+
     def test_unknown_native_id_or_missing_parent_never_creates(self):
         self.row("uncertain", session=None, phase="uncertain")
         self.row("orphan", CHILD, parent=OLD, parent_key="missing")
@@ -172,6 +186,18 @@ class Recovery(unittest.TestCase):
         self.row()
         self.run_recovery()
         self.assertEqual([row["key"] for row in self.created], ["lead", "shadow"])
+
+    def test_claude_displaced_uses_verified_native_registry_not_terminal_title(self):
+        owner = self.row(tool="claude", terminal="t1", phase="running")
+        self.core.add(owner, address="t1", title="Claude task title")
+        self.row("shadow", NEW, tool="claude", terminal="t1", binding_key="lead", phase="displaced")
+        with patch("herdr_claude.current", return_value={"session": NEW}):
+            self.assertIn("another conversation", self.run_recovery()["shadow"]["error"])
+        self.assertEqual(self.created, [])
+        with patch("herdr_claude.current", return_value={"session": OLD}):
+            self.assertEqual(self.run_recovery()["shadow"]["state"], "restored")
+        self.assertEqual(self.store.find("lead")["terminal"], "t1")
+        self.assertNotEqual(self.store.find("shadow")["terminal"], "t1")
 
     def test_new_owner_terminal_cannot_reparent_existing_workers(self):
         owner = self.row(terminal="t2", phase="running")

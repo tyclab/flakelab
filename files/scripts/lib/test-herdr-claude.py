@@ -40,6 +40,7 @@ class IdentityTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.object(claude, "HOME", self.home).start()
         patch.object(claude, "PROC", self.proc).start()
+        self.selection = patch.object(claude.claude_selection, "read", return_value={}).start()
 
     def process(self, pid, ppid):
         root = self.proc / str(pid)
@@ -89,7 +90,37 @@ class IdentityTests(unittest.TestCase):
         ]
         path.write_text("\n".join(map(json.dumps, rows)))
         result = claude.metadata(SID)
-        self.assertEqual((result["model"], result["effort"]), ("claude-fable-5-2", "xhigh"))
+        self.assertEqual((result["last_model"], result["last_effort"]), ("claude-fable-5-2", "xhigh"))
+        self.assertEqual(result["selection_state"], "unobserved")
+        self.assertNotIn("model", result)
+        self.assertNotIn("effort", result)
+        # The same old assistant remains after a native session-only /model or
+        # effort change. Only the statusline callback observes the new setting.
+        self.selection.return_value = {"model": "claude-opus-5-5", "effort": "high",
+                                       "version": "2.1.332", "observed_at": "now", "native": {}}
+        selected = claude.metadata(SID)
+        self.assertEqual((selected["model"], selected["effort"]), ("claude-opus-5-5", "high"))
+        self.assertEqual(selected["last_model"], "claude-fable-5-2")
+
+    def test_blank_session_has_no_invented_model_or_effort(self):
+        self.assertEqual(claude.metadata(SID), {"selection_state": "unobserved"})
+        self.selection.return_value = {"model": "claude-fable-5-2", "effort": None,
+                                       "version": "2.1.332", "observed_at": "now", "native": {}}
+        result = claude.metadata(SID)
+        self.assertEqual(result["selection_state"], "captured")
+        self.assertIn("effort", result)
+        self.assertIsNone(result["effort"])
+
+    def test_current_follows_same_pid_native_conversation_switch(self):
+        new = "b9bf94d0-5e28-4f53-9de3-12ea67da2c84"
+        self.native["sessionId"] = new
+        self.write()
+        result = claude.current({"pid": 100, "state": "live"})
+        self.assertEqual(result["session"], new)
+        self.selection.assert_called_with(new, self.native)
+        self.write("duplicate.json")
+        with self.assertRaises(claude.Refusal):
+            claude.current({"pid": 100, "state": "live"})
 
     def test_input_marker_ignores_restore_compact_and_tool_bookkeeping(self):
         path = self.home / f".claude/projects/test/{SID}.jsonl"
@@ -208,6 +239,21 @@ class PaintTests(unittest.TestCase):
 
 
 class LifecycleTests(unittest.TestCase):
+    def test_durable_callback_runs_after_guards_before_enter_and_can_abort(self):
+        session = {"session": SID, "terminal": "t7"}
+        state = {"native": {"pid": 123, "procStart": "456"}}
+        core = MagicMock()
+        events = []
+        core.call.side_effect = lambda method, params: events.append(params["keys"])
+        with patch.object(claude, "input_guard", return_value=state):
+            claude.lifecycle(session, core, "/exit", before_submit=lambda: events.append("durable intent"))
+        self.assertEqual(events, [list("/exit"), "durable intent", ["enter"]])
+        events.clear()
+        with patch.object(claude, "input_guard", return_value=state):
+            with self.assertRaises(OSError):
+                claude.lifecycle(session, core, "/exit", before_submit=MagicMock(side_effect=OSError("save failed")))
+        self.assertEqual(events, [list("/exit")])
+
     def test_second_guard_failure_never_sends_enter(self):
         core = MagicMock()
         with patch.object(claude, "input_guard", side_effect=[{"native": {"pid": 123, "procStart": "456"}}, claude.Refusal("approval opened")]):
