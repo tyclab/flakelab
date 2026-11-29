@@ -7,6 +7,6 @@ python3 "${0:A:h}/lib/test-claude-selection.py" "$@" || exit $?
 python3 "${0:A:h}/lib/test_herdr_codex.py" "$@" || exit $?
 python3 "${0:A:h}/lib/test_herdr_recovery.py" "$@" || exit $?
 python3 "${0:A:h}/lib/test_herdr_import.py" "$@" || exit $?
-python3 "${0:A:h}/lib/test_herdr_codex_admission.py" "$@" || exit $?
+python3 "${0:A:h}/lib/test_herdr_launch_hold.py" "$@" || exit $?
 python3 "${0:A:h}/lib/test_herdr_supervisor.py" "$@" || exit $?
 python3 "${0:A:h}/lib/test-herdr-helpers.py" "$@" || exit $?

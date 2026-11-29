@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import herdr_claude as claude
-import herdr_codex_admission as admission
+import herdr_launch_hold as admission
 import herdr_supervisor as supervisor
 from herdr_core import Refusal
 from herdr_sessions import Store

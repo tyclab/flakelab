@@ -1,4 +1,4 @@
-"""Read-only Codex admission and instance-bound release of held agent launchers."""
+"""Instance-bound retry of failed native agent launches."""
 
 import base64
 import os
@@ -8,51 +8,15 @@ import secrets
 import signal
 import threading
 
-import codex_threads as codex
 from herdr_core import Refusal
 
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-GOAL_STATES = {"active", "paused", "blocked", "usageLimited", "budgetLimited", "complete"}
 
 
 def command(session):
     if not isinstance(session, str) or not UUID.fullmatch(session):
         raise Refusal("An exact native conversation UUID is required to release a hold")
     return "flakelab sessions --resume-held " + session
-
-
-def check(session):
-    """These 0.172.0 APIs read persisted state without loading the runtime."""
-    resume = command(session)
-    server = None
-    try:
-        server = codex.Server(experimental=True)
-        loaded = server.pages("thread/loaded/list", {})
-        if any(not isinstance(sid, str) or not UUID.fullmatch(sid) for sid in loaded):
-            raise Refusal("The loaded-thread list is malformed")
-        goal = server.need(server.call("thread/goal/get", {"threadId": session}), "goal", "thread/goal/get")
-        if goal is not None and (not isinstance(goal, dict) or goal.get("status") not in GOAL_STATES):
-            raise Refusal("The saved goal status is unavailable or unknown")
-        queued = server.pages("thread/queue/list", {"threadId": session})
-        if any(not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"] for item in queued):
-            raise Refusal("The queued-input list is malformed")
-        reasons = []
-        if goal is not None and goal["status"] == "active":
-            reasons.append("an active goal")
-        if queued:
-            reasons.append(f"{len(queued)} queued message{'s' if len(queued) != 1 else ''}")
-        reason = " and ".join(reasons)
-        if reason and session in loaded:
-            reason += "; its existing native runtime remains loaded and was not restarted or interrupted"
-        return {"held": bool(reasons), "reason": reason, "command": resume, "native_loaded": session in loaded,
-                "goal_status": goal.get("status") if goal else None, "queued_messages": len(queued),
-                "codex_version": server.version}
-    except (codex.Refusal, Refusal, OSError, ValueError, KeyError, TypeError) as error:
-        return {"held": True, "reason": "quiet restore could not be verified: " + str(error),
-                "command": resume, "codex_version": server.version if server else "unknown"}
-    finally:
-        if server:
-            server.close()
 
 
 def process(pid):
@@ -71,7 +35,7 @@ def report(hold=None):
     text = "state=clear"
     if hold:
         encode = lambda value: base64.b64encode(value.encode()).decode()
-        title = "Launch failed" if hold.get("kind") == "launch_failure" else "Restore held"
+        title = "Launch failed"
         text = ("state=blocked:kind=question:app=flakelab:title=" + encode(title)
                 + ":msg=" + encode(hold["reason"] + ". " + hold["command"]))
     print("\x1b]7501;" + text + "\x1b\\", end="", flush=True)
@@ -88,8 +52,8 @@ def await_release(store, key, admission, announce=None):
                 raise Refusal("This saved conversation closed before the hold was installed")
             if row.get("tool") not in ("claude", "codex"):
                 raise Refusal("Only native Claude or Codex conversations can be held")
-            if row["tool"] == "claude" and admission.get("kind") != "launch_failure":
-                raise Refusal("Only a failed native launch can hold a Claude conversation")
+            if admission.get("kind") != "launch_failure":
+                raise Refusal("Only a failed native launch can hold a conversation")
             resume = command(row.get("session"))
             if (admission.get("session", row["session"]) != row["session"]
                     or admission.get("tool", row["tool"]) != row["tool"]):
@@ -134,8 +98,8 @@ def release(store, session):
         raise Refusal("That exact native conversation has no active restore hold")
     if hold.get("tool", row["tool"]) != row["tool"]:
         raise Refusal("The saved hold's native tool changed; nothing was signaled")
-    if row["tool"] == "claude" and hold.get("kind") != "launch_failure":
-        raise Refusal("That Claude conversation has no failed-launch hold")
+    if hold.get("kind") != "launch_failure":
+        raise Refusal("That conversation has no failed-launch hold")
     if hold.get("session") != session or not re.fullmatch(r"[0-9a-f]{64}", hold.get("nonce", "")):
         raise Refusal("The held launcher has not published a valid instance identity")
     expected = {field: hold.get(field) for field in ("pid", "start", "exe")}

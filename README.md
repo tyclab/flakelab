@@ -828,12 +828,10 @@ Questions and approvals remain in their native flows; control commands do not
 answer them. Closing a lead requires closing its external workers first.
 
 Herdr recovery retains native IDs, models, effort and parent relationships in a
-machine-specific save. It never replays the original brief. On Codex 0.172.0,
-native resume can continue an active goal or dispatch queued input, so these
-conversations remain visible as **held** with the reason and an explicit
-`flakelab sessions --resume-held UUID` command. That command permits work to
-continue. Saved goals and queued messages remain untouched while held; a lead's
-row also lists held workers. Ordinary idle conversations reopen without input.
+machine-specific save. Every saved conversation resumes through its native client
+without replaying the original brief or sending a new continuation prompt.
+Existing Codex goals and queued requests remain under native control and can
+continue when that client resumes. Recovery does not change them.
 Claude's native statusline callback records the current model and session effort,
 including changes before the next reply. An overridden statusline may leave these
 unobserved; recovery requires previously saved explicit settings in that case.

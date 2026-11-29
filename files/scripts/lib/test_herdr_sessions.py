@@ -75,9 +75,13 @@ class Core:
 
 class Server:
     pages = hs.codex.Server.pages
+    version = "0.172.0"
 
     def __init__(self):
         self.calls = []
+        self.goal = None
+        self.queued = []
+        self.loaded = []
         self.thread = {"id": SID, "model": "gpt-6-astra", "reasoningEffort": "ultra",
                        "status": {"type": "idle"}, "turns": []}
 
@@ -92,7 +96,13 @@ class Server:
             return {"turn": {"id": "running-turn", "status": "inProgress"}}
         if method == "thread/compact/start":
             return {}
-        if method in ("thread/loaded/list", "thread/backgroundTerminals/list"):
+        if method == "thread/goal/get":
+            return {"goal": copy.deepcopy(self.goal)}
+        if method == "thread/queue/list":
+            return {"data": copy.deepcopy(self.queued), "nextCursor": None}
+        if method == "thread/loaded/list":
+            return {"data": self.loaded, "nextCursor": None}
+        if method == "thread/backgroundTerminals/list":
             return {"data": [], "nextCursor": None}
         raise AssertionError(method)
 
@@ -124,7 +134,6 @@ class Sessions(unittest.TestCase):
         self.addCleanup(self.native.stop)
         for stub in (
             patch.object(hs, "ensure_codex"),
-            patch.object(hs.admission, "check", return_value={"held": False, "reason": ""}),
             patch.object(herdr_helpers, "inventory", return_value={"count": 0, "helpers": []}),
             patch.object(herdr_codex, "metadata", return_value={"session": SID, "model": "gpt-6-astra", "effort": "ultra"}),
             patch.object(herdr_codex, "follow", return_value=SimpleNamespace(join=lambda **_: None)),
@@ -706,43 +715,39 @@ class Sessions(unittest.TestCase):
         hs.close(self.store.find("lead"), self.core, self.store)
         self.assertFalse(self.store.find("lead")["open"])
 
-    def hold(self, reason="an active goal"):
-        return {"held": True, "reason": reason, "command": hs.admission.command(SID), "codex_version": "0.172.0",
+    def test_resume_existing_native_work_without_hold_or_added_input(self):
+        for loaded in ([], [SID]):
+            with self.subTest(loaded=loaded):
+                self.server.goal = {"status": "active", "objective": "Existing native goal"}
+                self.server.queued = [{"id": "existing-request", "input": [{"type": "text", "text": "Already requested"}]}]
+                self.server.loaded = loaded
+                before = copy.deepcopy((self.server.goal, self.server.queued))
+                self.store.update(self.row["key"], open=True, phase="running", initial_prompt="Never replay")
+                with patch.object(hs, "for_record", return_value=self.core), \
+                        patch.object(herdr_supervisor, "Core", return_value=self.core), \
+                        patch.object(hs.admission, "await_release", side_effect=AssertionError("Unexpected restore hold")) as held, \
+                        patch.object(hs.subprocess, "Popen", return_value=SimpleNamespace(wait=lambda: 0)) as popen:
+                    self.assertEqual(hs.supervised_launch(self.store, self.row["key"]), 0)
+                held.assert_not_called()
+                argv = popen.call_args.args[0]
+                self.assertIn("resume", argv)
+                self.assertIn(SID, argv)
+                self.assertNotIn("Never replay", argv)
+                self.assertEqual((self.server.goal, self.server.queued), before)
+                self.assertFalse(any(method in ("turn/start", "turn/steer", "thread/goal/set", "thread/queue/delete")
+                                     for method, _ in self.server.calls))
+
+    def hold(self, reason="Native launch failed"):
+        return {"held": True, "kind": "launch_failure", "tool": "codex", "reason": reason, "command": hs.admission.command(SID),
                 "session": SID, **hs.admission.process(os.getpid())}
 
-    def test_restore_gate_prevents_native_open_for_active_goal_or_queued_input(self):
-        for reason in ("an active goal", "2 queued messages", "quiet restore could not be verified"):
-            checked = self.hold(reason)
-            with self.subTest(reason=reason), patch.object(hs, "for_record", return_value=self.core), \
-                    patch.object(hs.admission, "check", return_value=checked), \
-                    patch.object(hs.admission, "await_release", side_effect=hs.Refusal("fixture remains held")) as held, \
-                    patch.object(herdr_codex, "metadata") as metadata, patch.object(hs.subprocess, "Popen") as popen, \
-                    self.assertRaises(hs.Refusal):
-                hs.launch(self.store, self.row["key"])
-            held.assert_called_once_with(self.store, self.row["key"], checked)
-            metadata.assert_not_called()
-            popen.assert_not_called()
-            self.assertFalse(self.server.calls)
-
-    def test_persisted_hold_does_not_disappear_just_because_current_check_is_clear(self):
-        checked = self.hold()
-        self.store.update(self.row["key"], restore_hold=checked, phase="held")
-        with patch.object(hs, "for_record", return_value=self.core), \
-                patch.object(hs.admission, "await_release", side_effect=hs.Refusal("still held")) as held, \
-                patch.object(hs.subprocess, "Popen") as popen, self.assertRaises(hs.Refusal):
-            hs.launch(self.store, self.row["key"])
-        held.assert_called_once_with(self.store, self.row["key"], checked)
-        popen.assert_not_called()
-
-    def test_reconcile_creates_visible_holding_terminal_and_reports_held_not_restored(self):
+    def test_reconcile_restores_saved_conversation_without_replaying_brief(self):
         self.store.update(self.row["key"], terminal=None, phase="created", parent=None, parent_key=None,
                           core_name="held-native", initial_prompt="do not replay")
         self.core.info["labels"]["flakelab.record"] = "unrelated"
-        with patch.object(hs, "Core", return_value=self.core), patch.object(hs.admission, "check", return_value=self.hold()):
+        with patch.object(hs, "Core", return_value=self.core):
             result = hs.reconcile(self.store)
-        self.assertEqual(result[0]["state"], "held")
-        self.assertIn("an active goal", result[0]["reason"])
-        self.assertEqual(result[0]["resume_command"], hs.admission.command(SID))
+        self.assertEqual(result[0]["state"], "restored")
         runs = [params for method, params in self.core.calls if method == "terminal.run"]
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0]["argv"][-2:], ["--restore", self.row["key"]])
@@ -753,7 +758,7 @@ class Sessions(unittest.TestCase):
 
     def test_held_state_is_reachable_and_controls_never_type_or_submit_a_turn(self):
         row = self.store.update(self.row["key"], restore_hold=self.hold(), phase="held")
-        self.core.info["title"] = "Codex restore held"
+        self.core.info["title"] = "Native launch failed"
         result = hs.inspect(row, self.core, self.store)
         self.assertEqual(result["state"], "held")
         self.assertIn("may continue working", result["notice"])
@@ -832,45 +837,17 @@ class Sessions(unittest.TestCase):
         self.assertTrue(self.store.find(row["key"])["open"])
         self.assertNotIn("terminal.kill", [method for method, _ in self.core.calls])
 
-    def test_explicit_release_stays_visibly_held_until_native_spawn(self):
-        hold = self.hold()
-
-        def released(store, key, _):
-            store.update(key, phase="restoring", restore_hold=hold)
+    def test_failure_hold_stays_visible_until_retry_spawns(self):
+        self.store.update(self.row["key"], restore_hold=self.hold(), phase="restoring")
 
         def spawn(*_, **__):
-            saved = self.store.find(self.row["key"])
-            self.assertEqual(hs.inspect(saved, self.core)["state"], "held")
-            return SimpleNamespace(wait=lambda: -9)
+            self.assertEqual(hs.inspect(self.store.find(self.row["key"]), self.core)["state"], "held")
+            return SimpleNamespace(wait=lambda: 0)
 
-        with patch.object(hs, "for_record", return_value=self.core), patch.object(hs.admission, "check", return_value=hold), \
-                patch.object(hs.admission, "await_release", side_effect=released), patch.object(hs.admission, "report"), \
+        with patch.object(hs, "for_record", return_value=self.core), patch.object(hs.admission, "report"), \
                 patch.object(hs.subprocess, "Popen", side_effect=spawn):
             hs.launch(self.store, self.row["key"])
         self.assertNotIn("restore_hold", self.store.find(self.row["key"]))
-
-    def test_consumed_failure_release_allows_one_native_open_without_second_goal_hold(self):
-        hold = {**self.hold("native launch failed"), "kind": "launch_failure", "tool": "codex", "nonce": "a" * 64}
-        self.store.update(self.row["key"], restore_hold=hold, phase="restoring")
-        with self.store.lease(self.row["key"]), patch.object(hs, "for_record", return_value=self.core), \
-                patch.object(hs.admission, "check", return_value=self.hold("an active goal")) as check, \
-                patch.object(hs.admission, "await_release") as held, patch.object(hs.admission, "report"), \
-                patch.object(hs.subprocess, "Popen", return_value=SimpleNamespace(wait=lambda: 0)) as popen:
-            hs.launch(self.store, self.row["key"], leased=True)
-        check.assert_called_once_with(SID)
-        held.assert_not_called()
-        popen.assert_called_once()
-        self.assertNotIn("restore_hold", self.store.find(self.row["key"]))
-
-    def test_failure_release_from_previous_holder_cannot_bypass_goal_hold(self):
-        hold = {**self.hold(), "kind": "launch_failure", "tool": "codex", "nonce": "a" * 64, "start": "old-instance"}
-        self.store.update(self.row["key"], restore_hold=hold, phase="restoring")
-        with patch.object(hs, "for_record", return_value=self.core), \
-                patch.object(hs.admission, "await_release", side_effect=hs.Refusal("must wait")) as held, \
-                patch.object(hs.subprocess, "Popen") as popen, self.assertRaisesRegex(hs.Refusal, "must wait"):
-            hs.launch(self.store, self.row["key"], leased=True)
-        held.assert_called_once()
-        popen.assert_not_called()
 
     def test_supervised_retry_keeps_lease_and_never_replays_initial_brief(self):
         self.store.update(self.row["key"], tool="claude", phase="created", initial_prompt="Only the first attempt")

@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import uuid
 
 import codex_threads as codex
-import herdr_codex_admission as admission
+import herdr_launch_hold as admission
 import herdr_recovery as recovery
 from herdr_core import Core, Refusal, RpcError
 
@@ -427,14 +427,6 @@ def supervised_launch(store, key, initial=False):
     return herdr_supervisor.supervise(store, key, lambda **options: launch(store, key, **options), initial=initial)
 
 
-def released_failure(row):
-    hold = row.get("restore_hold") or {}
-    return (row.get("phase") == "restoring" and hold.get("kind") == "launch_failure"
-            and hold.get("session") == row.get("session") and hold.get("tool") == row.get("tool")
-            and bool(re.fullmatch(r"[0-9a-f]{64}", hold.get("nonce", "")))
-            and {field: hold.get(field) for field in ("pid", "start", "exe")} == admission.process(os.getpid()))
-
-
 def launch(store, key, initial=False, leased=False):
     with (nullcontext() if leased else store.lease(key)), preserve_launch_failure(store, key) as attempt:
         row = store.find(key)
@@ -457,11 +449,6 @@ def launch(store, key, initial=False, leased=False):
             if not initial:
                 if row["tool"] == "codex":
                     import herdr_codex
-                    checked = admission.check(row["session"])
-                    hold = checked if checked["held"] else row.get("restore_hold")
-                    if hold and not (leased and released_failure(row)):
-                        admission.await_release(store, key, hold)
-                        row = store.find(key)
                     observed = herdr_codex.metadata(row["session"], allow_missing=True)
                     if not all(observed.get(k) or row.get(k) for k in ("model", "effort")):
                         raise Refusal("Neither native history nor the save identifies the model and effort")
@@ -533,9 +520,6 @@ def restore_terminal(store, core, row, parent_terminal=None):
     native_argv(row)  # Validate exact identity before any terminal mutation.
     if row["tool"] == "codex":
         ensure_codex()
-        checked = admission.check(row["session"])
-        if checked["held"]:
-            store.update(row["key"], restore_hold=checked)
     labels = {"flakelab.record": row["key"], "flakelab.session": row["session"], "flakelab.tool": row["tool"]}
     if not parent_terminal:
         labels.update({"herdr.space": "flakelab-agents", "herdr.tab": "lead-" + row["key"]})

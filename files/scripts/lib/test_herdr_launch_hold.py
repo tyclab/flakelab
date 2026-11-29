@@ -1,6 +1,5 @@
-"""Codex 0.172.0 persisted goal/queue admission and real owned-process release."""
+"""Failed-launch reporting and real owned-process retry release."""
 
-import copy
 import io
 import os
 from pathlib import Path
@@ -13,108 +12,17 @@ import time
 import unittest
 from unittest.mock import patch
 
-import codex_threads as codex
-import herdr_codex_admission as admission
+import herdr_launch_hold as admission
 from herdr_sessions import Store
 
 SID = "01a224d6-a9a0-71b1-a215-e16d13a11d4b"
 OTHER = "01a224d6-a9a0-71b1-a215-e16d13a11d4c"
 
 
-class Server:
-    # Shapes from rust-v0.172.0 protocol/v2/thread.rs: ThreadGoalGetResponse,
-    # ThreadQueueListResponse, QueuedSubmission; pagination uses the real client.
-    pages = codex.Server.pages
-    need = codex.Server.need
-    version = "0.172.0"
-
-    def __init__(self, goal=None, queue=None, loaded=None):
-        self.goal = goal
-        self.queue = queue or {None: {"data": [], "nextCursor": None}}
-        self.loaded = loaded or []
-        self.calls = []
-
-    def where(self):
-        return "fixture 0.172.0"
-
-    def call(self, method, params):
-        self.calls.append((method, copy.deepcopy(params)))
-        if method == "thread/loaded/list":
-            return {"data": self.loaded, "nextCursor": None}
-        if method == "thread/goal/get":
-            return {"goal": copy.deepcopy(self.goal)}
-        if method == "thread/queue/list":
-            return copy.deepcopy(self.queue[params.get("cursor")])
-        raise AssertionError("Admission must not load or mutate native state: " + method)
-
-    def close(self):
-        pass
-
-
-class Admission(unittest.TestCase):
-    def check(self, server):
-        before = copy.deepcopy((server.goal, server.queue, server.loaded))
-        with patch.object(admission.codex, "Server", return_value=server) as connect:
-            result = admission.check(SID)
-        connect.assert_called_once_with(experimental=True)
-        self.assertEqual((server.goal, server.queue, server.loaded), before)
-        self.assertTrue(all(method in ("thread/loaded/list", "thread/goal/get", "thread/queue/list")
-                            for method, _ in server.calls))
-        return result
-
-    def test_empty_queue_and_nonactive_goal_are_read_without_loading(self):
-        for status in (None, "paused", "blocked", "usageLimited", "budgetLimited", "complete"):
-            with self.subTest(status=status):
-                server = Server(goal={"status": status} if status else None)
-                result = self.check(server)
-                self.assertFalse(result["held"])
-                self.assertFalse(result["native_loaded"])
-                self.assertEqual([method for method, _ in server.calls],
-                                 ["thread/loaded/list", "thread/goal/get", "thread/queue/list"])
-
-    def test_active_goal_and_every_queued_page_hold_without_mutating_native_state(self):
-        queue = {None: {"data": [{"id": "first", "input": [{"type": "text", "text": "private first"}]}], "nextCursor": "page2"},
-                 "page2": {"data": [{"id": "second", "input": [{"type": "text", "text": "private second"}]}], "nextCursor": None}}
-        result = self.check(Server(goal={"status": "active", "objective": "native objective"}, queue=queue))
-        self.assertTrue(result["held"])
-        self.assertEqual(result["queued_messages"], 2)
-        self.assertIn("an active goal and 2 queued messages", result["reason"])
-        self.assertEqual(result["command"], "flakelab sessions --resume-held " + SID)
-        self.assertNotIn("private", str(result))
-        self.assertNotIn("objective", str(result))
-
-    def test_already_loaded_goal_is_not_restarted_or_silently_exempted(self):
-        result = self.check(Server(goal={"status": "active"}, loaded=[SID]))
-        self.assertTrue(result["held"])
-        self.assertIn("was not restarted or interrupted", result["reason"])
-
-    def test_unknown_goal_malformed_queue_and_repeated_cursor_fail_closed(self):
-        for server in (Server(goal={"status": "new-status"}), Server(goal={}),
-                       Server(queue={None: {"data": [{}], "nextCursor": None}}),
-                       Server(queue={None: {"data": [], "nextCursor": "loop"},
-                                     "loop": {"data": [], "nextCursor": "loop"}})):
-            with self.subTest(server=server):
-                result = self.check(server)
-                self.assertTrue(result["held"])
-                self.assertIn("could not be verified", result["reason"])
-
-    def test_missing_native_api_stays_visibly_held(self):
-        server = Server()
-        original = server.call
-
-        def missing(method, params):
-            if method == "thread/queue/list":
-                raise codex.RpcError("thread/queue/list: experimental method unavailable", -32601)
-            return original(method, params)
-
-        with patch.object(server, "call", side_effect=missing):
-            result = self.check(server)
-        self.assertTrue(result["held"])
-        self.assertIn("experimental method unavailable", result["reason"])
-
+class StatusReport(unittest.TestCase):
     def test_status_report_uses_supported_blocked_state_and_encoded_fields(self):
         with patch("sys.stdout", new_callable=io.StringIO) as output:
-            admission.report({"reason": "an active goal", "command": admission.command(SID)})
+            admission.report({"kind": "launch_failure", "reason": "Native launch failed", "command": admission.command(SID)})
             admission.report()
         text = output.getvalue()
         self.assertIn("\x1b]7501;state=blocked:kind=question:app=flakelab:", text)
@@ -137,9 +45,9 @@ class HeldLauncher(unittest.TestCase):
 
     def spawn(self):
         program = ("import sys; from pathlib import Path; from herdr_sessions import Store; "
-                   "from herdr_codex_admission import await_release, command; "
+                   "from herdr_launch_hold import await_release, command; "
                    "s=Store(Path(sys.argv[1])); "
-                   "await_release(s,'held',{'held':True,'reason':'an active goal',"
+                   "await_release(s,'held',{'held':True,'kind':'launch_failure','reason':'Native launch failed',"
                    f"'command':command('{SID}')}},announce=lambda _: print('READY',flush=True)); "
                    "s.update('held',continued=True)")
         child = subprocess.Popen([sys.executable, "-u", "-c", program, str(self.store.path)],
@@ -219,12 +127,13 @@ class HeldLauncher(unittest.TestCase):
         send.assert_not_called()
         self.assertIsNone(child.poll())
 
-    def test_claude_requires_a_launch_failure_hold(self):
-        self.store.update("held", tool="claude")
-        before = self.store.read()
-        with self.assertRaisesRegex(admission.Refusal, "failed native launch"):
-            admission.await_release(self.store, "held", {"held": True, "reason": "an active goal"})
-        self.assertEqual(self.store.read(), before)
+    def test_only_failed_native_launches_can_be_held(self):
+        for tool in ("claude", "codex"):
+            self.store.update("held", tool=tool)
+            before = self.store.read()
+            with self.assertRaisesRegex(admission.Refusal, "failed native launch"):
+                admission.await_release(self.store, "held", {"held": True, "reason": "an active goal"})
+            self.assertEqual(self.store.read(), before)
 
     def test_tool_change_cannot_release_existing_holder(self):
         child = self.spawn()
