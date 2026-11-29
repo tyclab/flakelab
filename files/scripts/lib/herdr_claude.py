@@ -8,6 +8,7 @@ import re
 import socket
 import stat
 import struct
+import subprocess
 import time
 import uuid
 
@@ -88,16 +89,59 @@ def _events(path):
             partial = lines.pop(0) if offset else b""
             for line in reversed(lines):
                 if line.strip():
-                    yield json.loads(line)
+                    try:
+                        yield json.loads(line)
+                    except (UnicodeDecodeError, ValueError):
+                        # A native append can still be in flight or interrupted.
+                        continue
+
+
+def _transcript(session):
+    sid = session_id(session)
+    paths = {p.resolve() for p in (HOME / ".claude/projects").glob(f"*/{sid}.jsonl")}
+    return paths.pop() if len(paths) == 1 else None
+
+
+def input_marker(session):
+    """Last explicit human/peer input; restoration bookkeeping cannot unlock wake."""
+    path = _transcript(session)
+    if path is None:
+        return None
+    for event in _events(path):
+        if (not isinstance(event, dict) or event.get("type") != "user"
+                or event.get("rowSource") not in (None, "user")
+                or any(event.get(flag) for flag in (
+                    "isSidechain", "isCompactSummary", "isVisibleInTranscriptOnly", "isReplay"))):
+            continue
+        origin = event.get("origin") or {}
+        kind = origin.get("kind") if isinstance(origin, dict) else None
+        if kind not in (None, "human", "peer") or event.get("turnOrigin") not in (None, "human", "peer"):
+            continue
+        if kind != "peer" and (event.get("isMeta") or event.get("promptSource") not in (None, "typed")):
+            continue
+        message = event.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            if not any(isinstance(block, dict) and block.get("type") in ("text", "image", "document") for block in content):
+                continue
+        elif not isinstance(content, str) or not content.strip():
+            continue
+        marker = event.get("uuid")
+        try:
+            if isinstance(marker, str) and str(uuid.UUID(marker)) == marker:
+                return marker
+        except ValueError:
+            pass
+    return None
 
 
 def metadata(session):
     """Actual model and per-turn effort, not the launcher's mutable model alias."""
-    sid = session_id(session)
-    paths = {p.resolve() for p in (HOME / ".claude/projects").glob(f"*/{sid}.jsonl")}
-    if len(paths) != 1:
+    path = _transcript(session)
+    if path is None:
         return {}
-    path = paths.pop()
     for event in _events(path):
         if (isinstance(event, dict) and event.get("type") == "assistant"
                 and not event.get("isSidechain") and not event.get("isApiErrorMessage")):
@@ -131,18 +175,21 @@ def observe(session, terminal_info):
         "messagingSocketPath")}, **metadata(session)}
 
 
-def _messagable(row):
-    if row.get("status") not in ("idle", "busy", "shell"):
+def _messagable(row, idle_only=False):
+    if row.get("status") not in (("idle",) if idle_only else ("idle", "busy", "shell")):
         raise Refusal("No message sent while native Claude is " + str(row.get("status")))
 
 
-def message(session, text, priority="next"):
+def message(session, text, priority="next", *, idle_only=False, expected_native=None):
     """Submit a peer message without auth impersonation or keyboard input."""
     sid = session_id(session)
     if not isinstance(text, str) or not text.strip() or priority not in ("next", "now"):
         raise Refusal("A nonempty message and priority next or now are required")
     native = registry(session)
-    _messagable(native)
+    if expected_native and (native["pid"], native["procStart"]) != (
+            expected_native["pid"], expected_native["procStart"]):
+        raise Refusal("Native Claude changed after the wake guard; no message sent")
+    _messagable(native, idle_only)
     endpoint = Path(native.get("messagingSocketPath") or "")
     try:
         info = endpoint.lstat()
@@ -158,7 +205,7 @@ def message(session, text, priority="next"):
             current = registry(session)
             if (current["pid"], current["procStart"]) != (native["pid"], native["procStart"]):
                 raise Refusal("Native Claude changed before delivery; no message sent")
-            _messagable(current)
+            _messagable(current, idle_only)
             frame = {"type": "user", "session_id": sid, "message": {"content": text},
                      "from": "flakelab sessions", "priority": priority}
             connection.sendall(json.dumps(frame).encode() + b"\n")
@@ -257,8 +304,8 @@ def snapshot(core, terminal):
     raise Refusal("No complete Herdr paint arrived; no lifecycle input sent")
 
 
-def input_text(paint, cols, rows):
-    """Return non-dim input only when one complete native input box is proven."""
+def _screen(paint, cols, rows):
+    """Reconstruct native cells, preserving faint for both lifecycle and wake."""
     import pyte
 
     # pyte 0.8.2 supports screen/cursor reconstruction but drops SGR faint.
@@ -320,6 +367,10 @@ def input_text(paint, cols, rows):
     raw = paint.replace(b"\x1b[!p", b"\x1b[0m")
     raw = re.sub(rb"\x1b\[=[0-9]+;1u|\x1b\[>4;[0-2]m", b"", raw)
     stream.feed(raw.decode("utf-8", errors="strict"))
+    return screen
+
+
+def _input(screen):
     plain = screen.display
     borders = [i for i, line in enumerate(plain) if re.match(r"^\s*─{3}", line)]
     if len(borders) < 2 or borders[-1] - borders[-2] != 2:
@@ -334,6 +385,73 @@ def input_text(paint, cols, rows):
     if not value and screen.cursor.x != plain[y].index("❯") + 2:
         raise Refusal("Claude input cursor does not prove an empty draft")
     return value
+
+
+def input_text(paint, cols, rows):
+    """Return non-dim input only when one complete native input box is proven."""
+    return _input(_screen(paint, cols, rows))
+
+
+def _lines(screen):
+    """The capture contract used by claude_input.zsh: lines and SGR faint."""
+    lines = []
+    for y in range(screen.lines):
+        text, dim = [], False
+        for x in range(screen.columns):
+            cell = screen.buffer[y][x]
+            if cell.dim != dim:
+                text.append("\x1b[2m" if cell.dim else "\x1b[22m")
+                dim = cell.dim
+            text.append(cell.data)
+        if dim:
+            text.append("\x1b[22m")
+        lines.append("".join(text).rstrip())
+    return "\n".join(lines) + "\n"
+
+
+def _wake_state(session, info):
+    observed = observe(session, info)
+    status = info.get("status") or {}
+    if (observed.get("native", {}).get("status") != "idle"
+            or observed["state"] not in ("idle", "waiting_for_input")
+            or status.get("kind") in ("permission", "question", "input")):
+        raise Refusal("A quota wake requires native idle without a question or approval")
+    return observed
+
+
+def _wake_capture(session, core):
+    info = core.call("terminal.get", {"terminal": session["terminal"]})
+    before = _wake_state(session, info)
+    screen = _screen(snapshot(core, info), info["cols"], info["rows"])
+    if _input(screen):
+        raise Refusal("Claude has an unsent draft; no quota wake")
+    after = _wake_state(session, core.call("terminal.get", {"terminal": session["terminal"]}))
+    if (before["native"]["pid"], before["native"]["procStart"]) != (
+            after["native"]["pid"], after["native"]["procStart"]):
+        raise Refusal("Native Claude changed during the wake guard")
+    return _lines(screen), after["native"]
+
+
+def wake_screen(session, core):
+    """Read an idle native screen for the existing waker's account/window policy."""
+    return _wake_capture(session, core)[0]
+
+
+def wake(session, core, text):
+    """Recheck the same usage-banner guard, then deliver through native peer IPC."""
+    screen, native = _wake_capture(session, core)
+    # Reuse the waker's exact banner/dialog recognizer, not a Python copy of its
+    # policy. The capture override reads data on stdin; it never executes it.
+    script = 'setopt extendedglob; source "$1"; claude_capture() { cat; }; look wake && usage_limit'
+    try:
+        check = subprocess.run(["zsh", "-c", script, "wake-guard",
+                                str(Path(__file__).with_name("claude_input.zsh"))],
+                               input=screen, text=True, capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Refusal("The shared usage-limit guard is unavailable; no quota wake") from None
+    if check.returncode:
+        raise Refusal("Native Claude no longer shows an idle usage-limit banner")
+    return message(session, text, idle_only=True, expected_native=native)
 
 
 def input_guard(session, core, expected=""):

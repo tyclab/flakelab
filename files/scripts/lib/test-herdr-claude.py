@@ -91,6 +91,31 @@ class IdentityTests(unittest.TestCase):
         result = claude.metadata(SID)
         self.assertEqual((result["model"], result["effort"]), ("claude-fable-5-2", "xhigh"))
 
+    def test_input_marker_ignores_restore_compact_and_tool_bookkeeping(self):
+        path = self.home / f".claude/projects/test/{SID}.jsonl"
+        path.parent.mkdir(parents=True)
+        human = {"type": "user", "uuid": SID, "origin": {"kind": "human"},
+                 "promptSource": "typed", "message": {"content": "human task"}}
+        rows = [human]
+        later = "b9bf94d0-5e28-4f53-9de3-12ea67da2c84"
+        for change in ({"rowSource": "local"}, {"rowSource": "harness"},
+                       {"isCompactSummary": True}, {"isVisibleInTranscriptOnly": True},
+                       {"isReplay": True}, {"isMeta": True},
+                       {"message": {"content": [{"type": "tool_result", "content": "done"}]}},
+                       {"origin": {"kind": "system"}}):
+            rows.append({**human, "uuid": later, **change})
+        path.write_text("\n".join(map(json.dumps, rows)))
+        self.assertEqual(claude.input_marker(SID), SID)
+        # Native 2.1.332 records accepted peer inputs as meta/system prompts,
+        # but origin.kind=peer distinguishes them from harness messages.
+        rows.append({**human, "uuid": later, "isMeta": True, "origin": {"kind": "peer"},
+                     "promptSource": "system", "turnOrigin": "peer"})
+        path.write_text("\n".join(map(json.dumps, rows)))
+        self.assertEqual(claude.input_marker(SID), later)
+        with path.open("a") as stream:
+            stream.write('\n{"type":"user","uuid":')
+        self.assertEqual(claude.input_marker(SID), later)
+
 
 class MessageTests(unittest.TestCase):
     def test_native_waiting_never_connects(self):
@@ -122,6 +147,15 @@ class MessageTests(unittest.TestCase):
             with self.assertRaises(claude.Refusal):
                 claude.message(SID, "text")
         connection.sendall.assert_not_called()
+
+    def test_wake_cannot_follow_a_new_process_or_a_busy_turn(self):
+        native = {"pid": 123, "procStart": "456", "status": "busy"}
+        with patch.object(claude, "registry", return_value=native), patch.object(claude.socket, "socket") as connect:
+            with self.assertRaises(claude.Refusal):
+                claude.message(SID, "wake", idle_only=True)
+            with self.assertRaises(claude.Refusal):
+                claude.message(SID, "wake", expected_native={"pid": 122, "procStart": "456"})
+        connect.assert_not_called()
 
 
 class PaintTests(unittest.TestCase):
@@ -191,6 +225,42 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaises(claude.Refusal):
                 claude.lifecycle({"session": SID, "terminal": "t7"}, core, "/compact")
         self.assertEqual(core.call.call_count, 1)
+
+
+class WakeTests(unittest.TestCase):
+    def setUp(self):
+        self.row = {"session": SID, "terminal": "t7"}
+        self.core = MagicMock()
+        self.info = {"cols": COLS, "rows": ROWS, "status": {"state": "blocked", "kind": "error"}}
+        self.core.call.return_value = self.info
+        self.native = {"pid": 123, "procStart": "456", "status": "idle"}
+        self.observed = {"state": "waiting_for_input", "native": self.native}
+        self.parked = PAINT.replace(b"status", "  ⚠ Usage limit reached · limit resets 3am".encode())
+
+    def test_same_banner_policy_allows_error_blocked_idle_peer_wake(self):
+        with patch.object(claude, "observe", return_value=self.observed), patch.object(claude, "snapshot", return_value=self.parked), patch.object(claude, "message", return_value={"submitted": True}) as message:
+            screen = claude.wake_screen(self.row, self.core)
+            self.assertIn("\x1b[2msuggested next input\x1b[22m", screen)
+            result = claude.wake(self.row, self.core, "account has room")
+        self.assertTrue(result["submitted"])
+        message.assert_called_once_with(self.row, "account has room", idle_only=True, expected_native=self.native)
+        self.assertTrue(all(call.args[0] == "terminal.get" for call in self.core.call.call_args_list))
+
+    def test_missing_banner_typed_input_and_dialog_never_wake(self):
+        for paint in (PAINT, self.parked.replace(b"\x1b[2msuggested next input", b"typed draft"),
+                      self.parked.replace(b"limit resets 3am", b"limit resets 3am\r\nDo you want to proceed?")):
+            with self.subTest(paint=paint[-100:]), patch.object(claude, "observe", return_value=self.observed), patch.object(claude, "snapshot", return_value=paint), patch.object(claude, "message") as message:
+                with self.assertRaises(claude.Refusal):
+                    claude.wake(self.row, self.core, "account has room")
+                message.assert_not_called()
+
+    def test_busy_or_permission_state_cannot_be_treated_as_quota(self):
+        for state in ({"state": "working", "native": {**self.native, "status": "busy"}},
+                      {"state": "waiting_for_approval", "native": {**self.native, "status": "waiting"}}):
+            with patch.object(claude, "observe", return_value=state), patch.object(claude, "snapshot") as snapshot:
+                with self.assertRaises(claude.Refusal):
+                    claude.wake(self.row, self.core, "account has room")
+                snapshot.assert_not_called()
 
 
 if __name__ == "__main__":

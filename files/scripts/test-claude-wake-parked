@@ -1,5 +1,5 @@
 #!/usr/bin/env zsh
-# Offline tests for claude-wake-parked: stub tmux panes and a stub tycswap status.
+# Offline tests for claude-wake-parked: stub transports and a stub tycswap status.
 emulate -L zsh
 setopt pipefail
 SCRIPT_DIR="${0:A:h}"
@@ -294,6 +294,83 @@ ln -sfn "${BASE}/unknown-store" "${BASE}/links/session"
 : > "$TMUX_LOG"
 run
 check "an unresolved or unknown link gets no unrelated account's room" "$SENT" ""
+
+print -r -- "Herdr shares the store/window policy and uses native messages"
+export REAL_PYTHON="$(command -v python3)" HERDR_LOG="${BASE}/herdr.log"
+cat > "${STUBS}/python3" <<'STUB'
+#!/usr/bin/env zsh
+if [[ "$1" == */lib/herdr_sessions.py ]]; then
+  shift
+  case "$1" in
+    --wake-list) cat "${PANE_DIR}/herdr-list" ;;
+    --wake-screen)
+      cat "${PANE_DIR}/h${2}"
+      [[ ! -e "${PANE_DIR}/h${2}.capture-failed" ]] ;;
+    --wake-send)
+      [[ ! -e "${PANE_DIR}/h${2}.refused" ]] || exit 1
+      print -r -- "$*" >> "$HERDR_LOG"
+      print -r -- '{"submitted":true,"delivery_acknowledged":false}' ;;
+    *) exit 1 ;;
+  esac
+else
+  exec "$REAL_PYTHON" "$@"
+fi
+STUB
+chmod +x "${STUBS}/python3"
+HID="10000000-0000-4000-8000-000000000001"
+HTYPED="10000000-0000-4000-8000-000000000002"
+HQUESTION="10000000-0000-4000-8000-000000000003"
+HREFUSED="10000000-0000-4000-8000-000000000004"
+HSHARED="10000000-0000-4000-8000-000000000005"
+HUNKNOWN="10000000-0000-4000-8000-000000000006"
+HCAPTURE="10000000-0000-4000-8000-000000000007"
+screen "h$HID" $'❯ \e[2mSuggested next step\e[22m' "$FABLE_HIT" "${PARKED[@]}"
+screen "h$HTYPED" "❯ keep my draft" "${PARKED[@]}"
+screen "h$HQUESTION" "❯ " "Do you want to proceed?" "${PARKED[@]}"
+screen "h$HREFUSED" "❯ " "${PARKED[@]}"
+screen "h$HSHARED" "❯ " "$FABLE_HIT" "${PARKED[@]}"
+screen "h$HUNKNOWN" "❯ " "${PARKED[@]}"
+screen "h$HCAPTURE" "❯ " "${PARKED[@]}"
+: > "${PANES}/h${HREFUSED}.refused"
+: > "${PANES}/h${HCAPTURE}.capture-failed"
+print -rl -- "h$HID 0 claude 2101" "h$HTYPED 0 claude 2101" "h$HQUESTION 0 claude 2101" \
+  "h$HREFUSED 0 claude 2101" "h$HSHARED 0 claude 2200" "h$HUNKNOWN 0 claude 2501" "h$HCAPTURE 0 claude 2101" > "${PANES}/herdr-list"
+print -r -- "%1 0 claude 1100" > "${PANES}/list"
+rm -rf "$FLAKELAB_WAKE_STATE"
+status2 4 88 100 on 3 10 20 30
+: > "$TMUX_LOG"
+: > "$HERDR_LOG"
+export FLAKELAB_SESSIONS_BACKEND=tmux
+run
+check "tmux backend does not enumerate Herdr" "$(<"$HERDR_LOG")" ""
+export FLAKELAB_SESSIONS_BACKEND=herdr
+run
+HSENT="$(<"$HERDR_LOG")"
+contains "Herdr sends the same Fable-store message through the native route" "$HSENT" "--wake-send $HID --prompt $FMSG"
+contains "and reports that managed record" "$OUT" "woke h$HID (account 3"
+contains "the existing tmux session still uses its own transport" "$SENT" "send-keys -t %1 -l $SMSG"
+excludes "no Herdr message is typed into tmux" "$SENT" "$HID"
+excludes "Herdr typed input is retained" "$HSENT" "$HTYPED"
+excludes "Herdr question dialogs are untouched" "$HSENT" "$HQUESTION"
+excludes "a refused native submission is not claimed" "$HSENT" "$HREFUSED"
+excludes "a shared-store Fable limit cannot borrow Fable-store room" "$HSENT" "$HSHARED"
+excludes "an unknown Herdr credential store stays parked" "$HSENT" "$HUNKNOWN"
+excludes "a failed capture cannot use partial screen text" "$HSENT" "$HCAPTURE"
+check "Herdr state uses the stable managed record key" "${$(<"${FLAKELAB_WAKE_STATE}/h${HID}")%%|*}" "fable"
+[[ ! -e "${FLAKELAB_WAKE_STATE}/h${HREFUSED}" ]] && ok "a refused native wake is not marked sent" || bad "a refused native wake is not marked sent"
+: > "$HERDR_LOG"
+run
+check "Herdr also wakes only once per store/account/window" "$(<"$HERDR_LOG")" ""
+R5="2026-11-16T15:29:59.564684+00:00"
+status2 4 88 100 on 3 10 20 30
+: > "${PANES}/list"
+run
+contains "a new window wakes Herdr with no tmux panes" "$(<"$HERDR_LOG")" "--wake-send $HID --prompt $FMSG"
+status2 4 88 100 on 3 95 20 100
+rm -rf "$FLAKELAB_WAKE_STATE"
+: > "$HERDR_LOG"
+run
+check "Herdr does not wake while its store lacks room" "$(<"$HERDR_LOG")" ""
 
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"
