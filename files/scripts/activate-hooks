@@ -52,6 +52,18 @@ pc_missing_count=0
 hooksdir_count=0
 hooksdir_set=0
 
+managed_shim_live() {
+  local hook="$1" interpreter install_python executor
+  [[ -x "$hook" ]] || return 1
+  interpreter=$(sed -n '1s/^#!\([^[:space:]]*\).*/\1/p' "$hook")
+  [[ "$interpreter" != /* || -x "$interpreter" ]] || return 1
+  install_python=$(sed -n 's/^INSTALL_PYTHON=//p' "$hook" | head -1)
+  [[ -z "$install_python" || -x "${(Q)install_python}" ]] || return 1
+  # Nixpkgs keeps INSTALL_PYTHON but replaces the launcher with a store exec.
+  executor=$(sed -n 's|^exec \(/nix/store/[^[:space:]]*\).*|\1|p' "$hook" | head -1)
+  [[ -z "$executor" || -x "$executor" ]]
+}
+
 # Pass 1: repos shipping their own hooks/ directory.
 while IFS= read -r hooks_dir; do
   repo="${hooks_dir%/hooks}"
@@ -108,12 +120,10 @@ while IFS= read -r config; do
   fi
 
   # Both types must be in place, or a `stages: [pre-push]` hook silently never runs.
-  # Staleness is whether the recorded interpreter still exists - a collected
-  # /nix/store python kills every commit - not a comparison against pre-commit's own
-  # shebang, which is a bash wrapper and would repoint every repo on every run.
+  # Check each hook's recorded executables, not pre-commit's current wrapper:
+  # comparing paths would repoint healthy hooks on every update.
   if [[ $shim_exists -eq 1 && $push_shim_exists -eq 1 && -z "$current_hooks_path" ]]; then
-    cur_py=$(sed -n 's/^INSTALL_PYTHON=//p' "$repo/.git/hooks/pre-commit" 2>/dev/null | head -1)
-    if [[ -z "$cur_py" || -x "$cur_py" ]]; then
+    if managed_shim_live "$repo/.git/hooks/pre-commit" && managed_shim_live "$repo/.git/hooks/pre-push"; then
       continue
     fi
     if [[ -z "$PRECOMMIT" ]]; then

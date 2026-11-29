@@ -39,14 +39,34 @@ mkdir -p "${BASE}/bin"
 STUB_LOG="${BASE}/stub.log"
 export GITPUB_STUB_LOG="${STUB_LOG}"
 export GITPUB_MR_LIST="[]"
+export GITPUB_CREATED_MR="${BASE}/created-mr.json"
 cat > "${BASE}/bin/glab" <<'STUB'
 #!/usr/bin/env zsh
 print -r -- "cwd=${PWD:A} glab $*" >> "${GITPUB_STUB_LOG:-/dev/null}"
 case "${1-} ${2-}" in
   "auth status") exit 0 ;;
-  "mr list")     print -r -- "${GITPUB_MR_LIST:-[]}"; exit 0 ;;
-  "mr create")   print -r -- "https://gitlab.com/test/repo/-/merge_requests/7"; exit 0 ;;
-  "mr view")     print -r -- '{"web_url":"https://gitlab.com/test/repo/-/merge_requests/7","iid":7}'; exit 0 ;;
+  "mr list")
+    target=""
+    while (( $# )); do
+      [[ "$1" == --target-branch ]] && target="$2"
+      shift
+    done
+    if [[ -f "${GITPUB_CREATED_MR}" ]]; then
+      cat "${GITPUB_CREATED_MR}"
+    elif [[ -n "${target}" ]]; then
+      print -r -- "${GITPUB_MR_LIST:-[]}" | jq --arg target "${target}" '[.[] | select(.target_branch == $target)]'
+    else print -r -- "${GITPUB_MR_LIST:-[]}"
+    fi
+    exit 0 ;;
+  "mr create")
+    print -r -- '[{"iid":7}]' > "${GITPUB_CREATED_MR}"
+    print -r -- "https://gitlab.com/test/repo/-/merge_requests/7"; exit 0 ;;
+  "mr view")
+    if [[ "${GITPUB_REUSED_BRANCH:-0}" == 1 && "${3-}" != 7 ]]; then
+      print -r -u2 -- 'Multiple merge requests found for the branch: one open and four merged'
+      exit 1
+    fi
+    print -r -- '{"web_url":"https://gitlab.com/test/repo/-/merge_requests/7","iid":7}'; exit 0 ;;
 esac
 exit 1
 STUB
@@ -76,7 +96,9 @@ build_fixture() {
   FIXTURE_DIR="${dir}"
   FIXTURE_REPO="${repo}"
   : > "${STUB_LOG}"
+  rm -f "${GITPUB_CREATED_MR}"
   export GITPUB_MR_LIST="[]"
+  export GITPUB_REUSED_BRANCH=0
 }
 
 # set_hook <body> — a pre-commit hook for the current fixture, outside the tree.
@@ -301,6 +323,38 @@ check "action is updated" "$(print -r -- "${OUT}" | jq -r '.action')" "updated"
 check "the push happened" "$(remote_has update feat/x)" "yes"
 LOG="$(<"${STUB_LOG}")"
 excludes "and no second MR was created" "${LOG}" "mr create"
+
+for existing in 0 1; do
+  print -r -- "── a reused branch reads the open MR by its ID ───────────────────"
+  build_fixture "reused${existing}"
+  git -C "${FIXTURE_REPO}" switch -qc feat/reused
+  print -r -- change > "${FIXTURE_REPO}/f"
+  export GITPUB_REUSED_BRANCH=1
+  (( existing )) && export GITPUB_MR_LIST='[{"iid":7,"source_branch":"feat/reused"}]'
+  OUT="$(zsh "${PUBLISHER}" --repo "${FIXTURE_REPO}" --title "fix: reused" --json 2>/dev/null)"; RC=$?
+  check "historical merged MRs do not make publication fail" "${RC}" "0"
+  check "the open MR is returned" "$(print -r -- "${OUT}" | jq -r '.iid')" "7"
+  contains "readback uses its ID" "$(<"${STUB_LOG}")" "glab mr view 7 "
+  excludes "readback does not query the ambiguous branch" "$(<"${STUB_LOG}")" "glab mr view feat/reused "
+done
+
+print -r -- "── multiple open MRs are reported instead of guessed ─────────────"
+build_fixture ambiguous
+git -C "${FIXTURE_REPO}" switch -qc feat/x
+print -r -- change > "${FIXTURE_REPO}/f"
+export GITPUB_MR_LIST='[{"iid":7,"source_branch":"feat/x"},{"iid":8,"source_branch":"feat/x"}]'
+OUT="$(zsh "${PUBLISHER}" --repo "${FIXTURE_REPO}" --title "fix: ambiguous" --json 2>/dev/null)"; RC=$?
+check "ambiguous readback exits 2" "${RC}" "2"
+contains "the ambiguity is explicit" "${OUT}" "multiple open MRs"
+excludes "no MR is selected arbitrarily" "$(<"${STUB_LOG}")" "mr view"
+excludes "no extra MR is created" "$(<"${STUB_LOG}")" "mr create"
+
+export GITPUB_MR_LIST='[{"iid":7,"source_branch":"feat/x","target_branch":"stable"},{"iid":8,"source_branch":"feat/x","target_branch":"main"}]'
+OUT="$(zsh "${PUBLISHER}" --repo "${FIXTURE_REPO}" --title "fix: stable" --target-branch stable --json 2>/dev/null)"; RC=$?
+check "an explicit target resolves the open-MR ambiguity" "${RC}" "0"
+check "the matching MR is updated" "$(print -r -- "${OUT}" | jq -r '.action + " " + (.iid | tostring)')" "updated 7"
+contains "the list respects the supplied target" "$(<"${STUB_LOG}")" "--target-branch stable"
+excludes "the matching MR is not duplicated" "$(<"${STUB_LOG}")" "mr create"
 
 print -r -- "── guards ─────────────────────────────────────────────────────────"
 build_fixture wrongforge
