@@ -214,14 +214,14 @@
       # the only update a box gets; checks.herdr-core fails on a stale hash.
       herdrCore =
         let
-          version = "0.1.21";
+          version = "0.1.22";
         in
         pkgs.stdenvNoCC.mkDerivation {
           pname = "herdr-core";
           inherit version;
           src = pkgs.fetchurl {
             url = "https://releases.herdr.dev/core/${version}/herdr-core-linux-x86_64.tar.gz";
-            hash = "sha256-eEJHVcEKQN3jigvbVcIKwZcG6a4F7Wj8Ks8fz/DZQcE=";
+            hash = "sha256-MFTsOZLOgMVxXXIcqp3O+mBWch0V3BE/R1CvznY7pd8=";
           };
           # The tarball has no top-level directory.
           sourceRoot = ".";

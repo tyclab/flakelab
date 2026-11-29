@@ -158,6 +158,7 @@ in
     ./git-ssh.nix
     ./claude.nix
     ./codex.nix
+    ./herdr.nix
     ./prune.nix
     ./codex-cleanup.nix
     ./tycswap.nix
