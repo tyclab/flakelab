@@ -54,7 +54,8 @@ fdir="$(jq -r '.fable.storeDir // empty' <<<"$st" 2>/dev/null)"
 # Identify the credential store from the native Claude process. Private stores,
 # custom providers and unreadable processes cannot use either account's room.
 pane_store() {
-  local p f item exe store profile process_env
+  local p f item exe store profile process_env default_store="${HOME}/.claude"
+  default_store="${default_store:A}"
   local -a queue=("$1")
   local -A seen
   while (( ${#queue} )); do
@@ -73,9 +74,11 @@ pane_store() {
           ANTHROPIC_*KEY=?*|ANTHROPIC_*TOKEN=?*|ANTHROPIC_*URL=?*|ANTHROPIC_CUSTOM_HEADERS=?*|CLAUDE_CODE_OAUTH_TOKEN=?*|CLAUDE_CODE_*FILE_DESCRIPTOR=?*|CLAUDE_CODE_USE_*=?*) return 1 ;;
         esac
       done
-      [[ -z "$profile" || "$profile" == "${HOME}/.claude" ]] || return 1
-      if [[ -z "$store" || "$store" == "${HOME}/.claude" ]]; then print -r -- default
-      elif [[ -n "$fdir" && "$store" == "$fdir" ]]; then print -r -- fable
+      [[ -z "$profile" ]] || profile="${profile:A}"
+      [[ -z "$store" ]] || store="${store:A}"
+      [[ -z "$profile" || "$profile" == "$default_store" ]] || return 1
+      if [[ -z "$store" || "$store" == "$default_store" ]]; then print -r -- default
+      elif [[ -n "$fdir" && "$store" == "${fdir:A}" ]]; then print -r -- fable
       else return 1
       fi
       return 0
