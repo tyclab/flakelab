@@ -33,7 +33,7 @@ source "${0:A:h}/lib/gitscan.zsh" || exit 2
 # The y/N questions, asked the one way every flakelab command asks them.
 source "${0:A:h}/lib/prompt.zsh" || exit 2
 
-typeset -a ROOTS=() REPO_ARGS=() ONLY=()
+typeset -a ROOTS=() REPO_ARGS=() ONLY=() WORKTREES=()
 MAX_DEPTH=6
 DRY_RUN=0
 FF=1
@@ -88,6 +88,14 @@ checkout to the default branch (or remove the worktree) and delete the branch;
 under --yes that needs --unpark. Uncommitted changes, untracked files in a
 worktree, and a worktree lock that names no pid or a running one leave it alone.
 
+To retire a checkout while keeping its branch, select its absolute path with
+--worktree and exactly one --repo. Only those linked worktrees are considered:
+no fetch, fast-forward, prune, or branch deletion runs. A detached HEAD must
+remain reachable from an existing local branch, remote-tracking branch, or
+tag. Main and default-branch checkouts, dirty/untracked files, locks, and
+checkouts in use by a process (readable /proc cwd on Linux) block removal.
+Plan with --json first, then repeat the selection with --yes; guards run again.
+
 Every deletion prints the SHA it removed, so the undo is the
 `git branch <name> <sha>` (or, for a server branch, the `git push`) already on
 your screen.
@@ -108,6 +116,9 @@ Options:
   --yes               Delete without asking (for scripts; needs no terminal)
   --only <branch>     Restrict deletion to this branch (repeatable). A name
                       that is not a candidate is an error, not a no-op.
+  --worktree <path>   Retire only this linked checkout, keeping every branch
+                      (repeatable absolute path; requires one --repo).
+                      Cannot combine with --only, --unpark, or --ff-dirty.
   --unpark            With --yes, also move parked checkouts off their branch
                       (switch HEAD to the default, remove the worktree) first
   --json              One JSON document on stdout; never prompts
@@ -121,6 +132,8 @@ Examples:
                                          remove exactly that one, guards intact
   gitcleaner --repo . --only old/feat --unpark --yes
                                          the same while it is checked out
+  gitcleaner --repo . --worktree /path/to/finished-checkout --json
+                                         plan checkout retirement; add --yes to act
 
 Exit: 0 nothing left in the selection (none found, or all removed; with --only
 the selection is the named branches), 1 items left (reported, kept or held
@@ -143,6 +156,7 @@ while (( $# > 0 )); do
     --ff-dirty)  FF_DIRTY=1 ;;
     --yes|-y)    ASSUME_YES=1 ;;
     --only)      _need "$@"; ONLY+=("$2"); shift ;;
+    --worktree)  _need "$@"; WORKTREES+=("$2"); shift ;;
     --unpark)    UNPARK=1 ;;
     --json)      JSON=1 ;;
     -h|--help)   usage; exit 0 ;;
@@ -151,6 +165,17 @@ while (( $# > 0 )); do
   esac
   shift
 done
+
+(( JSON )) && GITSCAN_DIE_JSON=1
+if (( ${#WORKTREES[@]} )); then
+  (( ${#REPO_ARGS[@]} == 1 && ${#ROOTS[@]} == 0 )) || die "--worktree requires exactly one --repo and no scan roots"
+  (( ${#ONLY[@]} == 0 && ! UNPARK && ! FF_DIRTY )) || die "--worktree cannot combine with --only, --unpark, or --ff-dirty"
+  for wt_arg in "${WORKTREES[@]}"; do
+    [[ "${wt_arg}" == /* && "${wt_arg}" != *[$'\t\r\n']* ]] || die "--worktree needs an absolute path without control characters"
+  done
+  WORKTREES=("${(@u)WORKTREES:A}")
+  FF=0
+fi
 
 if (( ${#REPO_ARGS[@]} == 0 && ${#ROOTS[@]} == 0 )); then
   ROOTS=("${HOME}/git")
@@ -172,9 +197,13 @@ elif prompt_tty; then
   MODE=ask
 fi
 
-(( JSON )) && GITSCAN_DIE_JSON=1
-
-gitscan_preflight
+if (( ${#WORKTREES[@]} )); then
+  for bin in git jq; do
+    command -v "${bin}" >/dev/null 2>&1 || die "required binary not found on PATH: ${bin}"
+  done
+else
+  gitscan_preflight
+fi
 typeset -a ABS_ROOTS=()
 if (( ${#ROOTS[@]} > 0 )); then
   gitscan_abs_roots "${ROOTS[@]}"
@@ -215,7 +244,7 @@ if (( ${#GITDIRS[@]} == 0 )); then
   exit 0
 fi
 
-gitscan_require_gh "${GITDIRS[@]}"
+(( ${#WORKTREES[@]} )) || gitscan_require_gh "${GITDIRS[@]}"
 
 # Found and removed are separate counts: a declined delete says nothing about the tree.
 typeset -i FOUND_BRANCHES=0 FOUND_WORKTREES=0
@@ -249,6 +278,107 @@ pid_alive() {
   [[ -d /proc/self ]] && { [[ -d "/proc/$1" ]]; return }
   command -v ps >/dev/null || return 0
   ps -p "$1" >/dev/null 2>&1
+}
+
+# Selection preserves refs; unlike --unpark, it never makes a branch eligible for deletion.
+selected_worktree_state() {
+  local repo="$1" wt="$2" line listed_path="" dirty proc_cwd active_cwd
+  WT_SHA="" WT_BRANCH="" WT_BLOCKER="" WT_KEEP_REF=""
+  if ! git -C "${repo}" worktree list --porcelain -z > "${WORKDIR}/worktrees"; then
+    WT_BLOCKER="cannot read worktree list"; return 2
+  fi
+  local -i found=0
+  while IFS= read -r -d '' line; do
+    case "${line}" in
+      worktree\ *) listed_path="${line#worktree }"
+                   [[ "${listed_path:A}" == "${wt}" ]] && found=1 ;;
+      HEAD\ *) [[ "${listed_path:A}" == "${wt}" ]] && WT_SHA="${line#HEAD }" ;;
+      branch\ *) [[ "${listed_path:A}" == "${wt}" ]] && WT_BRANCH="${${line#branch }#refs/heads/}" ;;
+      locked*) [[ "${listed_path:A}" == "${wt}" ]] && WT_BLOCKER="${line}" ;;
+    esac
+  done < "${WORKDIR}/worktrees"
+  (( found )) || { WT_BLOCKER="not a registered worktree of ${repo}"; return 2 }
+  [[ "${wt}" == "${repo}" ]] && WT_BLOCKER="main checkout"
+  [[ -n "${WT_BRANCH}" && "${WT_BRANCH}" == "${default_branch}" ]] && WT_BLOCKER="default branch checkout"
+  [[ -n "${WT_BLOCKER}" ]] && return 1
+  [[ -d "${wt}" && -f "${wt}/.git" && -n "${WT_SHA}" ]] || {
+    WT_BLOCKER="linked checkout is missing or unreadable"; return 2
+  }
+  if ! dirty="$(git -C "${wt}" status --porcelain --untracked-files=all 2>/dev/null)"; then
+    WT_BLOCKER="cannot read checkout status"; return 2
+  fi
+  [[ -n "${dirty}" ]] && { WT_BLOCKER="uncommitted or untracked changes"; return 1 }
+  if [[ "${PWD:A}" == "${wt}" || "${PWD:A}" == "${wt}/"* ]]; then
+    WT_BLOCKER="active working directory"; return 1
+  fi
+  for proc_cwd in /proc/<->/cwd(N); do
+    active_cwd="$(readlink "${proc_cwd}" 2>/dev/null)" || continue
+    if [[ "${active_cwd}" == "${wt}" || "${active_cwd}" == "${wt}/"* ]]; then
+      WT_BLOCKER="active process ${${proc_cwd:h}:t}"; return 1
+    fi
+  done
+  if [[ -n "${WT_BRANCH}" ]]; then
+    WT_KEEP_REF="refs/heads/${WT_BRANCH}"
+    [[ "$(git -C "${repo}" rev-parse --verify "${WT_KEEP_REF}" 2>/dev/null)" == "${WT_SHA}" ]] || {
+      WT_BLOCKER="branch tip changed"; return 2
+    }
+  else
+    WT_KEEP_REF="$(git -C "${repo}" for-each-ref --count=1 --contains "${WT_SHA}" --format='%(refname)' refs/heads/ refs/remotes/ refs/tags/ 2>/dev/null)" || {
+      WT_BLOCKER="cannot check detached HEAD reachability"; return 2
+    }
+    [[ -n "${WT_KEEP_REF}" ]] || { WT_BLOCKER="detached HEAD is not reachable from a branch or tag"; return 1 }
+  fi
+  return 0
+}
+
+clean_selected_worktrees() {
+  local repo="$1" default_branch wt sha branch keep_ref action out
+  local WT_SHA WT_BRANCH WT_BLOCKER WT_KEEP_REF
+  local -i state_rc
+  default_branch="$(git -C "${repo}" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null)"
+  default_branch="${default_branch#origin/}"
+  [[ -n "${default_branch}" ]] || { skip "${repo}: no origin/HEAD — skipping"; return 2 }
+  (( REC_IDX++ )); REC="${WORKDIR}/rec.$(printf '%04d' ${REC_IDX})"
+  REPO_REC_OPEN=1
+  rec_line REPO "${repo}" "${default_branch}"
+  (( REPOS_TOUCHED++ ))
+  for wt in "${WORKTREES[@]}"; do
+    (( QUIT_ALL )) && break
+    (( FOUND_WORKTREES++ ))
+    selected_worktree_state "${repo}" "${wt}"; state_rc=$?
+    sha="${WT_SHA}"; branch="${WT_BRANCH}"; keep_ref="${WT_KEEP_REF}"
+    action=reported
+    if (( state_rc == 0 )) && [[ "${MODE}" != report ]]; then
+      action=kept
+      if [[ "${MODE}" == ask ]]; then
+        prompt_keys "remove worktree ${wt} (keep ${keep_ref})?" "y/N/q"
+        [[ "${PROMPT_KEY}" == [qQ] ]] && QUIT_ALL=1
+      fi
+      if [[ "${MODE}" == delete || "${PROMPT_KEY-}" == [yY] ]]; then
+        selected_worktree_state "${repo}" "${wt}"; state_rc=$?
+        if (( state_rc == 0 )) && [[ "${WT_SHA}" != "${sha}" || "${WT_BRANCH}" != "${branch}" ]]; then
+          WT_BLOCKER="checkout HEAD changed since eligibility check"; state_rc=2
+        fi
+        if (( state_rc == 0 )); then
+          keep_ref="${WT_KEEP_REF}"
+          if out="$(git -C "${repo}" worktree remove -- "${wt}" 2>&1)"; then
+            action=removed; (( GONE_WORKTREES++ ))
+          else
+            WT_BLOCKER="worktree remove refused: ${out}"; state_rc=2
+          fi
+        fi
+      fi
+    fi
+    if (( state_rc == 2 )); then
+      action=failed; (( FAILED_BRANCHES++ ))
+    elif (( state_rc == 1 )); then
+      action=blocked
+    fi
+    say "  ${action} worktree ${wt} ${sha} (${WT_BLOCKER:-keep ${keep_ref}})"
+    WT_BLOCKER="${WT_BLOCKER//[$'\t\r\n']/ }"
+    rec_line SELECTED_WT "${wt}" "${action}" "${sha}" "${branch}" "${keep_ref}" "${WT_BLOCKER}"
+  done
+  return 0
 }
 
 clean_repo() {
@@ -750,7 +880,11 @@ typeset -i rc=0 repo_rc=0
 for gitdir in "${GITDIRS[@]}"; do
   (( QUIT_ALL )) && break
   REPO_REC_OPEN=0
-  clean_repo "${gitdir:h}"
+  if (( ${#WORKTREES[@]} )); then
+    clean_selected_worktrees "${gitdir:h}"
+  else
+    clean_repo "${gitdir:h}"
+  fi
   repo_rc=$?
   if (( repo_rc == 2 )); then
     rc=2
@@ -791,12 +925,13 @@ render_json() {
       --arg skipped "$(grep -m1 $'^SKIP\t' "${rec}" 2>/dev/null | cut -f3)" \
       --argjson branches "$(grep $'^BRANCH\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({name: .[0], reason: .[1], sha: .[2], action: .[3]})')" \
       --argjson worktrees "$(grep $'^WT\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({entry: .[0], action: .[1]})')" \
+      --argjson selected_worktrees "$(grep $'^SELECTED_WT\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({entry: .[0], action: .[1], sha: .[2], branch: (.[3] | select(length > 0)) // null, kept_ref: (.[4] | select(length > 0)) // null, blocker: (.[5] | select(length > 0)) // null})')" \
       --argjson parked "$(grep $'^PARKED\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({name: .[0], reason: .[1], sha: .[2], checkout: .[3], action: .[4], blocker: (if (.[5] // "") == "" then null else .[5] end)})')" \
       --argjson remote "$(grep $'^REMOTE\t' "${rec}" 2>/dev/null | cut -f2- | jq -R -s 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({name: .[0], reason: .[1], sha: .[2], action: .[3], blocker: (if (.[4] // "") == "" then null else .[4] end)})')" \
       '{path: $path,
         default_branch: (if $default_branch == "" then null else $default_branch end),
         skipped: (if $skipped == "" then null else $skipped end),
-        branches: $branches, worktrees: $worktrees, parked: $parked, remote: $remote}' \
+        branches: $branches, worktrees: ($worktrees + $selected_worktrees), parked: $parked, remote: $remote}' \
       > "${WORKDIR}/json.$(printf '%04d' ${idx})"
   done
 
