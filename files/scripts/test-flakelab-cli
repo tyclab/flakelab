@@ -407,7 +407,7 @@ typeset -A VALUE_FLAGS=(
   clone-repos          '--key-file --max-jobs --repos-dir'
   gh-repos             '--owner'
   gitchecker           '--repos-dir --repo --max-jobs --max-depth'
-  gitcleaner           '--repos-dir --repo --max-depth --only'
+  gitcleaner           '--repos-dir --repo --max-depth --only --worktree'
   gitpublisher         '--title --repo --branch --message-file --description-file --target-branch'
   glab-group-projects  '--group --per-page'
   nix-backup           '--keep --from --instance'
