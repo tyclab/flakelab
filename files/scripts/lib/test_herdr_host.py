@@ -356,6 +356,12 @@ class RunTest(Case):
             herdr_host.name_tab(core, "tab-x", "Lane A", "t9")
         self.assertEqual(self.core.doc["value"]["spaces"][0]["tabs"], [{"id": "tab-x", "root": {"id": "r"}, "name": "Lane A"}])
 
+    def test_a_document_it_cannot_read_still_reports_the_started_terminal(self):
+        # The terminal runs once terminal.run answered: a failure after it must not read as a failed start.
+        self.core.doc = {"version": 2, "value": {"spaces": "not a list"}}
+        address, _ = self.run_host()
+        self.assertEqual((address, list(self.core.terminals)), ("t1", ["t1"]))
+
     def test_doc_conflict_is_retried(self):
         self.core.conflicts = 1
         _, params = self.run_host()

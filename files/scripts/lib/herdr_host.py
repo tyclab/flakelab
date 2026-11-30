@@ -167,9 +167,10 @@ def run(args):
             result = core.call("terminal.run", params)
         address = result.get("address") or result["terminal"]["address"]
         if not parent:
+            # The terminal runs from here on: a caller told it failed would start it again.
             try:
                 name_tab(core, tab, args.title, address)
-            except Refusal as error:
+            except Exception as error:
                 print(f"note: the tab of {address} keeps Herdr's own name: {error}", file=sys.stderr)
         print(address)
 
