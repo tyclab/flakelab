@@ -865,6 +865,9 @@ which waits for a person's draft and never types into a dialog; Claude
 `--compact` is refused. Agents started outside
 `flakelab sessions` (a raw `claude` or `codex`, a script, nested tmux) are
 listed and saved but never adopted, messaged or interrupted while they run.
+Windows the box started in tmux before the switch stay in tmux: `--close`
+(also with `--force` and `--archive`), `--wait`, `--read` and `--state` reach
+them there as long as no Herdr terminal holds the same window or session.
 
 A kept terminal resumes its exact conversation after the core is lost (a crash,
 a WSL restart, a reboot). flakelab manages the core's `shell` setting, which

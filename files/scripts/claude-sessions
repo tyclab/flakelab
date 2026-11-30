@@ -372,6 +372,23 @@ host_ready() {
   [[ "$WINDOW_HOST" == herdr ]] && { command -v hc >/dev/null 2>&1; return $? }
   have_tmux
 }
+# Windows started in tmux before a box switched to the herdr backend stay in
+# tmux. A --close, --wait, --read or --state whose windows only tmux holds acts
+# there, with the same checks and flags; nothing moves between the hosts.
+legacy_tmux() {
+  [[ "$WINDOW_HOST" == herdr ]] && have_tmux && tmux has-session -t "$TMUX_SESSION" 2>/dev/null
+}
+# Session sid's window on that host: Herdr when a terminal there holds it.
+legacy_window() {
+  legacy_tmux || return 0
+  load_panes
+  { bound_window claude "$1" || bound_window codex "$1" } >/dev/null && return 0
+  WINDOW_HOST=tmux
+  load_panes
+  { bound_window claude "$1" || bound_window codex "$1" } >/dev/null && return 0
+  WINDOW_HOST=herdr
+  load_panes
+}
 
 # pane pid -> "<window id> US <window name>", for every pane of the agents
 # session. Empty when tmux is absent or no server runs; never an error.
@@ -1688,6 +1705,7 @@ session_lifecycle() {
   local action="$1" sid="$2" tool st wid
   local -i start=$SECONDS
   [[ "$sid" =~ '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' ]] || { print -ru2 -- "Error: --${action} needs a native session id"; return 2 }
+  legacy_window "$sid"
   tool="$(session_tool "$sid")"
   if [[ "$tool" == claude ]]; then claude_lifecycle "$action" "$sid"; return $?; fi
   load_panes
@@ -1760,6 +1778,19 @@ lane_fault() {
   else
     lane_started "$wsid" "$startcmd" || print -r -- "was not started by flakelab on session ${wsid}"
   fi
+  return 0
+}
+
+# Whether every --close target names a window of LANE_ROWS: its id, name or session.
+close_targets_known() {
+  local target line wid wname wsid
+  for target in "${CLOSE_TARGETS[@]}"; do
+    for line in "${LANE_ROWS[@]}"; do
+      IFS="$US" read -r wid wname wsid _ <<<"$line"
+      [[ "$wid" == "$target" || "$wname" == "$target" || ( -n "$wsid" && ( "$wsid" == "$target" || "$wsid" == "claude:$target" ) ) ]] && continue 2
+    done
+    return 1
+  done
   return 0
 }
 
@@ -1836,6 +1867,11 @@ close_sessions() {
   host_ready || { print -ru2 -- "Error: --close needs tmux on PATH"; return 2 }
   (( ${#CLOSE_TARGETS} > 0 )) || { print -ru2 -- "Error: --close needs a window or a session id"; return 2 }
   lane_rows || { print -ru2 -- "Error: windows of ${TMUX_SESSION} could not be read; nothing was closed"; return 1 }
+  if ! close_targets_known && legacy_tmux; then
+    local -a herdr_rows=("${LANE_ROWS[@]}")
+    WINDOW_HOST=tmux
+    if ! lane_rows || ! close_targets_known; then WINDOW_HOST=herdr; LANE_ROWS=("${herdr_rows[@]}"); fi
+  fi
   # A target that selects no window is a usage error, found before anything is closed.
   for target in "${CLOSE_TARGETS[@]}"; do
     bad=true

@@ -39,7 +39,9 @@ Read for this topic; paths below are relative to the repository root unless stat
     runs `--herdr-recover`, which resumes a labelled terminal's conversation or
     execs the login shell. The core replaces a recovered terminal's argv and
     clears its title, so `--close` judges a Herdr lane by its labels
-    (`flakelab:<tool>:<id>`). A restored Codex with an active goal or queued
+    (`flakelab:<tool>:<id>`). Windows a box started in tmux before the switch
+    stay there: `--close` (with `--force`/`--archive`), `--wait`, `--read` and
+    `--state` act on tmux when no Herdr terminal holds the target. A restored Codex with an active goal or queued
     input waits for Enter or `--release <id>` (`tycsnap-codex.py
 --herdr-restore`, `codex_threads.py admission`). Agents started outside `flakelab sessions` are never
     adopted or messaged while they run. `--save` before a

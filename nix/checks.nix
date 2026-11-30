@@ -188,7 +188,7 @@ in
   claude-sessions = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "claude-sessions";
   claude-wake-parked = suiteCheckWith [ pkgs.jq pkgs.gawk ] "claude-wake-parked";
   codex-threads = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "codex-threads";
-  herdr-host = suiteCheckWith [ pkgs.python3 ] "herdr-host";
+  herdr-host = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "herdr-host";
   herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";
   notify = suiteCheck "notify";
   questions = suiteCheckWith [ pkgs.python3 ] "questions";

@@ -66,6 +66,8 @@ case $1 in
   state) shift; [[ $1 == --deadline ]] && shift 2
     jq -cn '[$ARGS.positional[] | {session: ., state: "idle", model: "m1", effort: "high"}]' --args "$@" ;;
   close-check) printf '{"session":"%s","finished":true,"state":"idle","reasons":[],"cwd":"%s"}\n' "${@[-1]}" "$PWD" ;;
+  stop) printf '{"session":"%s","interrupted":[],"cleaned":[],"until":%s}\n' "${@[-1]}" "$(python3 -c 'import time; print(time.monotonic() + 600)')" ;;
+  archive) print '{}' ;;
   *) exit 2 ;;
 esac""",
 }
@@ -617,6 +619,60 @@ class SessionsTest(Case):
         self.sessions("--save", str(saved))
         header = saved.read_text().splitlines()[0]
         self.assertTrue(header.startswith(f"# claude-sessions {socket.gethostname()}-{MACHINE[:12]} "), header)
+
+
+class LegacyTmuxTest(Case):
+    """A box that switched to Herdr still closes and reads the tmux lanes it started before."""
+
+    def setUp(self):
+        super().setUp()
+        native = shutil.which("tmux", path=SYSTEM_PATH)
+        self.assertTrue(native, "the legacy tmux cases need tmux")
+        sockets = Path(tempfile.mkdtemp(prefix="ht-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, sockets, True)
+        self.tmux_stub = self.bin / "tmux"
+        self.tmux_stub.write_text(f'#!/usr/bin/env zsh\nexec {native} -f /dev/null -S {sockets / "s"} "$@"\n')
+        # The lane's client shows a line and stays, as a finished lane's window does.
+        (self.bin / "codex").write_text('#!/usr/bin/env zsh\nprint -r -- "legacy lane $*"; exec sleep 60\n')
+        self.addCleanup(subprocess.run, [str(self.tmux_stub), "kill-server"], env=self.env, capture_output=True)
+        self.lane = self.tmux("new-session", "-d", "-P", "-F", "#{window_id}", "-s", "agents", "-c", str(self.work),
+                              f"codex resume {SID_C}")
+        self.tmux("set-option", "-w", "-t", self.lane, "@flakelab_session", SID_C)
+        self.tmux("new-window", "-d", "-t", "agents", "sleep 60")
+
+    def tmux(self, *args):
+        return subprocess.run([str(self.tmux_stub), *args], env={**self.env, "SHELL": ZSH}, capture_output=True,
+                              text=True, check=True, timeout=10).stdout.strip()
+
+    def test_force_close_and_archive_reach_a_tmux_lane(self):
+        proc = self.sessions("--close", self.lane, "--force", "--archive")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log = (self.tmp / "stub.log").read_text()
+        self.assertEqual((self.lane in self.tmux("list-windows", "-a", "-F", "#{window_id}").splitlines(),
+                          f"codex-threads stop --with-deadline {SID_C}" in log, f"codex-threads archive {SID_C}" in log,
+                          f"codex unarchive {SID_C}" in proc.stdout, self.calls("terminal.kill")),
+                         (False, True, True, True, []))
+
+    def test_close_by_session_id_reaches_a_tmux_lane(self):
+        proc = self.sessions("--close", SID_C)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(self.lane, self.tmux("list-windows", "-a", "-F", "#{window_id}").splitlines())
+
+    def test_read_shows_a_tmux_lane(self):
+        proc = self.sessions("--read", SID_C)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"legacy lane resume {SID_C}", proc.stdout)
+
+    def test_a_session_a_herdr_terminal_holds_stays_on_herdr(self):
+        lane = self.core.add(argv=["zsh", "-c", "exec lane"], labels=codex(SID_C))
+        proc = self.sessions("--close", SID_C)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((lane in self.core.terminals, self.lane in self.tmux("list-windows", "-a", "-F", "#{window_id}").splitlines()),
+                         (False, True))
+
+    def test_an_unknown_target_is_still_a_usage_error(self):
+        proc = self.sessions("--close", "@999")
+        self.assertEqual((proc.returncode, self.lane in self.tmux("list-windows", "-a", "-F", "#{window_id}").splitlines()), (2, True))
 
 
 if __name__ == "__main__":
