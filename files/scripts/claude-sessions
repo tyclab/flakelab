@@ -548,7 +548,7 @@ host_type() {
 window_alive() {
   local -a alive=()
   if [[ "$WINDOW_HOST" == herdr ]]; then
-    [[ "$(herdr_host get "$1" 2>/dev/null | jq -r '.state // empty' 2>/dev/null)" == live ]]
+    [[ "$(herdr_host state "$1" 2>/dev/null)" == live ]]
     return $?
   fi
   alive=( "${(@f)$(tmux list-windows -t "$TMUX_SESSION" -F '#{window_id}' 2>/dev/null)}" )
@@ -1847,8 +1847,10 @@ lane_absent() {
   local rows
   local -a alive=()
   if [[ "$WINDOW_HOST" == herdr ]]; then
-    # A removed terminal is unknown to the core.
-    ! window_alive "$1"
+    # Removed or finished; a core that does not answer proves neither.
+    local st
+    st="$(herdr_host state "$1" 2>/dev/null)" || return 1
+    [[ "$st" != live ]]
     return $?
   fi
   rows="$(tmux list-windows -a -F '#{window_id}' 2>/dev/null)" || return 1

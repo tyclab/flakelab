@@ -232,6 +232,19 @@ def get(args):
         print(json.dumps(core.call("terminal.get", {"terminal": args.terminal})))
 
 
+def state(args):
+    """The terminal's state, or "absent" once the core no longer knows it. An
+    unreachable core is an error: it proves neither."""
+    with Core() as core:
+        try:
+            info = core.call("terminal.get", {"terminal": args.terminal})
+        except RpcError as error:
+            if error.kind != "not_found":
+                raise
+            info = {"state": "absent"}
+    print(info.get("state") or "unknown")
+
+
 def read(args):
     with Core() as core:
         sys.stdout.write(core.call("terminal.read", {"terminal": args.terminal, "lines": args.lines})["text"])
@@ -361,7 +374,7 @@ def main(argv=None):
     sub.add_parser("panes")
     sub.add_parser("claude-panes")
     sub.add_parser("windows")
-    for name in ("get", "attach"):
+    for name in ("get", "state", "attach"):
         sub.add_parser(name).add_argument("terminal")
     p = sub.add_parser("read")
     p.add_argument("terminal")

@@ -88,6 +88,7 @@ class FakeCore:
         self.doc = {"value": None, "version": 0}
         self.calls = []
         self.conflicts = 0  # doc.set calls refused as if another writer came first
+        self.hook = None  # called with each method before it is answered
         self.count = 0
         self.lock = threading.Lock()
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -139,6 +140,8 @@ class FakeCore:
         return self.terminals[params["terminal"]]
 
     def dispatch(self, method, params):
+        if self.hook:
+            self.hook(method)
         if method == "hello":
             return {"core": {"id": "fakecore"}}
         if method == "terminal.list":
@@ -514,6 +517,16 @@ class RecoverTest(Case):
         self.assertEqual((proc.returncode, "Herdr is not reachable" in proc.stderr), (1, True), proc.stderr)
 
 
+class StateTest(Case):
+    def test_live_finished_and_removed_terminals(self):
+        live, done = self.core.add(), self.core.add(state="finished")
+        self.assertEqual([self.host("state", t).stdout for t in (live, done, "t99")], ["live\n", "finished\n", "absent\n"])
+
+    def test_an_unreachable_core_is_no_answer(self):
+        proc = self.host("state", "t1", HC_SOCKET=str(self.tmp / "gone.sock"))
+        self.assertEqual((proc.returncode, proc.stdout), (1, ""))
+
+
 class LabelTest(Case):
     def test_owned_labels_only_a_live_terminal_of_that_tool(self):
         mine = self.core.add(labels={"flakelab.tool": "codex"})
@@ -642,6 +655,22 @@ class SessionsTest(Case):
         proc = self.sessions("--send", SID_A, "--prompt", "first line\r\n\tsecond line")
         self.assertEqual((proc.returncode, self.calls("terminal.send")),
                          (0, [{"terminal": lead, "text": "first line\n\tsecond line"}]), proc.stderr)
+
+    def test_close_does_not_take_an_unanswered_lookup_for_a_closed_lane(self):
+        # The lane leaves the second listing and the core stops answering: its end is unproven.
+        lane = self.core.add(argv=["zsh", "-c", "exec lane"], labels=codex(SID_C))
+        lists = []
+
+        def hook(method):
+            if method == "terminal.list":
+                lists.append(method)
+                if len(lists) == 2:
+                    del self.core.terminals[lane]
+                    self.core.close()
+        self.core.hook = hook
+        proc = self.sessions("--close", SID_C, "--archive")
+        log = (self.tmp / "stub.log").read_text()
+        self.assertEqual((proc.returncode, "nothing was archived" in proc.stderr, f"archive {SID_C}" in log), (1, True, False), proc.stderr)
 
     def test_compact_of_claude_is_refused(self):
         self.claude_transcript()
