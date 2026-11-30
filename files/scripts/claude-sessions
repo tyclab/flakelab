@@ -897,15 +897,22 @@ write_save() {
 write_autosave() {
   local row tool p age sid cwd wid wname group profile
   local -a lines=()
+  local -A per_window=()
   gather 2>/dev/null
   dedupe_sessions
+  for row in "${SESSION_ROWS[@]}"; do
+    IFS="$US" read -r tool p age sid cwd wid wname group profile <<<"$row"
+    [[ -n "$wid" ]] && per_window[${tool}@${wid}]=$(( ${per_window[${tool}@${wid}]:-0} + 1 ))
+  done
   for row in "${SESSION_ROWS[@]}"; do
     IFS="$US" read -r tool p age sid cwd wid wname group profile <<<"$row"
     lines+=("$(save_line "$tool" "$cwd" "$sid" "$group" "$profile")")
     # A terminal flakelab started learns the session it now runs, so a core
     # loss resumes that one: an interactive start's id, a /resume, a new thread.
+    # Only while one session of its tool runs there: a `claude -p` that a
+    # Claude lead runs is in the lead's terminal too, and is not what it hosts.
     if [[ "$WINDOW_HOST" == herdr && -n "$wid" && -n "$sid" ]] && (( ${+WINDOW_LABEL[$wid]} )) &&
-      [[ "${WINDOW_LABEL[$wid]}" != "$sid" ]]; then
+      (( ${per_window[${tool}@${wid}]} == 1 )) && [[ "${WINDOW_LABEL[$wid]}" != "$sid" ]]; then
       herdr_host label "$wid" "flakelab.session=${sid}" --owned "$tool" >/dev/null 2>&1
     fi
   done

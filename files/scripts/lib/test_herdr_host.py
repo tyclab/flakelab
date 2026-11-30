@@ -619,6 +619,42 @@ class SessionsTest(Case):
         proc = self.sessions("--close", "lane-a")
         self.assertEqual((proc.returncode, lane in self.core.terminals), (0, False), proc.stderr)
 
+    def claude_process(self, pid, sid, parent=1):
+        """A Claude Code process in the suite's /proc, with its registry entry."""
+        proc = self.tmp / "proc" / str(pid)
+        (proc / "fd").mkdir(parents=True)
+        exe = self.tmp / "versions" / "claude"
+        exe.parent.mkdir(exist_ok=True)
+        exe.touch()
+        (proc / "exe").symlink_to(exe)
+        (proc / "cwd").symlink_to(self.work)
+        (proc / "cmdline").write_bytes(b"claude\0")
+        (proc / "environ").write_bytes(b"")
+        (proc / "stat").write_text(f"{pid} (claude) S {parent} 1 1 0\n")
+        registry = self.home / ".claude/sessions"
+        registry.mkdir(parents=True, exist_ok=True)
+        (registry / f"{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": sid, "startedAt": 1}))
+
+    def test_autosave_labels_the_session_its_terminal_runs_now(self):
+        lead = self.core.add(labels=claude(SID_A), pid=4101, status={"app": "claude-code"})
+        self.claude_process(4101, SID_B)
+        proc = self.sessions("--autosave")
+        self.assertEqual((proc.returncode, self.core.terminals[lead]["labels"]["flakelab.session"]), (0, SID_B), proc.stderr)
+
+    def test_autosave_keeps_the_label_while_a_nested_claude_runs_in_the_terminal(self):
+        lead = self.core.add(labels=claude(SID_A), pid=4101, status={"app": "claude-code"})
+        self.claude_process(4101, SID_A)
+        self.claude_process(4102, SID_B, parent=4101)
+        proc = self.sessions("--autosave")
+        self.assertEqual((proc.returncode, self.core.terminals[lead]["labels"]["flakelab.session"], self.calls("terminal.label")),
+                         (0, SID_A, []), proc.stderr)
+
+    def test_autosave_labels_only_terminals_flakelab_started(self):
+        raw = self.core.add(pid=4101, status={"app": "claude-code"})
+        self.claude_process(4101, SID_B)
+        proc = self.sessions("--autosave")
+        self.assertEqual((proc.returncode, self.core.terminals[raw]["labels"], self.calls("terminal.label")), (0, {}, []), proc.stderr)
+
     # zsh's $HOST is the hostname that names every save: the backend switch must not overwrite it.
     def test_save_names_the_box_by_its_hostname(self):
         saved = self.tmp / "save.txt"
