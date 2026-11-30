@@ -141,7 +141,7 @@ class FakeCore:
 
     def dispatch(self, method, params):
         if self.hook:
-            self.hook(method)
+            self.hook(method, params)
         if method == "hello":
             return {"core": {"id": "fakecore"}}
         if method == "terminal.list":
@@ -661,7 +661,7 @@ class SessionsTest(Case):
         lane = self.core.add(argv=["zsh", "-c", "exec lane"], labels=codex(SID_C))
         lists = []
 
-        def hook(method):
+        def hook(method, _params):
             if method == "terminal.list":
                 lists.append(method)
                 if len(lists) == 2:
@@ -684,7 +684,7 @@ class SessionsTest(Case):
         self.assertEqual((proc.returncode, lane in self.core.terminals), (0, False), proc.stderr)
 
     def claude_process(self, pid, sid, parent=1):
-        """A Claude Code process in the suite's /proc, with its registry entry."""
+        """A Claude Code process in the suite's /proc, idle, with its registry entry."""
         proc = self.tmp / "proc" / str(pid)
         (proc / "fd").mkdir(parents=True)
         exe = self.tmp / "versions" / "claude"
@@ -693,11 +693,85 @@ class SessionsTest(Case):
         (proc / "exe").symlink_to(exe)
         (proc / "cwd").symlink_to(self.work)
         (proc / "cmdline").write_bytes(b"claude\0")
-        (proc / "environ").write_bytes(b"")
-        (proc / "stat").write_text(f"{pid} (claude) S {parent} 1 1 0\n")
+        (proc / "environ").write_bytes(b"HOME=/nonexistent\0")
+        self.claude_started(pid, 1000, parent)
         registry = self.home / ".claude/sessions"
         registry.mkdir(parents=True, exist_ok=True)
-        (registry / f"{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": sid, "startedAt": 1}))
+        (registry / f"{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": sid, "startedAt": 1, "procStart": "1000",
+                                                         "status": "idle", "cwd": str(self.work)}))
+
+    def claude_started(self, pid, ticks, parent=1):
+        """/proc/<pid>/stat with its start time (field 22); new ticks mean another process."""
+        fields = ["S", str(parent)] + ["0"] * 17 + [str(ticks)] + ["0"] * 5
+        (self.tmp / "proc" / str(pid) / "stat").write_text(f"{pid} (claude) {' '.join(fields)}\n")
+
+    def claude_at_rest(self, typed=""):
+        """A Claude task whose turn ended, in its Herdr terminal, with this text in its input box."""
+        self.claude_process(4101, SID_A)
+        project = self.home / ".claude/projects/x"
+        project.mkdir(parents=True, exist_ok=True)
+        (project / f"{SID_A}.jsonl").write_text(json.dumps({"type": "assistant", "message": {"stop_reason": "end_turn"}}) + "\n")
+        rule = "─" * 20
+        return self.core.add(labels=claude(SID_A), pid=4101, status={"app": "claude-code", "state": "idle"},
+                             screen=f"done\n{rule}\n❯ {typed}\n{rule}\n  ? for shortcuts\n")
+
+    def echo_keys(self, lane):
+        """The terminal shows typed characters in its box; Enter after /exit ends Claude."""
+        def hook(method, params):
+            if method != "terminal.keys":
+                return
+            if params["keys"] == ["enter"]:
+                self.claude_started(4101, 2000)
+            else:
+                info = self.core.terminals[lane]
+                info["screen"] = info["screen"].replace("❯ ", "❯ " + "".join(params["keys"]), 1)
+        self.core.hook = hook
+
+    def test_close_types_exit_into_an_empty_box_and_submits_it_once_shown(self):
+        self.echo_keys(self.claude_at_rest())
+        proc = self.sessions("--close", SID_A)
+        keys = [params["keys"] for params in self.calls("terminal.keys")]
+        self.assertEqual((proc.returncode, keys, f"claude --resume {SID_A}" in proc.stdout),
+                         (0, [["/", "e", "x", "i", "t"], ["enter"]], True), proc.stderr)
+
+    def test_close_types_nothing_into_a_box_holding_text(self):
+        # Plain text cannot tell a person's draft from a dim placeholder: both keep the terminal.
+        self.echo_keys(self.claude_at_rest(typed="my draft"))
+        proc = self.sessions("--close", SID_A)
+        self.assertEqual((proc.returncode, self.calls("terminal.keys"), "is not empty" in proc.stderr), (1, [], True), proc.stderr)
+
+    def test_close_presses_no_enter_unless_the_box_shows_exactly_exit(self):
+        # Keys that never showed up, or a person typing meanwhile, are never submitted.
+        self.claude_at_rest()
+        proc = self.sessions("--close", SID_A)
+        self.assertEqual((proc.returncode, [params["keys"] for params in self.calls("terminal.keys")]),
+                         (1, [["/", "e", "x", "i", "t"]]), proc.stderr)
+
+    def test_close_leaves_a_codex_terminal_flakelab_did_not_start(self):
+        raw = self.core.add(argv=["zsh"], status={"app": "codex"}, title=SID_C)
+        proc = self.sessions("--close", SID_C)
+        self.assertEqual((proc.returncode, raw in self.core.terminals, self.calls("terminal.kill")), (1, True, []), proc.stderr)
+
+    def test_release_presses_enter_only_in_a_held_restore(self):
+        held = self.core.add(labels=codex(SID_C), status={"app": "flakelab", "state": "blocked"})
+        proc = self.sessions("--release", SID_C)
+        self.assertEqual((proc.returncode, self.calls("terminal.keys")), (0, [{"terminal": held, "keys": ["enter"]}]), proc.stderr)
+
+    def test_release_types_nothing_into_a_codex_that_runs(self):
+        self.core.add(labels=codex(SID_C), status={"app": "codex", "state": "idle"})
+        proc = self.sessions("--release", SID_C)
+        self.assertEqual((proc.returncode, self.calls("terminal.keys"), "is not held" in proc.stderr), (1, [], True), proc.stderr)
+
+    def test_open_with_a_file_resumes_only_that_files_sessions(self):
+        # fl-1: --open FILE resumed every saved conversation, not only the file's.
+        saves = self.tmp / "state/claude/sessions"
+        saves.mkdir(parents=True, exist_ok=True)
+        (saves / f"{socket.gethostname()}-{MACHINE[:12]}-saved.txt").write_text(f"codex  {self.work}  {SID_D}\n")
+        chosen = self.tmp / "chosen.txt"
+        chosen.write_text(f"codex  {self.work}  {SID_C}\n")
+        proc = self.sessions("--open", str(chosen))
+        self.assertEqual((proc.returncode, [run["labels"]["flakelab.session"] for run in self.calls("terminal.run")]),
+                         (0, [SID_C]), proc.stderr)
 
     def test_autosave_labels_the_session_its_terminal_runs_now(self):
         lead = self.core.add(labels=claude(SID_A), pid=4101, status={"app": "claude-code"})
