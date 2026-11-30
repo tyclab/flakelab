@@ -41,14 +41,12 @@ def main():
     parser.add_argument("--wsl", action="store_true")
     parser.add_argument("shell")
     parser.add_argument("core")
-    parser.add_argument("after_start", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     environment = wslg_environment(os.environ) if args.wsl else dict(os.environ)
     environment["SHELL"] = args.shell
-    # Reconciliation is admitted only after native startup succeeds. Positional
-    # arguments preserve literal paths through the login shell.
-    command = '"$1" server start || exit $?; shift; if [ "$#" -gt 0 ]; then exec "$@"; fi'
-    os.execvpe(args.shell, [args.shell, "-lc", command, "flakelab-herdr-start", args.core, *args.after_start], environment)
+    # The core recovers its kept terminals itself (its `shell` setting). A
+    # positional argument keeps the core's path literal through the login shell.
+    os.execvpe(args.shell, [args.shell, "-lc", 'exec "$1" server start', "flakelab-herdr-start", args.core], environment)
 
 
 if __name__ == "__main__":

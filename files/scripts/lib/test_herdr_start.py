@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """WSLg startup fixtures use private Unix sockets, never the installed core."""
 
+import contextlib
+import io
 from pathlib import Path
 import socket
 import subprocess
@@ -58,31 +60,32 @@ class WslgEnvironmentTests(unittest.TestCase):
     def test_missing_fallbacks_remove_stale_displays_only(self):
         self.assertEqual(self.environment({"DISPLAY": ":8", "WAYLAND_DISPLAY": "/missing", "HC_SESSION": "private"}), {"HC_SESSION": "private"})
 
-    def test_failed_core_start_does_not_run_recovery(self):
-        core = self.root / "fake core"
-        core.write_text("#!/bin/sh\nexit 7\n")
-        core.chmod(0o700)
-        marker = self.root / "recovery"
-        with patch("sys.argv", ["herdr_start", "/bin/sh", str(core), "touch", str(marker)]), patch("os.execvpe") as execute:
+    def start(self, core):
+        with patch("sys.argv", ["herdr_start", "/bin/sh", str(core)]), patch("os.execvpe") as execute:
             main()
         args = execute.call_args.args[1]
         # Use the system shell without login setup for the disposable command.
-        result = subprocess.run(["sh", "-c", *args[2:]], check=False)
-        self.assertEqual(result.returncode, 7)
-        self.assertFalse(marker.exists())
+        return subprocess.run(["sh", "-c", *args[2:]], check=False)
 
-    def test_recovery_argv_is_literal_after_successful_core_start(self):
+    def test_a_failed_core_start_is_the_services_failure(self):
         core = self.root / "fake core"
-        core.write_text('#!/bin/sh\n[ "$1 $2" = "server start" ]\n')
+        core.write_text("#!/bin/sh\nexit 7\n")
         core.chmod(0o700)
-        marker = self.root / "literal $(false) marker"
-        with patch("sys.argv", ["herdr_start", "/bin/sh", str(core), "touch", str(marker)]), patch("os.execvpe") as execute:
-            main()
-        args = execute.call_args.args[1]
-        result = subprocess.run(["sh", "-c", *args[2:]], check=False)
-        self.assertEqual(result.returncode, 0)
-        self.assertTrue(marker.exists())
+        self.assertEqual(self.start(core).returncode, 7)
 
+    def test_the_core_path_reaches_hc_literally(self):
+        core = self.root / "literal $(false) core"
+        marker = self.root / "started"
+        core.write_text(f'#!/bin/sh\n[ "$1 $2" = "server start" ] && touch "{marker}"\n')
+        core.chmod(0o700)
+        self.assertEqual((self.start(core).returncode, marker.exists()), (0, True))
+
+    def test_nothing_runs_after_the_core_starts(self):
+        # #479's reconcile step ran here; a command after the core's path is refused, not run.
+        with patch("sys.argv", ["herdr_start", "/bin/sh", "/core", "touch", "x"]), patch("os.execvpe") as execute, \
+                self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            main()
+        execute.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()
