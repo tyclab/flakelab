@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import unicodedata
 import uuid
 
 from herdr_core import Core, Refusal, RpcError
@@ -242,7 +243,11 @@ def keys(args):
 
 
 def send(args):
-    text = sys.stdin.read()
+    """Herdr's own send: it pastes the text, then presses Enter. Text only: an escape
+    could end a bracketed paste early and the rest would arrive as keys."""
+    text = sys.stdin.read().replace("\r\n", "\n")
+    if any(unicodedata.category(char) == "Cc" and char not in "\n\t" for char in text):
+        raise Refusal("a message may hold no control characters but newline and tab; nothing was sent")
     with Core() as core:
         params = {"terminal": args.terminal, "text": text}
         if args.only_if:

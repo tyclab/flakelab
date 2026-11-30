@@ -861,8 +861,9 @@ that terminal as a flakelab session.
 its native records as on tmux (plus Herdr's own report of a dialog), Codex by
 its shared app-server, which also carries `--send`, `--steer` and `--compact`.
 On Herdr hosts `--send` and `--steer` reach Claude through Herdr's own send,
-which waits for a person's draft and never types into a dialog; Claude
-`--compact` is refused. Agents started outside
+which waits for a person's draft and never types into a dialog; a message with
+control characters other than newline and tab is refused, so it cannot end the
+paste and type keys. Claude `--compact` is refused. Agents started outside
 `flakelab sessions` (a raw `claude` or `codex`, a script, nested tmux) are
 listed and saved but never adopted, messaged or interrupted while they run.
 Windows the box started in tmux before the switch stay in tmux: `--close`

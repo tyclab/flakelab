@@ -631,6 +631,18 @@ class SessionsTest(Case):
         proc = self.sessions("--send", SID_A, "--prompt", "hi")
         self.assertEqual((proc.returncode, self.calls("terminal.send")), (0, [{"terminal": lead, "text": "hi"}]), proc.stderr)
 
+    def test_send_to_claude_refuses_control_characters(self):
+        # An escape would end Herdr's bracketed paste: "\r1" would then submit and answer a dialog.
+        self.claude_transcript()
+        proc = self.sessions("--send", SID_A, "--prompt", "hi\x1b[201~\r1")
+        self.assertEqual((proc.returncode, self.calls("terminal.send"), "control characters" in proc.stderr), (1, [], True), proc.stderr)
+
+    def test_send_to_claude_keeps_lines_and_tabs(self):
+        lead = self.claude_transcript()
+        proc = self.sessions("--send", SID_A, "--prompt", "first line\r\n\tsecond line")
+        self.assertEqual((proc.returncode, self.calls("terminal.send")),
+                         (0, [{"terminal": lead, "text": "first line\n\tsecond line"}]), proc.stderr)
+
     def test_compact_of_claude_is_refused(self):
         self.claude_transcript()
         proc = self.sessions("--compact", SID_A)
