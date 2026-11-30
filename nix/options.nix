@@ -230,19 +230,19 @@ in
         "herdr"
       ];
       default = "tmux";
-      description = "Terminal host for flakelab sessions. tmux keeps the existing session windows. herdr uses native Herdr terminals, exact conversation recovery and the app's built-in agent tree; it requires installHerdrCore or installHerdrApp. Switching the option does not move or restart running sessions.";
+      description = "Where `flakelab sessions` hosts agent sessions. tmux (the default) runs each started session in a tmux window. herdr starts, views and resumes them in kept Herdr terminals instead: a lead is a tab in the app's Agents space, a worker runs under the lead that started it, and a view is `hc attach`. On wsl the Windows Terminal `codex` and `claude` commands start their session in Herdr and attach the tab as a view; closing the tab leaves the session running. A kept terminal resumes its exact conversation after the core is lost (a crash, a WSL restart, a reboot) through the core's `shell` setting, which flakelab manages. Requires installHerdrCore or installHerdrApp. Switching the option does not move running sessions.";
     };
 
     installHerdrCore = mkOption {
       type = types.bool;
       default = false;
-      description = "Install herdr-core (`hc`, https://herdr.dev/core/), the terminal runtime the Herdr app attaches to. Pinned to a release in flake.nix as upstream's static binary. Clients start the core through upstream's transient user services; a flakelab drop-in removes the starting agent's identity from the core environment. With sessionsBackend = herdr, a user oneshot also starts it for recovery after login. installHerdrApp installs it too.";
+      description = "Install herdr-core (`hc`, https://herdr.dev/core/), the terminal runtime the Herdr app attaches to: programs and coding agents run in terminals that outlive the client. Pinned to a release in flake.nix as upstream's static binary; hc does not update a copy it cannot write, so the pin is the only update a box gets. A client starts the core through upstream's transient user service; a flakelab drop-in removes the starting agent's identity from the core environment. With sessionsBackend = herdr a login oneshot also starts the core, so kept terminals come back after a restart. installHerdrApp installs it too.";
     };
 
     installHerdrApp = mkOption {
       type = types.bool;
       default = false;
-      description = "Install the Herdr desktop app (`herdr-app`, https://herdr.dev) and herdr-core. Pinned to a release in flake.nix as upstream's prebuilt binary, patched to the libraries it needs. It needs a display: on wsl it shows through WSLg, and the Windows Start menu lists it as Herdr under the distro's name after the next WSL start. With sessionsBackend = herdr, Claude and Codex menu starts use flakelab's session lifecycle while other mutable app settings remain user-owned.";
+      description = "Install the Herdr desktop app (`herdr-app`, https://herdr.dev) and herdr-core, which it does not open without. Pinned to a release in flake.nix as upstream's prebuilt binary, patched to the libraries it needs; the app does not update a copy it cannot write, so the pin is the only update a box gets. It needs a display: on wsl it shows through WSLg, and the Windows Start menu lists it as Herdr under the distro's name after the next WSL start. With sessionsBackend = herdr the app's Claude and Codex menu entries run `flakelab sessions --here claude|codex`, which starts the tool in that terminal as a flakelab session; the app's other settings stay the user's.";
     };
 
     # The tiering is the whole point, and it is easy to get backwards:

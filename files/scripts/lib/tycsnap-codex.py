@@ -4,6 +4,7 @@ Only stdout goes through a tty pair. Native Codex keeps the shell's process
 group, controlling tty, stdin and stderr, including raw mode and job control.
 """
 
+import base64
 import errno
 import fcntl
 import hashlib
@@ -63,6 +64,8 @@ def local_launch(args):
                 except OSError:
                     return False
             transport = "explicit"
+        elif arg == "-c" and next(it, "").startswith("model_reasoning_effort="):
+            continue  # a saved conversation's effort; the shared server accepts it
         elif arg.startswith("-") and arg not in SWITCHES:
             return False
         elif not arg.startswith("-") and not positional:
@@ -310,7 +313,49 @@ def shared_launch(args, cwd, transport):
     return ["codex", *([] if explicit else ["--remote", "unix://"]), "-c", TITLE, *args]
 
 
+def herdr(args):
+    """In a Herdr terminal: Herdr records the title itself, so no observer is needed."""
+    transport = local_launch(args)
+    if not transport:
+        os.execvp("codex", ["codex", *args])
+    shared = transport != "observe" and shared_launch(args, launch_directory(args), transport)
+    os.execvp("codex", shared or ["codex", "-c", TITLE, *args])
+
+
+def status(text):
+    """Herdr's agent status report (OSC 7501, as herdr-core 0.1.22 reads it): never input."""
+    print("\x1b]7501;" + text + "\x1b\\", end="", flush=True)
+
+
+def herdr_restore(sid, extra):
+    """A restored conversation that Codex would continue by itself (an active goal, queued
+    input) waits for a person or a lead: Enter here, or flakelab sessions --release."""
+    args = ["resume", sid, *extra]
+    transport = local_launch(args)
+    shared = transport and transport != "observe" and shared_launch(args, launch_directory(args), transport)
+    check = codex_threads.admission(type("Args", (), {"id": sid})())
+    if check["held"]:
+        note = (f"Restored, not resumed: Codex {sid} has {check['reason']}, which it would continue by itself. "
+                f"Press Enter here or run: flakelab sessions --release {sid}")
+        encode = lambda value: base64.b64encode(value.encode()).decode()
+        status("state=blocked:kind=question:app=flakelab:title=" + encode("Restore held") + ":msg=" + encode(note))
+        print(note, flush=True)
+        try:
+            input()
+        except EOFError:
+            sys.exit(1)
+        status("state=clear")
+    os.execvp("codex", shared or ["codex", "-c", TITLE, *args] if transport else ["codex", *args])
+
+
 def main():
+    if sys.argv[1:2] == ["--tui"]:
+        # Whether these arguments are an ordinary interactive start (Herdr hosts those).
+        sys.exit(0 if local_launch(sys.argv[2:]) else 1)
+    if sys.argv[1:2] == ["--herdr"]:
+        herdr(sys.argv[2:])
+    if sys.argv[1:2] == ["--herdr-restore"] and len(sys.argv) > 2:
+        herdr_restore(sys.argv[2], sys.argv[3:])
     snapshot = sys.argv[1:5]
     args = sys.argv[5:]
     native = ["codex", *args]

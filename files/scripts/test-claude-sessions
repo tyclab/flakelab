@@ -7,6 +7,10 @@ set -uo pipefail
 unset CLAUDECODE CODEX_THREAD_ID ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
 unset CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR
 unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR
+unset FLAKELAB_SESSIONS_BACKEND CLAUDE_CODE_SESSION_ID
+unset -m 'HC_*'
+# Fail closed: nothing here may reach a live Herdr core.
+export HC_SOCKET=/nonexistent/flakelab-test-no-core.sock
 unset -m 'ANTHROPIC_*' 'CLAUDE_CODE_USE_*' 'AWS_*' 'GOOGLE_*' 'GCLOUD_*' 'CLOUDSDK_*' 'AZURE_*' 'FOUNDRY_*' 'VERTEX_*'
 
 # Offline suite for claude-sessions (files/scripts/claude-sessions): a fake

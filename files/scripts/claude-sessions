@@ -2,10 +2,6 @@
 
 set -uo pipefail
 
-if [[ "${FLAKELAB_SESSIONS_BACKEND:-tmux}" == herdr ]]; then
-  exec python3 "${0:A:h}/lib/herdr_sessions.py" --dispatch "$@"
-fi
-
 #
 # claude-sessions — the agent sessions running in this distro (Claude Code,
 # Codex): list them, host them in tmux so they outlive their
@@ -89,6 +85,14 @@ fi
 # holds no decision for, so a lane starts only where it holds one, or with
 # --trust. Measured Codex behaviour: docs/agents/cli-development.md.
 #
+# Hosts. FLAKELAB_SESSIONS_BACKEND=herdr puts the same windows into kept
+# Herdr terminals instead (lib/herdr_host.py): a lead gets a tab in Herdr's
+# Agents space, a worker goes under the terminal of the agent that started
+# it, and a view is `hc attach`. The terminal's labels carry the session, as
+# @flakelab_session does for tmux, and the core's shell setting brings a kept
+# terminal back on its own conversation (--herdr-recover). The Windows
+# Terminal `codex`/`claude` commands start there and attach the tab.
+#
 
 # The terminal prompts: --start without a tool and --attach without a target
 # ask at a terminal, and are the error and the whole-server attach they always
@@ -131,6 +135,13 @@ CLOSE_FORCE=false
 CLOSE_ARCHIVE=false
 CLAUDE_TARGET=""
 WAIT_SECONDS=""
+# The window host: tmux, or kept Herdr terminals (see Hosts above).
+WINDOW_HOST=tmux
+[[ "${FLAKELAB_SESSIONS_BACKEND:-tmux}" == herdr ]] && WINDOW_HOST=herdr
+START_PARENT=""
+typeset -a HERE_ARGS=()
+# What new_window records on a Herdr terminal: its labels and placement.
+HOST_TOOL=""; HOST_SESSION=""; HOST_MODEL=""; HOST_EFFORT=""; HOST_LEAD=false; HOST_NAME=""
 # Seconds a lane's window must survive: a `codex resume` that cannot open its
 # conversation ended within 1.0 s in three runs. The env var is a test seam.
 LANE_SETTLE="${FLAKELAB_SESSIONS_SETTLE:-3}"
@@ -167,11 +178,12 @@ Usage: flakelab sessions [--start <tool> [dir] [--detach] [-- args...]]
                     start an interactive Claude task with optional --model,
                     --effort and --name; stdout gives its native session and
                     window as JSON. Use --detach to leave the terminal free.
-  --wait <claude-session-id> [--timeout SECONDS]
-                    wait for idle, blocked, error or exit; print the state as
-                    JSON. A timeout is distinct and leaves the session alone.
-  --read <claude-session-id>
-                    print the managed Claude pane's terminal output and history
+  --wait <session-id> [--timeout SECONDS]
+                    wait for idle, blocked, error or exit (Codex: until it
+                    stops working); print the state as JSON. A timeout is
+                    distinct and leaves the session alone.
+  --read <session-id>
+                    print the managed pane's terminal output and history
   --close <claude-session-id>
                     ask an idle Claude task to exit and print its resume command
   --close [--force] [--archive] <window|session-id>...
@@ -199,6 +211,22 @@ Usage: flakelab sessions [--start <tool> [dir] [--detach] [-- args...]]
   --recent [hours]  sessions not running whose transcript changed in the
                     last <hours> (default 24), with the command to resume each
   --json            the live sessions as a JSON array
+  --state <id>      the session's state as JSON (Claude or Codex)
+  --send <id> | --steer <id>  (--prompt TEXT | --prompt-file FILE)
+                    a message: Codex through its shared server (a running
+                    turn is steered); Claude in a Herdr terminal through
+                    Herdr's own send, which waits for a person's draft and
+                    never answers a dialog
+  --compact <id>    compact an idle Codex session
+  --release <id>    resume a restored Codex session held in its Herdr terminal
+                    (an active goal or queued input would otherwise go on by
+                    itself)
+
+With the herdr backend, windows are kept Herdr terminals: a lead is a tab in
+the Agents space, a worker started by an agent goes under that agent's
+terminal (--parent <id> names it), views are `hc attach`, and --open
+resumes into Herdr. --here <tool> [args] runs the tool in this Herdr
+terminal (the Herdr app's menu uses it).
 
 The table's STATE (for a lane, and for sessions on Codex's shared server):
 idle, working, approval, question, unloaded, error; - not asked, ? no answer.
@@ -234,10 +262,18 @@ while (( $# > 0 )); do
       esac
       shift ;;
     --trust) LANE_TRUST=true; LANE_FLAGS+=("$1") ;;
-    --wait|--read)
+    --wait|--read|--state|--send|--steer|--compact|--release)
       MODE="${1#--}"
-      [[ -n "${2:-}" && "$2" != -* ]] || { print -ru2 -- "Error: $1 needs a Claude session id"; exit 2 }
+      [[ -n "${2:-}" && "$2" != -* ]] || { print -ru2 -- "Error: $1 needs a session id"; exit 2 }
       CLAUDE_TARGET="$2"; shift ;;
+    --parent)
+      (( $# >= 2 )) && [[ -n "$2" ]] || { print -ru2 -- "Error: $1 needs a value"; exit 2 }
+      START_PARENT="$2"; shift ;;
+    --here)
+      MODE=here
+      [[ "${2:-}" == (claude|codex) ]] || { print -ru2 -- "Error: --here needs claude or codex"; exit 2 }
+      START_TOOL="$2"; shift 2; [[ "${1:-}" == -- ]] && shift; HERE_ARGS=("$@"); break ;;
+    --herdr-recover) MODE=herdr-recover; break ;;
     --timeout)
       [[ "${2:-}" == <0-> ]] || { print -ru2 -- "Error: --timeout needs a nonnegative number of seconds"; exit 2 }
       WAIT_SECONDS="$2"; shift ;;
@@ -273,8 +309,15 @@ while (( $# > 0 )); do
   shift
 done
 
-if (( ${#LANE_FLAGS} > 0 )) && [[ "$MODE" != start ]]; then
+if [[ "$MODE" == (send|steer) ]]; then
+  (( ${#LANE_FLAGS} == 1 )) && [[ "${LANE_FLAGS[1]}" == (--prompt|--prompt-file) ]] ||
+    { print -ru2 -- "Error: --${MODE} needs exactly one of --prompt or --prompt-file"; exit 2 }
+elif (( ${#LANE_FLAGS} > 0 )) && [[ "$MODE" != start ]]; then
   print -ru2 -- "Error: ${LANE_FLAGS[1]} belongs to --start claude or --start codex"; exit 2
+fi
+if [[ -n "$START_PARENT" ]]; then
+  [[ "$MODE" == start ]] || { print -ru2 -- "Error: --parent belongs to --start"; exit 2 }
+  [[ "$WINDOW_HOST" == herdr ]] || { print -ru2 -- "Error: --parent needs the herdr sessions backend; tmux windows have no parent"; exit 2 }
 fi
 if [[ -n "$WAIT_SECONDS" && "$MODE" != wait ]]; then
   print -ru2 -- "Error: --timeout belongs to --wait"; exit 2
@@ -322,6 +365,13 @@ is_tool() { (( ${TOOLS[(Ie)$1]} )) }
 # A tmux that is on PATH but cannot answer -V (broken, or the suite's stand-in
 # for absence) counts as no tmux.
 have_tmux() { command -v tmux >/dev/null 2>&1 && tmux -V >/dev/null 2>&1 }
+# lib/herdr_host.py talks to the core's socket and never starts a core.
+herdr_host() { python3 "${SCRIPT_DIR}/lib/herdr_host.py" "$@" }
+# The host --start, --attach and --close need: tmux, or hc for the herdr backend.
+host_ready() {
+  [[ "$WINDOW_HOST" == herdr ]] && { command -v hc >/dev/null 2>&1; return $? }
+  have_tmux
+}
 
 # pane pid -> "<window id> US <window name>", for every pane of the agents
 # session. Empty when tmux is absent or no server runs; never an error.
@@ -330,10 +380,23 @@ typeset -A PANE_WINDOW=()
 # window option @flakelab_session). Kept apart from PANE_WINDOW, whose readers
 # take the window name as their last field.
 typeset -A WINDOW_SESSION=()
+# Herdr only: the session label of each terminal flakelab started.
+typeset -A WINDOW_LABEL=()
 load_panes() {
   local line pid sess wid wname wsid
   PANE_WINDOW=()
   WINDOW_SESSION=()
+  WINDOW_LABEL=()
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    # Every live terminal of the core is a host: one Herdr started is one too.
+    while IFS="$US" read -r pid wid wname wsid _ _ _ owned; do
+      [[ -n "$pid" ]] || continue
+      PANE_WINDOW[$pid]="${wid}${US}${wname}"
+      [[ -n "$wsid" ]] && WINDOW_SESSION[$wid]="$wsid"
+      [[ "$owned" == - ]] || WINDOW_LABEL[$wid]="$owned"
+    done < <(herdr_host panes 2>/dev/null)
+    return 0
+  fi
   have_tmux || return 0
   while IFS="$US" read -r pid sess wid wname wsid; do
     [[ "$sess" == "$TMUX_SESSION" ]] || continue
@@ -407,6 +470,21 @@ tmux_window() {
 new_window() {
   local name="$1" dir="$2" cmd="$3" result
   local -a env_args=(-e "PATH=${PATH}")
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    local -a run=(run --tool "$HOST_TOOL" --cwd "$dir" --title "$name" --set "PATH=${PATH}")
+    local pair
+    [[ -n "$HOST_NAME" ]] && run+=(--name "$HOST_NAME")
+    [[ -n "$HOST_SESSION" ]] && run+=(--session "$HOST_SESSION")
+    [[ -n "$HOST_MODEL" ]] && run+=(--model "$HOST_MODEL")
+    [[ -n "$HOST_EFFORT" ]] && run+=(--effort "$HOST_EFFORT")
+    [[ -n "$START_PARENT" ]] && run+=(--parent "$START_PARENT")
+    $HOST_LEAD && run+=(--lead)
+    # tmux's -e pairs; private values go by name and travel over the core's socket.
+    for pair in "${WINDOW_ENV[@]}"; do [[ "$pair" == -e ]] || run+=(--set "$pair"); done
+    for pair in "${PRIVATE_WINDOW_ENV[@]}"; do run+=(--env "$pair"); done
+    herdr_host "${run[@]}" -- "${commands[zsh]:-zsh}" -c "$cmd"
+    return $?
+  fi
   # A lane's window must reach the Codex home its session was created in.
   (( ${#WINDOW_ENV} > 0 )) && env_args+=("${WINDOW_ENV[@]}")
   if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
@@ -423,6 +501,43 @@ new_window() {
   fi
 }
 
+# Records session mark on window wid and reads it back. A Herdr terminal got
+# its labels when it was created (HOST_TOOL/HOST_SESSION), in the same call.
+mark_window() {
+  local wid="$1" mark="$2"
+  [[ "$WINDOW_HOST" == herdr ]] && return 0
+  tmux set-option -w -t "$wid" @flakelab_session "$mark" >/dev/null 2>&1 &&
+    [[ "$(tmux show-options -w -v -t "$wid" @flakelab_session 2>/dev/null)" == "$mark" ]]
+}
+
+# The window whose recorded session is sid (load_panes ran), or nothing.
+bound_window() {
+  local tool="$1" sid="$2" wid want="$2"
+  [[ "$tool" == claude ]] && want="claude:$2"
+  for wid in "${(@k)WINDOW_SESSION}"; do
+    [[ "${WINDOW_SESSION[$wid]}" == "$want" ]] && { print -r -- "$wid"; return 0 }
+  done
+  return 1
+}
+
+# Keys into a pane: literal text for tmux, named keys (one per character) for Herdr.
+host_type() {
+  local pane="$1"; shift
+  if [[ "$WINDOW_HOST" == herdr ]]; then herdr_host keys "$pane" "$@"; return $?; fi
+  if [[ "$*" == enter ]]; then tmux send-keys -t "$pane" Enter; else tmux send-keys -t "$pane" -l "${(j::)@}"; fi
+}
+
+# Whether window wid still exists.
+window_alive() {
+  local -a alive=()
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    [[ "$(herdr_host get "$1" 2>/dev/null | jq -r '.state // empty' 2>/dev/null)" == live ]]
+    return $?
+  fi
+  alive=( "${(@f)$(tmux list-windows -t "$TMUX_SESSION" -F '#{window_id}' 2>/dev/null)}" )
+  (( ${alive[(Ie)$1]} ))
+}
+
 # Not `destroy-unattached`: since tmux 3.4 it kills a detached-made view before anything attaches.
 new_view() {
   local wid="$1" view
@@ -437,6 +552,11 @@ new_view() {
 # tmux, a fresh view otherwise. An empty wid attaches to the whole server.
 attach_window() {
   local wid="$1" view
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    [[ -n "$wid" ]] || exec hc
+    herdr_host attach "$wid"
+    return $?
+  fi
   if [[ -n "${TMUX:-}" ]]; then
     tmux switch-client -t "$TMUX_SESSION" || return 1
     [[ -n "$wid" ]] && tmux select-window -t "$wid"
@@ -627,7 +747,6 @@ gather() {
       IFS="$US" read -r wid wname <<<"$host"
       for record in "${sessions[@]}"; do
         IFS="$US" read -r sid cwd <<<"$record"
-        [[ -n "$sid" && ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
         prefix="${tool}${US}${p}${US}${age:-0}${US}"
         suffix="${US}${cwd}${US}${wid:-}${US}${wname:-}${US}${group}${US}${profile}"
         # A managed window names the lane it launched. Codex can change the
@@ -648,7 +767,6 @@ gather() {
           [[ -n "$sid" ]] && { [[ "${args[2]:-}" == app-server || -n "${WINDOW_SESSION[${wid:-none}]:-}" ]] && ASK[$sid]=1 }
         fi
         [[ -z "$sid" ]] && print -ru2 -- "note: ${tool} pid ${p} in ${cwd} has no local session id: starting or a client of a shared server; nothing to save or resume by this pid"
-        [[ -n "$sid" && ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
         ROWS+=("${prefix}${sid}${suffix}")
       done
     done
@@ -767,6 +885,12 @@ write_autosave() {
   for row in "${SESSION_ROWS[@]}"; do
     IFS="$US" read -r tool p age sid cwd wid wname group profile <<<"$row"
     lines+=("$(save_line "$tool" "$cwd" "$sid" "$group" "$profile")")
+    # A terminal flakelab started learns the session it now runs, so a core
+    # loss resumes that one: an interactive start's id, a /resume, a new thread.
+    if [[ "$WINDOW_HOST" == herdr && -n "$wid" && -n "$sid" ]] && (( ${+WINDOW_LABEL[$wid]} )) &&
+      [[ "${WINDOW_LABEL[$wid]}" != "$sid" ]]; then
+      herdr_host label "$wid" "flakelab.session=${sid}" --owned "$tool" >/dev/null 2>&1
+    fi
   done
   { (( ${#lines} == 0 )) || printf '%s\0' "${lines[@]}"; printf '\0'; (( ${#TAB_ROWS} == 0 )) || printf '%s\0' "${TAB_ROWS[@]}"; } |
     tab_state autosave
@@ -774,12 +898,61 @@ write_autosave() {
 
 tab_state() {
   local boot
+  if [[ "$1" == (codex|claude) && "$WINDOW_HOST" == herdr ]]; then herdr_view "$@"; return $?; fi
+  [[ "$1" == claude ]] && { shift; exec claude "$@" }
   boot="$(boot_id)" || { print -ru2 -- "Error: cannot read the boot id from ${BOOT_ID_FILE}"; return 1 }
   if [[ "$1" == codex ]]; then
     shift
     exec python3 "${SCRIPT_DIR}/lib/tycsnap-codex.py" "$(save_dir)" "$BOX" "$boot" "$AUTOSAVE_KEEP" "$@"
   fi
   python3 "${SCRIPT_DIR}/lib/tycsnap.py" "$(save_dir)" "$BOX" "$boot" "$AUTOSAVE_KEEP" "$@"
+}
+
+# A Windows Terminal `codex` or `claude` with the herdr backend: the session
+# starts as a lead in a kept Herdr terminal and this tab becomes its view
+# (ctrl+\ detaches; the agent stays). Without a reachable core it runs here,
+# as it would without Herdr.
+herdr_view() {
+  local tool="$1" wid cmd boot arg
+  shift
+  local -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=() provider_keys=() command=()
+  # Pipes, redirects, print mode and subcommands stay in this shell, as before.
+  local interactive=true
+  [[ -t 0 && -t 1 ]] || interactive=false
+  if [[ "$tool" == codex ]]; then
+    python3 "${SCRIPT_DIR}/lib/tycsnap-codex.py" --tui "$@" || interactive=false
+  else
+    for arg in "$@"; do [[ "$arg" == (-p|--print|-v|--version|-h|--help) ]] && interactive=false; done
+    [[ "${1:-}" == (mcp|config|update|doctor|install|setup-token|plugin|migrate-installer) ]] && interactive=false
+  fi
+  if ! $interactive; then
+    [[ "$tool" == claude ]] && exec claude "$@"
+    boot="$(boot_id)" || { print -ru2 -- "Error: cannot read the boot id from ${BOOT_ID_FILE}"; return 1 }
+    exec python3 "${SCRIPT_DIR}/lib/tycsnap-codex.py" "$(save_dir)" "$BOX" "$boot" "$AUTOSAVE_KEEP" "$@"
+  fi
+  if [[ "$tool" == codex ]]; then
+    cmd="$(codex_herdr_command "$@")"
+    [[ -z "${CODEX_HOME:-}" ]] || WINDOW_ENV=(-e "CODEX_HOME=${CODEX_HOME}")
+  else
+    claude_window_environment || return $?
+    command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- "$@")
+    cmd="exec ${(j: :)${(@q)command}}"
+    # A bare `claude` keeps the launcher's model prompt, which asks only when
+    # its parent process is the marked one: the terminal's parent, after exec.
+    (( $# == 0 )) && [[ -t 0 && -t 1 ]] && cmd='export FLAKELAB_CLAUDE_PROMPT_PID=$PPID; '"$cmd"
+  fi
+  HOST_TOOL="$tool" HOST_LEAD=true
+  if wid="$(new_window "$(window_name "$tool" "$PWD")" "$PWD" "$cmd")"; then
+    attach_window "$wid"
+    return $?
+  fi
+  print -ru2 -- "note: Herdr did not start ${tool}; it runs in this tab instead"
+  if [[ "$tool" == claude ]]; then
+    (( $# == 0 )) && export FLAKELAB_CLAUDE_PROMPT_PID=$PPID
+    exec claude "$@"
+  fi
+  boot="$(boot_id)" || { print -ru2 -- "Error: cannot read the boot id from ${BOOT_ID_FILE}"; return 1 }
+  exec python3 "${SCRIPT_DIR}/lib/tycsnap-codex.py" "$(save_dir)" "$BOX" "$boot" "$AUTOSAVE_KEEP" "$@"
 }
 
 # A saved line into tool, cwd and sid. The tool column is new; a line without
@@ -828,7 +1001,6 @@ collect_pairs() {
     while IFS= read -r line; do
       [[ "$line" == \#* || -z "$line" ]] && continue
       parse_line "$line" || { print -ru2 -- "Error: invalid snapshot line in ${src}"; return 1 }
-      [[ ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${PL_SID}:"* ]] && continue
       PAIRS+=("${PL_TOOL}${US}${PL_CWD}${US}${PL_SID}${US}${PL_GROUP}${US}${PL_PROFILE}")
     done < "$src"
   else
@@ -902,29 +1074,79 @@ resume_cmd() {
   print -r -- "${(j: :)${(@q)RESUME_ARGS}}"
 }
 
-resume_window() {
-  local tool="$1" name="$2" dir="$3" sid="$4" group="$5" profile="$6" cmd wid mark="$4"
-  local -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=() provider_keys=() command=()
+# The command that resumes sid in a window, into the caller's cmd, mark, model,
+# effort, WINDOW_ENV, PRIVATE_WINDOW_ENV and provider_keys.
+resume_command() {
+  local tool="$1" sid="$2" group="$3" profile="$4"
+  local -a command=() selection=()
+  mark="$sid"
   resume_args "$tool" "$sid" "$group" "$profile"
   if [[ "$tool" == claude ]]; then
     if [[ "${RESUME_ARGS[1]}" == env ]]; then
       local -x CLAUDE_CONFIG_DIR="${RESUME_ARGS[2]#*=}"
     fi
     claude_window_environment || return $?
-    command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- --resume "$sid")
+    [[ -n "$model" ]] && selection+=(--model "$model")
+    [[ -n "$effort" ]] && selection+=(--effort "$effort")
+    command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- --resume "$sid" "${selection[@]}")
     cmd="exec ${(j: :)${(@q)command}}"
     mark="claude:${sid}"
+  elif [[ "$WINDOW_HOST" == herdr ]]; then
+    # The conversation's own last model and effort, on Codex's shared server.
+    [[ -n "$model$effort" ]] || IFS="$US" read -r model effort <<<"$(herdr_host selection "$sid" 2>/dev/null)"
+    [[ -n "$model" ]] && selection+=(--model "$model")
+    [[ -n "$effort" ]] && selection+=(-c "model_reasoning_effort=\"${effort}\"")
+    # Restored, it waits for a person or lead when Codex would go on by itself.
+    cmd="$(codex_herdr_command --herdr-restore "$sid" "${selection[@]}")"
+    [[ -z "${CODEX_HOME:-}" ]] || WINDOW_ENV=(-e "CODEX_HOME=${CODEX_HOME}")
   else
     cmd="${(j: :)${(@q)RESUME_ARGS}}"
     [[ -z "${CODEX_HOME:-}" ]] || WINDOW_ENV=(-e "CODEX_HOME=${CODEX_HOME}")
   fi
+}
+
+resume_window() {
+  local tool="$1" name="$2" dir="$3" sid="$4" group="$5" profile="$6" model="${7:-}" effort="${8:-}" cmd wid mark
+  local -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=() provider_keys=()
+  resume_command "$tool" "$sid" "$group" "$profile" || return $?
+  HOST_TOOL="$tool" HOST_SESSION="$sid" HOST_MODEL="$model" HOST_EFFORT="$effort" HOST_LEAD=true
   wid="$(new_window "$name" "$dir" "$cmd")" || return 1
-  if ! tmux set-option -w -t "$wid" @flakelab_session "$mark" ||
-    [[ "$(tmux show-options -w -v -t "$wid" @flakelab_session 2>/dev/null)" != "$mark" ]]; then
+  if ! mark_window "$wid" "$mark"; then
     print -ru2 -- "Error: window ${wid} resumed ${sid}, but tmux could not record its id"
     return 1
   fi
   print -r -- "$wid"
+}
+
+# --herdr-recover: herdr-core's shell, for new terminals and for kept ones
+# after a loss (core crash, reboot, a program killed by a signal). A terminal
+# bound to a conversation resumes it in place, with its address, tab and
+# parent; a restored Codex that would go on by itself waits (tycsnap-codex.py).
+# A Claude session another process runs, a Codex one a non-server process
+# holds, any other terminal and any failure get the login shell instead.
+herdr_recover() {
+  local binding tool="" sid="" model="" effort="" cmd mark row p rtool rsid
+  local -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=() provider_keys=() args=()
+  if binding="$(herdr_host recover 2>/dev/null)"; then
+    IFS="$US" read -r tool sid model effort <<<"$binding"
+    gather 2>/dev/null
+    for row in "${ROWS[@]}"; do
+      IFS="$US" read -r rtool p _ rsid _ <<<"$row"
+      [[ "$rtool" == "$tool" && "$rsid" == "$sid" ]] || continue
+      args=( "${(@0)$(<"${PROC_ROOT}/${p}/cmdline")}" ) 2>/dev/null
+      # Clients of Codex's shared server do not write the rollout themselves.
+      [[ "$tool" == codex && ${args[(Ie)app-server]} -gt 0 ]] && continue
+      print -r -- "flakelab: ${tool} ${sid} runs in process ${p}; this terminal opens a shell, not a second client"
+      sid=""; break
+    done
+    if [[ -n "$sid" ]] && resume_command "$tool" "$sid" "" ""; then
+      export PATH  # the window's PATH: the wrapper's, as for a new window
+      exec "${commands[zsh]:-zsh}" -c "$cmd"
+    fi
+  fi
+  [[ -n "${FLAKELAB_HERDR_PATH:-}" ]] && export PATH="$FLAKELAB_HERDR_PATH"
+  unset FLAKELAB_HERDR_PATH
+  exec "${SHELL:-/bin/sh}" -l
 }
 
 # One resume line: the cd only where this box has the directory.
@@ -957,6 +1179,7 @@ print_resume() {
 open_tabs() {
   local pair tool cwd sid group profile tab_cwd wid wname view key row p age att n=0 use_tmux=false token server
   local -A live_pid=() live_wid=() live_wname=() shown=()
+  if [[ "$WINDOW_HOST" == herdr ]]; then open_herdr; return $?; fi
   [[ -n "${WSL_DISTRO_NAME:-}" ]] || { print -ru2 -- "Error: --open needs a WSL distro (WSL_DISTRO_NAME is unset)"; return 2 }
   command -v wt.exe >/dev/null 2>&1 || { print -ru2 -- "Error: wt.exe not on PATH — is WSL interop on? Use --resume instead"; return 2 }
   have_tmux && use_tmux=true
@@ -1014,6 +1237,37 @@ open_tabs() {
     fi
   done
   print -ru2 -- "opened ${n} tab(s)"
+}
+
+# --open with the herdr backend: each saved session that no process runs and
+# no live Herdr terminal is bound to resumes in a kept terminal, a lead's tab.
+# Herdr is the view, so no Windows Terminal tab opens. An unreachable core
+# resumes nothing: a core that starts later recovers its kept terminals itself.
+open_herdr() {
+  local pair tool cwd sid group profile row p age wid wname dir mark n=0
+  local -A running=() bound=()
+  collect_pairs || return 1
+  herdr_host windows >/dev/null || { print -ru2 -- "Error: Herdr is not reachable; nothing was resumed"; return 1 }
+  gather 2>/dev/null
+  for row in "${ROWS[@]}"; do
+    IFS="$US" read -r tool p age sid cwd wid wname group profile <<<"$row"
+    [[ -n "$sid" ]] && running[$sid]="$p"
+  done
+  for mark in "${(v)WINDOW_SESSION[@]}"; do bound[${mark#claude:}]=1; done
+  for pair in "${PAIRS[@]}"; do
+    IFS="$US" read -r tool cwd sid group profile <<<"$pair"
+    if (( ${+running[$sid]} )); then
+      print -ru2 -- "${tool} ${sid} is already running (pid ${running[$sid]}), not resumed again"; continue
+    fi
+    if (( ${+bound[$sid]} )); then
+      print -ru2 -- "${tool} ${sid} already has a Herdr terminal, not resumed again"; continue
+    fi
+    dir="$cwd"; [[ -d "$dir" ]] || dir="$HOME"
+    wid="$(resume_window "$tool" "$(window_name "$tool" "$cwd")" "$dir" "$sid" "$group" "$profile")" || continue
+    print -r -- "${tool} ${sid} resumed in Herdr terminal ${wid}"
+    (( ++n ))
+  done
+  print -ru2 -- "resumed ${n} session(s) in Herdr"
 }
 
 # Session files only (<slug>/<id>.jsonl): subagent transcripts sit a level
@@ -1097,7 +1351,7 @@ ask_start() {
   local t
   local -a labels=()
   typeset -A name=(claude 'Claude Code' codex 'Codex')
-  have_tmux || { print -ru2 -- "Error: --start needs tmux on PATH"; return 2 }
+  host_ready || { print -ru2 -- "Error: --start needs tmux on PATH"; return 2 }
   for t in "${TOOLS[@]}"; do
     if command -v "${TOOL_PROC[$t]}" >/dev/null 2>&1; then
       labels+=("$(printf '%-7s %s' "$t" "${name[$t]}")")
@@ -1139,13 +1393,34 @@ start_claude_lane() {
   else
     cmd+=" ${(q)LANE_PROMPT}"
   fi
+  HOST_TOOL=claude HOST_SESSION="$sid" HOST_MODEL="$LANE_MODEL" HOST_EFFORT="$LANE_EFFORT" HOST_NAME="$LANE_NAME"
   wid="$(new_window "$name" "$dir" "$cmd")" || return 1
-  if ! tmux set-option -w -t "$wid" @flakelab_session "claude:${sid}" ||
-    [[ "$(tmux show-options -w -v -t "$wid" @flakelab_session 2>/dev/null)" != "claude:${sid}" ]]; then
+  if ! mark_window "$wid" "claude:${sid}"; then
     print -ru2 -- "Error: window ${wid} started session ${sid}, but tmux could not record its id"; return 1
   fi
   jq -nc --arg window "$wid" --arg session "$sid" '{window:$window,session:$session}'
   $START_DETACH || [[ ! -t 0 || ! -t 1 ]] || attach_window "$wid"
+}
+
+# Codex in a Herdr terminal: tycsnap-codex.py picks Codex's shared server and
+# its thread-id title, which Herdr keeps as the terminal's title.
+codex_herdr_command() {
+  local -a command=(python3 "${SCRIPT_DIR}/lib/tycsnap-codex.py")
+  [[ "${1:-}" == --herdr-restore ]] || command+=(--herdr)
+  command+=("$@")
+  print -r -- "exec ${(j: :)${(@q)command}}"
+}
+
+# The command a Codex lane's window runs. In Herdr it goes through
+# tycsnap-codex.py for the shared server and the thread-id title, and names
+# the conversation's model and effort again.
+lane_command() {
+  local sid="$1" model="${2:-}" effort="${3:-}"
+  local -a args=(resume "$sid")
+  if [[ "$WINDOW_HOST" != herdr ]]; then tool_command codex resume "$sid"; return; fi
+  [[ -n "$model" ]] && args+=(--model "$model")
+  [[ -n "$effort" ]] && args+=(-c "model_reasoning_effort=\"${effort}\"")
+  codex_herdr_command "${args[@]}"
 }
 
 start_lane() {
@@ -1162,13 +1437,17 @@ start_lane() {
     # A name tmux targets take and the window list can carry: the list is read line by line.
     [[ "$LANE_NAME" != -* && "$LANE_NAME" != *[[:space:][:cntrl:]:.]* && ${#LANE_NAME} -le 40 ]] || { print -ru2 -- "Error: --name must be a window name: no ':', '.', space or control character, no leading '-', at most 40 characters"; return 2 }
   fi
-  have_tmux || { print -ru2 -- "Error: --start needs tmux on PATH"; return 2 }
+  host_ready || { print -ru2 -- "Error: --start needs tmux on PATH"; return 2 }
   [[ -d "$dir" ]] || { print -ru2 -- "Error: no such directory: ${dir}"; return 2 }
   # Absolute, in the caller's spelling: Codex may hold the trust decision under a symlink's name.
   dir="${dir:a}"
   name="${LANE_NAME:-$(window_name "$START_TOOL" "$dir")}"
   # Read into an array, then look: a pipe into grep -q can fail a match under pipefail.
-  taken=( "${(@f)$(tmux list-windows -t "$TMUX_SESSION" -F '#{window_name}' 2>/dev/null)}" )
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    taken=( "${(@f)$(herdr_host windows 2>/dev/null | cut -d "$US" -f 2)}" )
+  else
+    taken=( "${(@f)$(tmux list-windows -t "$TMUX_SESSION" -F '#{window_name}' 2>/dev/null)}" )
+  fi
   if [[ -n "$LANE_NAME" ]] && (( ${taken[(Ie)$LANE_NAME]} )); then
     print -ru2 -- "Error: a window named ${LANE_NAME} exists in ${TMUX_SESSION}"; return 1
   fi
@@ -1189,18 +1468,17 @@ start_lane() {
   [[ -n "$sid" ]] || { print -ru2 -- "Error: the helper named no session"; return 1 }
   # From here the session runs, whatever becomes of its window.
   [[ -n "${CODEX_HOME:-}" ]] && WINDOW_ENV=(-e "CODEX_HOME=${CODEX_HOME}")
-  wid="$(new_window "$name" "$dir" "$(tool_command codex resume "$sid")")" || {
+  HOST_TOOL=codex HOST_SESSION="$sid" HOST_MODEL="$model" HOST_EFFORT="$effort" HOST_NAME="$LANE_NAME"
+  wid="$(new_window "$name" "$dir" "$(lane_command "$sid" "$model" "$effort")")" || {
     print -ru2 -- "Error: tmux could not start the window; the session runs without one: codex resume ${sid}"; return 1
   }
   # Written and read back: without the mark the table does not know the window, and --close refuses it.
-  if ! tmux set-option -w -t "$wid" @flakelab_session "$sid" >/dev/null 2>&1 ||
-    [[ "$(tmux show-options -w -v -t "$wid" @flakelab_session 2>/dev/null)" != "$sid" ]]; then
+  if ! mark_window "$wid" "$sid"; then
     print -ru2 -- "Error: window ${name} (${wid}) could not be marked with its session, so the table and --close will not know it; the session runs: codex resume ${sid}"
     return 1
   fi
   sleep "$LANE_SETTLE"
-  alive=( "${(@f)$(tmux list-windows -t "$TMUX_SESSION" -F '#{window_id}' 2>/dev/null)}" )
-  (( ${alive[(Ie)$wid]} )) || {
+  window_alive "$wid" || {
     print -ru2 -- "Error: the window closed at once; the session runs without one: codex resume ${sid}"; return 1
   }
   print -ru2 -- "started codex ${model} ${effort} in ${dir} as ${TMUX_SESSION}:${name} (${wid}), session ${sid}"
@@ -1218,7 +1496,11 @@ typeset -a LANE_ROWS=()
 lane_rows() {
   local line rows
   LANE_ROWS=()
-  rows="$(tmux list-windows -t "$TMUX_SESSION" -F "#{window_id}${US}#{window_name}${US}#{@flakelab_session}${US}#{window_panes}${US}#{pane_start_command}" 2>/dev/null)" || return 1
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    rows="$(herdr_host windows)" || return 1
+  else
+    rows="$(tmux list-windows -t "$TMUX_SESSION" -F "#{window_id}${US}#{window_name}${US}#{@flakelab_session}${US}#{window_panes}${US}#{pane_start_command}" 2>/dev/null)" || return 1
+  fi
   while IFS= read -r line; do
     [[ -n "$line" ]] && LANE_ROWS+=("$line")
   done <<<"$rows"
@@ -1229,7 +1511,15 @@ lane_rows() {
 # restart cannot make a read or close target someone else's conversation.
 claude_pane() {
   local rows owner mark count in_mode dead startcmd
-  rows="$(tmux list-panes -a -F "#{session_name}${US}#{@flakelab_session}${US}#{window_panes}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_in_mode}${US}#{pane_dead}${US}#{pane_start_command}" 2>/dev/null)" || return 1
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    # A live terminal: one pane, no copy mode; its root process is the native PID.
+    rows="$(herdr_host panes 2>/dev/null)" || return 1
+    rows="$(while IFS="$US" read -r pid pane _ mark _ _ startcmd _; do
+      print -r -- "${TMUX_SESSION}${US}${mark}${US}1${US}${pane}${US}${pid}${US}0${US}0${US}${startcmd}"
+    done <<<"$rows")"
+  else
+    rows="$(tmux list-panes -a -F "#{session_name}${US}#{@flakelab_session}${US}#{window_panes}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_in_mode}${US}#{pane_dead}${US}#{pane_start_command}" 2>/dev/null)" || return 1
+  fi
   while IFS="$US" read -r owner mark count pane pid in_mode dead startcmd; do
     [[ "$owner" == "$TMUX_SESSION" && "$mark" == "claude:$sid" ]] || continue
     [[ "$count" == 1 ]] || { pane=""; state=blocked; return 0 }
@@ -1237,7 +1527,12 @@ claude_pane() {
     startcmd="${startcmd#\"}"
     # A flakelab update gives this script a new Nix store path while an older
     # lane stays on the generation in which it started.
-    [[ "$startcmd" == "exec python3 "("${(q)SCRIPT_DIR}"|/nix/store/[0-9a-z](#c32)-scripts)"/lib/claude_lane.py launch "([A-Za-z0-9_]##" ")#"-- --"(session-id|resume)" ${sid}"(|" "*|\") ]] || { pane=""; state=unknown; return 0 }
+    if [[ "$WINDOW_HOST" == herdr ]]; then
+      # Herdr's labels name it: the core replaces argv after a recovery.
+      [[ "$startcmd" == "flakelab:claude:${sid}" ]] || { pane=""; state=unknown; return 0 }
+    else
+      [[ "$startcmd" == "exec python3 "("${(q)SCRIPT_DIR}"|/nix/store/[0-9a-z](#c32)-scripts)"/lib/claude_lane.py launch "([A-Za-z0-9_]##" ")#"-- --"(session-id|resume)" ${sid}"(|" "*|\") ]] || { pane=""; state=unknown; return 0 }
+    fi
     [[ "$in_mode" == 0 ]] || { state=blocked; return 0 }
     if [[ "$dead" == 1 ]]; then state=exited; else state=starting; fi
     return 0
@@ -1295,7 +1590,11 @@ claude_observe() {
       local -a logs=("${profile:-${HOME}/.claude}"/projects/*/${sid}.jsonl(N))
       (( ${#logs} == 1 )) || { state=starting; return; }
       state="$(python3 "${SCRIPT_DIR}/lib/claude_lane.py" turn "${logs[1]}")" || { state=unknown; return; }
-      if [[ "$state" == idle ]]; then
+      if [[ "$state" == idle && "$WINDOW_HOST" == herdr ]]; then
+        # Herdr reports a dialog itself; its plain text cannot tell a dim
+        # placeholder from typed input, so --close checks the box again.
+        [[ "$(herdr_host get "$pane" 2>/dev/null | jq -r '.status.state // empty')" == blocked ]] && state=blocked
+      elif [[ "$state" == idle ]]; then
         # A command picker, confirmation or unsent input retains its terminal.
         if (( ${#at} < 2 || at[-1] - at[-2] != 2 )); then state=blocked; return; fi
         line="$(visible "${screen[at[-2]+1]}")"
@@ -1313,9 +1612,13 @@ claude_lifecycle() {
   local -a screen plain at
   [[ "$sid" =~ '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' ]] || { print -ru2 -- "Error: $action needs the native Claude session id printed by --start"; return 2 }
   source "${SCRIPT_DIR}/lib/claude_input.zsh" || return 1
+  # Herdr gives the screen as plain text: no dim runs, so the box check below
+  # takes Herdr's own agent status for a dialog instead (claude_observe).
+  [[ "$WINDOW_HOST" == herdr ]] && claude_capture() { herdr_host read "$1" 2>/dev/null }
   if [[ "$action" == read ]]; then
     claude_pane || { print -ru2 -- "Error: no managed Claude pane for ${sid}"; return 1 }
     [[ -n "$pane" ]] || return 1
+    if [[ "$WINDOW_HOST" == herdr ]]; then herdr_host read "$pane" --lines 100000; return $?; fi
     tmux capture-pane -p -J -S - -t "$pane"
     return $?
   fi
@@ -1325,24 +1628,29 @@ claude_lifecycle() {
     if [[ -n "$WAIT_SECONDS" ]] && (( SECONDS - start >= WAIT_SECONDS )); then state=timeout; break; fi
     sleep 1
   done
-  if [[ "$action" == wait ]]; then
+  if [[ "$action" == (wait|state) ]]; then
     [[ "$state" == unknown ]] && state=error
-    jq -nc --arg session "$sid" --arg state "$state" '{session:$session,state:$state}'
-    [[ "$state" == idle ]]; return $?
+    jq -nc --arg session "$sid" --arg state "$state" --arg window "$pane" '{session:$session,tool:"claude",state:$state} + (if $window == "" then {} else {window:$window} end)'
+    [[ "$action" == state || "$state" == idle ]]; return $?
   fi
   [[ "$state" == idle ]] || { print -ru2 -- "not closed: ${sid} is ${state}"; return 1 }
   # Render the same native configuration while this PID still owns it.
   local resume
   resume="$(python3 "${SCRIPT_DIR}/lib/claude_lane.py" resume "${PROC_ROOT}/${pid}/environ" "$cwd" "$sid")" || return 1
   closed_pane="$pane"
-  tmux send-keys -t "$pane" -l /exit || return 1
+  if [[ "$WINDOW_HOST" == herdr ]] && ! { look "$pane" && (( ${#at} >= 2 && at[-1] - at[-2] == 2 )) &&
+    [[ "$(visible "${screen[at[-2]+1]}")" == [[:space:]]#❯[[:space:]]# ]] }; then
+    print -ru2 -- "not closed: the input box of ${sid} is not empty (or shows a placeholder); inspect it with --read"
+    return 1
+  fi
+  host_type "$pane" / e x i t || return 1
   # Submit only if the same live pane shows exactly the command we typed.
   local -i tries=0
   while (( ++tries <= 20 )); do
     claude_pane && [[ "$pane" == "$closed_pane" && "$state" == starting ]] || break
     if look "$pane" && (( at[-1] - at[-2] == 2 )) && [[ "$(visible "${screen[at[-2]+1]}")" == [[:space:]]#❯[[:space:]]#/exit[[:space:]]# ]] &&
       claude_record && [[ "$st" == idle && "$pid" == "$observed_pid" && "$actual" == "$observed_start" ]]; then
-      tmux send-keys -t "$pane" Enter || return 1
+      host_type "$pane" enter || return 1
       # Claude owns exit, including any confirmation. Never escalate to a kill.
       for tries in {1..30}; do
         if [[ "$(claude_start_ticks "$observed_pid")" != "$observed_start" ]]; then
@@ -1359,6 +1667,87 @@ claude_lifecycle() {
   return 1
 }
 
+# Claude or Codex for id: a window's mark first, then the native records; a
+# Codex rollout makes it Codex, anything else is Claude (as --wait/--read were).
+session_tool() {
+  local id="$1"
+  local -a found=()
+  load_panes
+  (( ${(@)${(v)WINDOW_SESSION}[(Ie)claude:$id]} )) && { print -r -- claude; return 0 }
+  (( ${(@)${(v)WINDOW_SESSION}[(Ie)$id]} )) && { print -r -- codex; return 0 }
+  found=("${HOME}"/.claude/projects/*/${id}.jsonl(N))
+  (( ${#found} )) && { print -r -- claude; return 0 }
+  found=("${CODEX_HOME:-${HOME}/.codex}"/sessions/*/*/*/rollout-*-${id}.jsonl(N))
+  (( ${#found} )) && { print -r -- codex; return 0 }
+  print -r -- claude
+}
+
+# --wait, --read, --state for either tool. Claude: the pre-existing pane checks.
+# Codex: the shared server's state; --read prints its window.
+session_lifecycle() {
+  local action="$1" sid="$2" tool st wid
+  local -i start=$SECONDS
+  [[ "$sid" =~ '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' ]] || { print -ru2 -- "Error: --${action} needs a native session id"; return 2 }
+  tool="$(session_tool "$sid")"
+  if [[ "$tool" == claude ]]; then claude_lifecycle "$action" "$sid"; return $?; fi
+  load_panes
+  wid="$(bound_window codex "$sid")"
+  if [[ "$action" == read ]]; then
+    [[ -n "$wid" ]] || { print -ru2 -- "Error: no window shows Codex session ${sid}"; return 1 }
+    if [[ "$WINDOW_HOST" == herdr ]]; then herdr_host read "$wid" --lines 100000; else tmux capture-pane -p -J -S - -t "$wid"; fi
+    return $?
+  fi
+  while true; do
+    st="$(codex_threads state "$sid" 2>/dev/null | jq -r '.[0].state // "error"')" || st=error
+    [[ "$action" == wait && "$st" == working ]] || break
+    if [[ -n "$WAIT_SECONDS" ]] && (( SECONDS - start >= WAIT_SECONDS )); then st=timeout; break; fi
+    sleep 1
+  done
+  jq -nc --arg session "$sid" --arg state "$st" --arg window "$wid" '{session:$session,tool:"codex",state:$state} + (if $window == "" then {} else {window:$window} end)'
+  [[ "$action" == state || "$st" == idle ]]
+}
+
+# --send/--steer (text from --prompt or --prompt-file), --compact, --release.
+# Codex goes through its shared server. Claude needs a Herdr terminal: Herdr's
+# own send waits for a person's draft and does not type into a dialog.
+session_message() {
+  local action="$1" sid="$2" tool wid text
+  [[ "$sid" =~ '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' ]] || { print -ru2 -- "Error: --${action} needs a native session id"; return 2 }
+  tool="$(session_tool "$sid")"
+  if [[ "$action" == (send|steer) ]]; then
+    if [[ -n "$LANE_PROMPT_FILE" ]]; then text="$(<"$LANE_PROMPT_FILE")" || return 2; else text="$LANE_PROMPT"; fi
+    [[ -n "${text//[[:space:]]/}" ]] || { print -ru2 -- "Error: --${action} needs a non-empty message"; return 2 }
+  fi
+  load_panes
+  wid="$(bound_window "$tool" "$sid")"
+  case "$action:$tool" in
+    (send|steer):codex) print -rn -- "$text" | codex_threads send ${${(M)action:#steer}:+--steer} "$sid" ;;
+    compact:codex) codex_threads compact "$sid" ;;
+    (send|steer):claude)
+      [[ "$WINDOW_HOST" == herdr && -n "$wid" ]] || { print -ru2 -- "Error: messages to Claude need its Herdr terminal (herdr backend); nothing was sent"; return 1 }
+      print -rn -- "$text" | herdr_host send "$wid" ;;
+    compact:claude) print -ru2 -- "Error: --compact is for Codex; Claude compacts on its own"; return 1 ;;
+    release:*)
+      [[ "$WINDOW_HOST" == herdr && -n "$wid" ]] || { print -ru2 -- "Error: no Herdr terminal holds ${sid}"; return 1 }
+      [[ "$(herdr_host get "$wid" | jq -r '.status.app // empty')" == flakelab ]] || { print -ru2 -- "Error: ${sid} is not held in ${wid}; nothing was sent"; return 1 }
+      herdr_host keys "$wid" enter && print -r -- "released ${sid} in ${wid}" ;;
+  esac
+}
+
+# --here <tool> [args]: the tool in this Herdr terminal, as the Herdr app's
+# menu starts it. The terminal is labelled with the tool; autosave adds the
+# session once the tool has one, and a kept terminal then recovers it.
+here_session() {
+  local -a provider_keys=() WINDOW_ENV=() PRIVATE_WINDOW_ENV=()
+  [[ "$WINDOW_HOST" == herdr && -n "${HC_TERMINAL_ID:-}" ]] || { print -ru2 -- "Error: --here runs in a Herdr terminal with the herdr sessions backend"; return 2 }
+  herdr_host label "$HC_TERMINAL_ID" "flakelab.tool=${START_TOOL}" >/dev/null 2>&1 ||
+    print -ru2 -- "note: this terminal could not be labelled; a core restart gives it a shell"
+  [[ "$START_TOOL" == codex ]] && exec python3 "${SCRIPT_DIR}/lib/tycsnap-codex.py" --herdr "${HERE_ARGS[@]}"
+  claude_window_environment || return $?
+  (( ${#HERE_ARGS} == 0 )) && [[ -t 0 && -t 1 ]] && export FLAKELAB_CLAUDE_PROMPT_PID=$PPID
+  exec python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- "${HERE_ARGS[@]}"
+}
+
 # A Codex window must have one pane running the exact recorded resume command.
 lane_fault() {
   local wsid="$1" panes="$2" startcmd="$3" want
@@ -1369,17 +1758,39 @@ lane_fault() {
   elif [[ "$panes" != 1 ]]; then
     print -r -- "has ${panes} panes"
   else
-    want="$(tool_command codex resume "$wsid")"
-    [[ "$startcmd" == "$want" || "$startcmd" == "\"${want}\"" ]] || print -r -- "was not started by flakelab on session ${wsid}"
+    lane_started "$wsid" "$startcmd" || print -r -- "was not started by flakelab on session ${wsid}"
   fi
   return 0
+}
+
+# Whether a window's start command is the lane command of session sid. A Herdr
+# lane names model and effort after the id, which are free to differ.
+lane_started() {
+  local sid="$1" startcmd="$2" want
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    # A terminal flakelab started for that Codex session (its labels).
+    [[ "$startcmd" == "flakelab:codex:${sid}" ]]
+    return $?
+  fi
+  want="$(tool_command codex resume "$sid")"
+  [[ "$startcmd" == "$want" || "$startcmd" == "\"${want}\"" ]]
 }
 
 # Remove window wid if it still is the lane of session sid. tmux decides in one step: its
 # server compares pane count, recorded session and start command at the moment of the
 # kill, so a window that was split or reused after it was last read stays. 0: it is gone.
 kill_lane() {
-  local wid="$1" sid="$2" want fmt
+  local wid="$1" sid="$2" want fmt startcmd
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    # The helper reads the terminal once more and ends it only if label and
+    # start command still are this lane's.
+    startcmd="$(herdr_host windows 2>/dev/null | awk -F "$US" -v w="$wid" '$1 == w { print $5 }')"
+    lane_started "$sid" "$startcmd" || return 1
+    lane_in_time || return 1
+    herdr_host kill "$wid" "$sid" --command "$startcmd" >/dev/null 2>&1 || return 1
+    lane_absent "$wid"
+    return $?
+  fi
   want="$(tool_command codex resume "$sid")"
   fmt="#{&&:#{==:#{session_name},${TMUX_SESSION}},#{&&:#{==:#{window_panes},1},#{&&:#{==:#{@flakelab_session},${sid}},#{||:#{==:#{pane_start_command},${want}},#{==:#{pane_start_command},\"${want}\"}}}}}"
   lane_in_time || return 1
@@ -1390,6 +1801,11 @@ kill_lane() {
 lane_absent() {
   local rows
   local -a alive=()
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    # A removed terminal is unknown to the core.
+    ! window_alive "$1"
+    return $?
+  fi
   rows="$(tmux list-windows -a -F '#{window_id}' 2>/dev/null)" || return 1
   alive=( "${(@f)rows}" )
   (( ! ${alive[(Ie)$1]} ))
@@ -1417,7 +1833,7 @@ close_sessions() {
   local bad found
   local -a by_id=() by_name=() by_session=() chosen=() order=() removed=() kept=()
   local -A windows_of=()
-  have_tmux || { print -ru2 -- "Error: --close needs tmux on PATH"; return 2 }
+  host_ready || { print -ru2 -- "Error: --close needs tmux on PATH"; return 2 }
   (( ${#CLOSE_TARGETS} > 0 )) || { print -ru2 -- "Error: --close needs a window or a session id"; return 2 }
   lane_rows || { print -ru2 -- "Error: windows of ${TMUX_SESSION} could not be read; nothing was closed"; return 1 }
   # A target that selects no window is a usage error, found before anything is closed.
@@ -1548,11 +1964,23 @@ start_session() {
   if (( ${#LANE_FLAGS} > 0 )); then start_lane; return $?; fi
   local dir="${START_DIR:-$PWD}" name cmd wid
   is_tool "$START_TOOL" || { print -ru2 -- "Error: unknown tool '${START_TOOL}' (${(j:|:)TOOLS})"; return 2 }
-  have_tmux || { print -ru2 -- "Error: --start needs tmux on PATH"; return 2 }
+  host_ready || { print -ru2 -- "Error: --start needs tmux on PATH"; return 2 }
   [[ -d "$dir" ]] || { print -ru2 -- "Error: no such directory: ${dir}"; return 2 }
   dir="${dir:A}"
   name="$(window_name "$START_TOOL" "$dir")"
   cmd="$(tool_command "$START_TOOL" "${START_ARGS[@]}")"
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    [[ "$START_TOOL" == codex ]] && cmd="$(codex_herdr_command "${START_ARGS[@]}")"
+    HOST_TOOL="$START_TOOL"
+    wid="$(new_window "$name" "$dir" "$cmd")" || { print -ru2 -- "Error: Herdr could not start the terminal"; return 1 }
+    print -ru2 -- "started ${START_TOOL} in ${dir} in Herdr terminal ${wid}"
+    if $START_DETACH || [[ ! -t 0 || ! -t 1 ]]; then
+      print -ru2 -- "attach with: flakelab sessions --attach ${wid}"
+      return 0
+    fi
+    attach_window "$wid"
+    return $?
+  fi
   wid="$(new_window "$name" "$dir" "$cmd")" || { print -ru2 -- "Error: tmux could not start the window"; return 1 }
   print -ru2 -- "started ${START_TOOL} in ${dir} as ${TMUX_SESSION}:${name} (${wid})"
   if $START_DETACH || [[ ! -t 0 || ! -t 1 ]]; then
@@ -1596,8 +2024,8 @@ ask_attach() {
 # the whole server.
 attach_session() {
   local target="$ATTACH_TARGET" row tool p age sid cwd wid wname group profile found=""
-  have_tmux || { print -ru2 -- "Error: --attach needs tmux on PATH"; return 2 }
-  tmux has-session -t "$TMUX_SESSION" 2>/dev/null || { print -ru2 -- "Error: no '${TMUX_SESSION}' tmux session — start one with: flakelab sessions --start <tool>"; return 2 }
+  host_ready || { print -ru2 -- "Error: --attach needs tmux on PATH"; return 2 }
+  [[ "$WINDOW_HOST" == herdr ]] || tmux has-session -t "$TMUX_SESSION" 2>/dev/null || { print -ru2 -- "Error: no '${TMUX_SESSION}' tmux session — start one with: flakelab sessions --start <tool>"; return 2 }
   if [[ -z "$target" ]] && prompt_tty; then
     ask_attach || return $?
     attach_window "$ATTACH_WID"
@@ -1644,10 +2072,6 @@ restore_tab_foreground() {
     fi
   fi
   sid="$(jq -r '.agent.session // empty' <<<"$plan")"
-  if [[ -n "$sid" && ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]]; then
-    print -r -- "${sid} is managed in Herdr; no duplicate Windows Terminal session was opened."
-    return 0
-  fi
   [[ -n "$sid" ]] || return 0
   tool="$(jq -r '.agent.tool' <<<"$plan")"
   group="$(jq -r '.agent.group' <<<"$plan")"
@@ -1664,7 +2088,12 @@ restore_tab_foreground() {
   done
   [[ ! -d "$dir" ]] || cd -- "$dir" || return 1
   resume_args "$tool" "$sid" "$group" "$profile"
-  if jq -e '.tmux' <<<"$plan" >/dev/null && have_tmux; then
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    # A kept terminal may already hold it (core recovery); else a new lead's tab.
+    wid="$(bound_window "$tool" "$sid")"
+    [[ -n "$wid" ]] || wid="$(resume_window "$tool" "$(window_name "$tool" "$PWD")" "$PWD" "$sid" "$group" "$profile")" || return 1
+    attach_window "$wid"
+  elif jq -e '.tmux' <<<"$plan" >/dev/null && have_tmux; then
     wid="$(resume_window "$tool" "$(window_name "$tool" "$PWD")" "$PWD" "$sid" "$group" "$profile")" || return 1
     attach_window "$wid"
   elif [[ "$tool" == codex ]]; then
@@ -1734,5 +2163,8 @@ case "$MODE" in
   start)    start_session ;;
   attach)   attach_session ;;
   close)    close_sessions ;;
-  wait|read) claude_lifecycle "$MODE" "$CLAUDE_TARGET" ;;
+  wait|read|state) session_lifecycle "$MODE" "$CLAUDE_TARGET" ;;
+  send|steer|compact|release) session_message "$MODE" "$CLAUDE_TARGET" ;;
+  here)     here_session ;;
+  herdr-recover) herdr_recover ;;
 esac

@@ -10,8 +10,8 @@ let
   cfg = osConfig.flakelab;
   installed = cfg.installHerdrCore || cfg.installHerdrApp;
   native = cfg.sessionsBackend == "herdr";
+  scripts = import ../scripts.nix { inherit pkgs cfg; };
   inherit (flakelab) flakelabWarn renderedRecord neverRestartedByActivation;
-  sessionPython = pkgs.python3.withPackages (ps: [ ps.pyte ]);
   identity = [
     "CLAUDECODE"
     "CLAUDE_CODE_ENTRYPOINT"
@@ -49,32 +49,21 @@ let
     "TMUX"
     "TMUX_PANE"
   ];
+  # The core's shell: the same script serves every new plain shell and the recovery
+  # of kept terminals. A terminal labelled with a flakelab session resumes that
+  # conversation; any other gets the login shell. The claude-sessions wrapper sets
+  # the backend, state root and its own PATH, so the caller's PATH travels in
+  # FLAKELAB_HERDR_PATH and claude-sessions restores it before the login shell.
   recovery = pkgs.writeShellScript "flakelab-herdr-recover" ''
-    export FLAKELAB_SESSIONS_BACKEND=herdr
-    ${lib.optionalString (cfg.stateRoot != null) ''
-      export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}
-    ''}
-    export PATH="${
-      lib.makeBinPath [
-        pkgs.herdr-core
-        pkgs.git
-        pkgs.coreutils
-      ]
-    }:$PATH"
-    exec ${sessionPython}/bin/python3 ${../../files/scripts}/lib/herdr_sessions.py --recover-terminal "$@"
+    FLAKELAB_HERDR_PATH="$PATH" exec ${scripts.claude-sessions}/bin/claude-sessions --herdr-recover "$@"
   '';
   start = pkgs.writeShellScript "flakelab-herdr-start" ''
     unset ${lib.concatStringsSep " " identity}
-    export FLAKELAB_SESSIONS_BACKEND=herdr
-    ${lib.optionalString (cfg.stateRoot != null) ''
-      export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}
-    ''}
     # Login startup supplies agent launchers; WSLg defaults require real sockets.
     exec ${pkgs.python3}/bin/python3 ${../../files/scripts/lib/herdr_start.py} \
       ${lib.optionalString flakelab.isWsl "--wsl"} \
       ${lib.escapeShellArg (lib.getExe osConfig.users.users.${cfg.username}.shell)} \
-      ${pkgs.herdr-core}/bin/hc \
-      ${sessionPython}/bin/python3 ${../../files/scripts}/lib/herdr_sessions.py --reconcile
+      ${pkgs.herdr-core}/bin/hc
   '';
   coreSettings = lib.optionalAttrs native { shell = [ "${recovery}" ]; };
   programRuns = lib.optionalAttrs (native && cfg.installHerdrApp) {

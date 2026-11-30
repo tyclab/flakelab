@@ -295,21 +295,21 @@ ln -sfn "${BASE}/unknown-store" "${BASE}/links/session"
 run
 check "an unresolved or unknown link gets no unrelated account's room" "$SENT" ""
 
-print -r -- "Herdr shares the store/window policy and uses native messages"
+print -r -- "Herdr shares the store/window policy and uses Herdr's own send"
 export REAL_PYTHON="$(command -v python3)" HERDR_LOG="${BASE}/herdr.log"
 cat > "${STUBS}/python3" <<'STUB'
 #!/usr/bin/env zsh
-if [[ "$1" == */lib/herdr_sessions.py ]]; then
+if [[ "$1" == */lib/herdr_host.py ]]; then
   shift
   case "$1" in
-    --wake-list) cat "${PANE_DIR}/herdr-list" ;;
-    --wake-screen)
+    claude-panes) cat "${PANE_DIR}/herdr-list" ;;
+    read)
       cat "${PANE_DIR}/h${2}"
       [[ ! -e "${PANE_DIR}/h${2}.capture-failed" ]] ;;
-    --wake-send)
+    send)
       [[ ! -e "${PANE_DIR}/h${2}.refused" ]] || exit 1
-      print -r -- "$*" >> "$HERDR_LOG"
-      print -r -- '{"submitted":true,"delivery_acknowledged":false}' ;;
+      print -r -- "$* $(cat)" >> "$HERDR_LOG"
+      print -r -- '{"status":"working"}' ;;
     *) exit 1 ;;
   esac
 else
@@ -317,24 +317,21 @@ else
 fi
 STUB
 chmod +x "${STUBS}/python3"
-HID="10000000-0000-4000-8000-000000000001"
-HTYPED="10000000-0000-4000-8000-000000000002"
-HQUESTION="10000000-0000-4000-8000-000000000003"
-HREFUSED="10000000-0000-4000-8000-000000000004"
-HSHARED="10000000-0000-4000-8000-000000000005"
-HUNKNOWN="10000000-0000-4000-8000-000000000006"
-HCAPTURE="10000000-0000-4000-8000-000000000007"
-screen "h$HID" $'❯ \e[2mSuggested next step\e[22m' "$FABLE_HIT" "${PARKED[@]}"
+# Herdr's terminal.read is plain text: a dim placeholder reads like typed input.
+HID=t1 HTYPED=t2 HQUESTION=t3 HREFUSED=t4 HSHARED=t5 HUNKNOWN=t6 HCAPTURE=t7 HHINT=t8
+screen "h$HID" "❯ " "$FABLE_HIT" "${PARKED[@]}"
 screen "h$HTYPED" "❯ keep my draft" "${PARKED[@]}"
 screen "h$HQUESTION" "❯ " "Do you want to proceed?" "${PARKED[@]}"
 screen "h$HREFUSED" "❯ " "${PARKED[@]}"
 screen "h$HSHARED" "❯ " "$FABLE_HIT" "${PARKED[@]}"
 screen "h$HUNKNOWN" "❯ " "${PARKED[@]}"
 screen "h$HCAPTURE" "❯ " "${PARKED[@]}"
+screen "h$HHINT" "❯ Suggested next step" "$FABLE_HIT" "${PARKED[@]}"
 : > "${PANES}/h${HREFUSED}.refused"
 : > "${PANES}/h${HCAPTURE}.capture-failed"
 print -rl -- "h$HID 0 claude 2101" "h$HTYPED 0 claude 2101" "h$HQUESTION 0 claude 2101" \
-  "h$HREFUSED 0 claude 2101" "h$HSHARED 0 claude 2200" "h$HUNKNOWN 0 claude 2501" "h$HCAPTURE 0 claude 2101" > "${PANES}/herdr-list"
+  "h$HREFUSED 0 claude 2101" "h$HSHARED 0 claude 2200" "h$HUNKNOWN 0 claude 2501" "h$HCAPTURE 0 claude 2101" \
+  "h$HHINT 0 claude 2101" > "${PANES}/herdr-list"
 print -r -- "%1 0 claude 1100" > "${PANES}/list"
 rm -rf "$FLAKELAB_WAKE_STATE"
 status2 4 88 100 on 3 10 20 30
@@ -346,18 +343,19 @@ check "tmux backend does not enumerate Herdr" "$(<"$HERDR_LOG")" ""
 export FLAKELAB_SESSIONS_BACKEND=herdr
 run
 HSENT="$(<"$HERDR_LOG")"
-contains "Herdr sends the same Fable-store message through the native route" "$HSENT" "--wake-send $HID --prompt $FMSG"
-contains "and reports that managed record" "$OUT" "woke h$HID (account 3"
+contains "Herdr sends the same Fable-store message, only while idle" "$HSENT" "send $HID --if idle $FMSG"
+contains "and reports that terminal" "$OUT" "woke h$HID (account 3"
 contains "the existing tmux session still uses its own transport" "$SENT" "send-keys -t %1 -l $SMSG"
-excludes "no Herdr message is typed into tmux" "$SENT" "$HID"
-excludes "Herdr typed input is retained" "$HSENT" "$HTYPED"
-excludes "Herdr question dialogs are untouched" "$HSENT" "$HQUESTION"
-excludes "a refused native submission is not claimed" "$HSENT" "$HREFUSED"
-excludes "a shared-store Fable limit cannot borrow Fable-store room" "$HSENT" "$HSHARED"
-excludes "an unknown Herdr credential store stays parked" "$HSENT" "$HUNKNOWN"
-excludes "a failed capture cannot use partial screen text" "$HSENT" "$HCAPTURE"
-check "Herdr state uses the stable managed record key" "${$(<"${FLAKELAB_WAKE_STATE}/h${HID}")%%|*}" "fable"
-[[ ! -e "${FLAKELAB_WAKE_STATE}/h${HREFUSED}" ]] && ok "a refused native wake is not marked sent" || bad "a refused native wake is not marked sent"
+excludes "no Herdr message is typed into tmux" "$SENT" "$FMSG"
+excludes "Herdr typed input is retained" "$HSENT" "send $HTYPED "
+excludes "Herdr question dialogs are untouched" "$HSENT" "send $HQUESTION "
+excludes "a refused Herdr send is not claimed" "$HSENT" "send $HREFUSED "
+excludes "a shared-store Fable limit cannot borrow Fable-store room" "$HSENT" "send $HSHARED "
+excludes "an unknown Herdr credential store stays parked" "$HSENT" "send $HUNKNOWN "
+excludes "a failed capture cannot use partial screen text" "$HSENT" "send $HCAPTURE "
+excludes "plain text cannot tell a placeholder from a draft, so it waits" "$HSENT" "send $HHINT "
+check "Herdr state is kept per terminal" "${$(<"${FLAKELAB_WAKE_STATE}/h${HID}")%%|*}" "fable"
+[[ ! -e "${FLAKELAB_WAKE_STATE}/h${HREFUSED}" ]] && ok "a refused Herdr wake is not marked sent" || bad "a refused Herdr wake is not marked sent"
 : > "$HERDR_LOG"
 run
 check "Herdr also wakes only once per store/account/window" "$(<"$HERDR_LOG")" ""
@@ -365,7 +363,7 @@ R5="2026-11-16T15:29:59.564684+00:00"
 status2 4 88 100 on 3 10 20 30
 : > "${PANES}/list"
 run
-contains "a new window wakes Herdr with no tmux panes" "$(<"$HERDR_LOG")" "--wake-send $HID --prompt $FMSG"
+contains "a new window wakes Herdr with no tmux panes" "$(<"$HERDR_LOG")" "send $HID --if idle $FMSG"
 status2 4 88 100 on 3 95 20 100
 rm -rf "$FLAKELAB_WAKE_STATE"
 : > "$HERDR_LOG"

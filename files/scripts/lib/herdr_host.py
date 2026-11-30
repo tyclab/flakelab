@@ -1,0 +1,386 @@
+"""Herdr terminals as the host of flakelab sessions: the tmux window's counterpart.
+
+claude-sessions calls this for each host operation when FLAKELAB_SESSIONS_BACKEND
+is herdr. The binding lives in the core as terminal labels, so it survives a core
+restart and needs no store of its own: flakelab.tool and flakelab.session (the
+names #479 used), and flakelab.model, flakelab.effort and flakelab.name when
+flakelab started the program with them. Codex runs with its thread-id title, so
+the title follows the conversation the client shows now.
+
+A lead gets a tab in the Agents space; a worker is started with its caller's
+terminal as parent, which Herdr shows under that lead. no_notify keeps Herdr
+from typing anything into the lead. Nothing here starts a core.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import uuid
+
+from herdr_core import Core, Refusal, RpcError
+
+US = "\x1f"
+SPACE = "flakelab-agents"
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+# Codex 0.171+ shortens its 36-character title to 29 characters and "...".
+TITLE = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-(?:[0-9a-f]{12}|[0-9a-f]{5}\.\.\.))", re.I)
+NAME = re.compile(r"[a-z0-9_-]{1,32}")
+
+
+def live_terminals(core):
+    return [item for item in core.call("terminal.list", {})["terminals"] if item.get("state") == "live"]
+
+
+def title_id(info):
+    match = TITLE.fullmatch(info.get("title") or "")
+    return match[1].lower() if match else ""
+
+
+def codex_rollout(prefix):
+    """The one rollout whose id starts with prefix, or None."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    found = {path: UUID.findall(path.name) for path in home.glob(f"sessions/*/*/*/rollout-*-{prefix}*.jsonl")}
+    ids = {names[-1] for names in found.values() if names}
+    return (max(found, key=lambda path: path.stat().st_mtime), ids.pop()) if len(ids) == 1 else (None, None)
+
+
+def binding(info):
+    """(tool, session) a terminal hosts now. A Codex title wins over its launch label."""
+    labels = info.get("labels") or {}
+    tool = labels.get("flakelab.tool", "")
+    sid = labels.get("flakelab.session", "")
+    if codex_like(info):
+        title = title_id(info)
+        if title.endswith("..."):
+            if not sid.startswith(title[:-3]):
+                sid = codex_rollout(title[:-3])[1] or ""
+        elif title:
+            sid = title
+        tool = "codex" if sid or tool == "codex" else tool
+    return tool, sid
+
+
+def codex_like(info):
+    return (info.get("labels") or {}).get("flakelab.tool") == "codex" or (info.get("status") or {}).get("app") == "codex"
+
+
+def hosts(info, sid):
+    """Whether the terminal shows conversation sid now (no rollout lookup)."""
+    if not sid:
+        return False
+    title = title_id(info) if codex_like(info) else ""
+    if title:
+        return sid == title or (title.endswith("...") and sid.startswith(title[:-3]))
+    return (info.get("labels") or {}).get("flakelab.session") == sid
+
+
+def caller(core, explicit=None):
+    """The terminal a new worker belongs under, or None for a lead."""
+    lives = live_terminals(core)
+
+    def by_session(sid):
+        hits = [item["address"] for item in lives if hosts(item, sid)]
+        return hits[0] if len(hits) == 1 else None
+
+    if explicit:
+        hit = by_session(explicit) or next((item["address"] for item in lives if explicit in (item["address"], item.get("name"))), None)
+        if not hit:
+            raise Refusal(f"no live Herdr terminal hosts parent {explicit}; nothing was started")
+        return hit
+    # Codex runs tool calls in its shared server's environment, so a terminal
+    # variable there names wherever that server once started, never the lead.
+    if os.environ.get("CODEX_THREAD_ID"):
+        return by_session(os.environ["CODEX_THREAD_ID"])
+    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        hit = by_session(os.environ["CLAUDE_CODE_SESSION_ID"])
+        if hit:
+            return hit
+    tid = os.environ.get("HC_TERMINAL_ID")
+    if tid and os.environ.get("HC_TERMINAL_SOCKET") == core.socket and any(item["address"] == tid for item in lives):
+        return tid
+    return None
+
+
+def name_tab(core, tab, name, address):
+    """Name the lead's tab in the app's document; labels alone give an unnamed tab."""
+    for _ in range(5):
+        doc = core.call("doc.get", {"name": "herdr-app"})
+        value = doc.get("value") or {}
+        spaces = value.setdefault("spaces", [])
+        space = next((item for item in spaces if item.get("id") == SPACE), None)
+        if space is None:
+            space = {"id": SPACE, "name": "Agents", "tabs": []}
+            spaces.append(space)
+        tabs = space.setdefault("tabs", [])
+        entry = next((item for item in tabs if item.get("id") == tab), None)
+        if entry is None:
+            tabs.append({"id": tab, "name": name, "root": {"id": "root-" + tab, "type": "row", "children": [
+                {"id": "pane-" + tab, "type": "block", "content": {"terminal": address}}]}})
+        elif entry.get("name"):
+            return
+        else:
+            entry["name"] = name
+        try:
+            core.call("doc.set", {"name": "herdr-app", "version": doc["version"], "value": value})
+            return
+        except RpcError as error:
+            if error.kind != "conflict":
+                raise
+
+
+def run(args):
+    labels = {"flakelab.tool": args.tool, "flakelab.session": args.session or "", "flakelab.name": args.title}
+    for key in ("model", "effort"):
+        if getattr(args, key):
+            labels["flakelab." + key] = getattr(args, key)
+    env = {"PATH": os.environ.get("PATH", "")}
+    for pair in args.set:
+        key, _, value = pair.partition("=")
+        env[key] = value
+    for key in args.env:
+        if key in os.environ:
+            env[key] = os.environ[key]
+    with Core() as core:
+        parent = None if args.lead else caller(core, args.parent)
+        params = {"argv": args.argv, "cwd": args.cwd, "keep": True, "no_notify": True, "env": env}
+        taken = {item.get("name") for item in live_terminals(core)}
+        if args.name and NAME.fullmatch(args.name) and args.name not in taken:
+            params["name"] = args.name
+        if parent:
+            params.update(parent=parent, outlive_parent=True)
+        else:
+            tab = "tab-" + uuid.uuid4().hex
+            labels.update({"herdr.space": SPACE, "herdr.tab": tab})
+            params["no_parent"] = True
+        params["labels"] = labels
+        try:
+            result = core.call("terminal.run", params)
+        except RpcError:
+            # Herdr refuses some names our rules allow (an address's shape); a
+            # name only helps addressing, so the terminal starts without one.
+            if "name" not in params:
+                raise
+            del params["name"]
+            result = core.call("terminal.run", params)
+        address = result.get("address") or result["terminal"]["address"]
+        if not parent:
+            try:
+                name_tab(core, tab, args.title, address)
+            except Refusal as error:
+                print(f"note: the tab of {address} keeps Herdr's own name: {error}", file=sys.stderr)
+        print(address)
+
+
+def mark(info):
+    tool, sid = binding(info)
+    if not sid:
+        return ""
+    return sid if tool == "codex" else f"{tool}:{sid}"
+
+
+def display_name(info):
+    labels = info.get("labels") or {}
+    return labels.get("flakelab.name") or info.get("name") or info["address"]
+
+
+def start_command(info):
+    """What started the terminal, for --close: flakelab's labels, since the core
+    replaces argv with its recovery shell after a loss (measured, hc 0.1.22)."""
+    labels = info.get("labels") or {}
+    if labels.get("flakelab.tool") and labels.get("flakelab.session"):
+        return f"flakelab:{labels['flakelab.tool']}:{labels['flakelab.session']}"
+    argv = info.get("argv") or []
+    return argv[2] if len(argv) == 3 and argv[1] == "-c" else " ".join(argv)
+
+
+def panes(_args):
+    """pid US address US name US mark US parent US status US start command US session label
+    (flakelab's terminals only): list-panes' counterpart."""
+    with Core() as core:
+        for info in live_terminals(core):
+            status = (info.get("status") or {}).get("state", "")
+            labels = info.get("labels") or {}
+            owned = labels.get("flakelab.session", "") if labels.get("flakelab.tool") else "-"
+            fields = [str(info.get("pid") or ""), info["address"], display_name(info), mark(info),
+                      info.get("parent") or "", status, start_command(info), owned]
+            print(US.join(field.replace(US, " ").replace("\n", " ") for field in fields))
+
+
+def claude_panes(_args):
+    """h<address> 0 claude <pid> per terminal Herdr sees running Claude Code (claude-wake-parked)."""
+    with Core() as core:
+        for info in live_terminals(core):
+            if (info.get("status") or {}).get("app") == "claude-code" and info.get("pid"):
+                print(f"h{info['address']} 0 claude {info['pid']}")
+
+
+def windows(_args):
+    """address US name US mark US 1 US start command: list-windows' counterpart for lanes."""
+    with Core() as core:
+        for info in live_terminals(core):
+            fields = [info["address"], display_name(info), mark(info), "1", start_command(info)]
+            print(US.join(field.replace(US, " ").replace("\n", " ") for field in fields))
+
+
+def get(args):
+    with Core() as core:
+        print(json.dumps(core.call("terminal.get", {"terminal": args.terminal})))
+
+
+def read(args):
+    with Core() as core:
+        sys.stdout.write(core.call("terminal.read", {"terminal": args.terminal, "lines": args.lines})["text"])
+
+
+def keys(args):
+    with Core() as core:
+        core.call("terminal.keys", {"terminal": args.terminal, "keys": args.keys})
+
+
+def send(args):
+    text = sys.stdin.read()
+    with Core() as core:
+        params = {"terminal": args.terminal, "text": text}
+        if args.only_if:
+            params["if"] = args.only_if
+        print(json.dumps(core.call("terminal.send", params)))
+
+
+def label(args):
+    """Set labels; with --owned TOOL only on a terminal flakelab started for that tool."""
+    with Core() as core:
+        if args.owned:
+            info = core.call("terminal.get", {"terminal": args.terminal})
+            if info.get("state") != "live" or (info.get("labels") or {}).get("flakelab.tool") != args.owned:
+                return 1
+        core.call("terminal.label", {"terminal": args.terminal, "labels": dict(pair.split("=", 1) for pair in args.pairs)})
+
+
+def kill(args):
+    """End the terminal only while it still hosts that mark; 0 once it is gone."""
+    with Core() as core:
+        info = core.call("terminal.get", {"terminal": args.terminal})
+        if info.get("state") == "live":
+            if mark(info) != args.mark or (args.command and start_command(info) != args.command):
+                raise Refusal(f"terminal {args.terminal} changed since it was judged; it stays")
+            info = core.call("terminal.kill", {"terminal": args.terminal})
+        try:
+            core.call("terminal.rm", {"terminal": args.terminal})
+        except Refusal:
+            pass
+        return 0 if info.get("state") != "live" else 1
+
+
+def attach(args):
+    with Core() as core:
+        info = core.call("terminal.get", {"terminal": args.terminal})
+        if info.get("state") != "live":
+            raise Refusal(f"terminal {args.terminal} is not live")
+        socket = core.socket
+    os.execvpe("hc", ["hc", "attach", args.terminal], {**os.environ, "HC_SOCKET": socket})
+
+
+def where(args):
+    """The terminal a new worker would go under (empty: a lead)."""
+    with Core() as core:
+        print(caller(core, args.parent) or "")
+
+
+def codex_selection(sid):
+    """model, effort of a Codex conversation's latest turn, from its own rollout."""
+    path, found = codex_rollout(sid)
+    if not path or found != sid:
+        return "", ""
+    with path.open("rb") as stream:
+        size = stream.seek(0, 2)
+        stream.seek(max(0, size - 4 * 1024 * 1024))
+        lines = stream.read().splitlines()
+    for line in reversed(lines):
+        if b'"turn_context"' not in line:
+            continue
+        try:
+            payload = json.loads(line).get("payload") or {}
+        except ValueError:
+            continue
+        return payload.get("model") or "", payload.get("effort") or ""
+    return "", ""
+
+
+def selection(args):
+    print(US.join(codex_selection(args.session)))
+
+
+def recover(_args):
+    """tool US session US model US effort for this terminal's binding; exit 1 without one."""
+    tid, socket = os.environ.get("HC_TERMINAL_ID"), os.environ.get("HC_TERMINAL_SOCKET")
+    if not tid or not socket:
+        return 1
+    with Core(socket) as core:
+        info = core.call("terminal.get", {"terminal": tid})
+    tool, sid = binding(info)
+    if tool not in ("claude", "codex") or not UUID.fullmatch(sid):
+        return 1
+    labels = info.get("labels") or {}
+    model, effort = labels.get("flakelab.model", ""), labels.get("flakelab.effort", "")
+    if tool == "codex":
+        native = codex_selection(sid)
+        model, effort = native[0] or model, native[1] or effort
+    print(US.join([tool, sid, model, effort]))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="action", required=True)
+    p = sub.add_parser("run")
+    p.add_argument("--tool", required=True)
+    p.add_argument("--cwd", required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--name")
+    p.add_argument("--session")
+    p.add_argument("--model")
+    p.add_argument("--effort")
+    p.add_argument("--parent")
+    p.add_argument("--lead", action="store_true")
+    p.add_argument("--set", action="append", default=[])
+    p.add_argument("--env", action="append", default=[])
+    p.add_argument("argv", nargs="+")
+    sub.add_parser("panes")
+    sub.add_parser("claude-panes")
+    sub.add_parser("windows")
+    for name in ("get", "attach"):
+        sub.add_parser(name).add_argument("terminal")
+    p = sub.add_parser("read")
+    p.add_argument("terminal")
+    p.add_argument("--lines", type=int, default=0)
+    p = sub.add_parser("keys")
+    p.add_argument("terminal")
+    p.add_argument("keys", nargs="+")
+    p = sub.add_parser("send")
+    p.add_argument("terminal")
+    p.add_argument("--if", dest="only_if", choices=("idle", "working"))
+    p = sub.add_parser("label")
+    p.add_argument("terminal")
+    p.add_argument("pairs", nargs="+")
+    p.add_argument("--owned")
+    p = sub.add_parser("kill")
+    p.add_argument("terminal")
+    p.add_argument("mark")
+    p.add_argument("--command")
+    p = sub.add_parser("where")
+    p.add_argument("--parent")
+    sub.add_parser("recover")
+    sub.add_parser("selection").add_argument("session")
+    args = parser.parse_args(argv)
+    return globals()[args.action.replace("-", "_")](args) or 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Refusal, OSError, ValueError, KeyError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        sys.exit(1)

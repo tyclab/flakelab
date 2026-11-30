@@ -600,6 +600,98 @@ class StateTest(Case):
         self.assertEqual((rc, len(out), len(self.called("thread/read"))), (0, 1, 1))
 
 
+class MessageTest(Case):
+    """send, compact and the restore admission check (Herdr host, #479 callers)."""
+
+    def test_an_idle_session_gets_a_new_turn(self):
+        self.fake.add_thread(T1)
+        rc, out, err = self.run_helper("send", T1, stdin=b"go on")
+        self.assertEqual((rc, out["sent"], len(self.called("turn/start"))), (0, "turn", 1), err)
+        self.assertEqual(self.called("turn/start")[0]["input"], [{"type": "text", "text": "go on"}])
+
+    def test_a_working_session_is_steered_into_its_running_turn(self):
+        self.fake.add_thread(T1, state="working", turn="turn-now")
+        rc, out, err = self.run_helper("send", "--steer", T1, stdin=b"also this")
+        self.assertEqual((rc, out["sent"]), (0, "steer"), err)
+        self.assertEqual(self.fake.steered, [(T1, "turn-now", "also this")])
+        self.assertEqual(self.called("turn/start"), [])
+
+    def test_a_waiting_session_gets_nothing(self):
+        self.fake.add_thread(T1, state="question")
+        rc, out, err = self.run_helper("send", T1, stdin=b"hi")
+        self.assertEqual((rc, out), (1, None))
+        self.assertIn("waits for an answer", err)
+        self.assertEqual((self.called("turn/start"), self.fake.steered), ([], []))
+
+    def test_an_empty_message_is_refused_before_connecting(self):
+        rc, _, err = self.run_helper("send", T1, stdin=b"  \n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.fake.log, [])
+
+    def test_compact_needs_idle(self):
+        self.fake.add_thread(T1)
+        self.fake.add_thread(T2, state="working")
+        self.assertEqual(self.run_helper("compact", T1)[0], 0)
+        rc, _, err = self.run_helper("compact", T2)
+        self.assertEqual((rc, self.fake.compacted), (1, [T1]))
+        self.assertIn("is working", err)
+
+    def test_admission_holds_an_active_goal_or_queued_input(self):
+        for tid in (T1, T2, T3):
+            self.fake.add_thread(tid, state="unloaded")
+        self.fake.goals = {T1: "active", T3: "paused"}
+        self.fake.queues = {T2: ["q1", "q2"]}
+        held = {tid: self.run_helper("admission", tid)[1] for tid in (T1, T2, T3)}
+        self.assertEqual((held[T1]["held"], held[T1]["reason"]), (True, "an active goal"))
+        self.assertEqual((held[T2]["held"], held[T2]["reason"]), (True, "2 queued messages"))
+        self.assertEqual(held[T3]["held"], False)
+        # Read from persisted state: nothing loads, resumes or starts the conversation.
+        self.assertFalse({m for m, _ in self.fake.log} & {"thread/resume", "turn/start", "thread/read"})
+
+    def test_admission_that_cannot_be_read_holds(self):
+        self.fake.add_thread(T1, state="unloaded")
+        self.fake.unknown = {"thread/goal/get"}
+        rc, out, err = self.run_helper("admission", T1)
+        self.assertEqual((rc, out["held"]), (0, True), err)
+        self.assertIn("could not be verified", out["reason"])
+
+
+class HerdrRestoreTest(Case):
+    """tycsnap-codex.py --herdr-restore: a restore Codex would continue by itself waits."""
+
+    def restore(self, stdin):
+        stubs = self.root / "bin"
+        stubs.mkdir(exist_ok=True)
+        log = self.root / "codex.log"
+        stub = stubs / "codex"
+        # No shared daemon here: `codex features list` fails, so the plain TUI path runs.
+        stub.write_text(f'#!/bin/sh\n[ "$1" = features ] && exit 1\nprintf "%s\\n" "$*" >> {log}\n')
+        stub.chmod(0o755)
+        env = {**os.environ, "CODEX_HOME": str(self.home), "PATH": f"{stubs}:{os.environ['PATH']}"}
+        done = subprocess.run([sys.executable, str(HERE / "tycsnap-codex.py"), "--herdr-restore", T1, "--model", "m1"],
+                              input=stdin, capture_output=True, timeout=30, env=env)
+        return done, (log.read_text() if log.exists() else "")
+
+    def test_a_quiet_conversation_resumes_at_once(self):
+        self.fake.add_thread(T1, state="unloaded")
+        done, log = self.restore(b"")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn(b"7501", done.stdout)
+        self.assertIn(f"resume {T1} --model m1", log)
+
+    def test_an_active_goal_waits_for_enter(self):
+        self.fake.add_thread(T1, state="unloaded")
+        self.fake.goals = {T1: "active"}
+        done, log = self.restore(b"")
+        self.assertEqual((done.returncode, log), (1, ""), "no Enter: nothing resumes")
+        self.assertIn(b"\x1b]7501;state=blocked:kind=question:app=flakelab:", done.stdout)
+        self.assertIn(f"flakelab sessions --release {T1}".encode(), done.stdout)
+        done, log = self.restore(b"\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(b"\x1b]7501;state=clear", done.stdout)
+        self.assertIn(f"resume {T1} --model m1", log)
+
+
 class CloseTest(Case):
     """U-stop (G5): what counts as finished, and what a forced stop does."""
 

@@ -1,0 +1,4 @@
+#!/usr/bin/env zsh
+# Herdr session host against a fake JSON-RPC core; no live core is touched.
+set -uo pipefail
+exec python3 "${0:A:h}/lib/test_herdr_host.py" "$@"

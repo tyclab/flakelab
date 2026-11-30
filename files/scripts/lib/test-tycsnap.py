@@ -122,7 +122,10 @@ class Tabs(unittest.TestCase):
         self.proc = self.base / "proc"
         self.boot = self.base / "boot"
         self.boot.write_text("aaaaaaaaaaaa")
-        self.env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.base / "state"),
+        # An agent's shell on a Herdr box must not reach its live core from here.
+        inherited = {k: v for k, v in os.environ.items() if not k.startswith("HC_") and k != "FLAKELAB_SESSIONS_BACKEND"}
+        self.env = dict(inherited, HC_SOCKET="/nonexistent/flakelab-test-no-core.sock",
+                        HOME=str(self.home), XDG_STATE_HOME=str(self.base / "state"),
                         PATH=f"{self.bin}:{SCRIPTS}:{os.environ['PATH']}", WSL_DISTRO_NAME="test",
                         FLAKELAB_BOOT_ID_FILE=str(self.boot), FLAKELAB_MACHINE_ID_FILE=str(self.base / "missing"),
                         FLAKELAB_STATE_ROOT=str(self.base), FLAKELAB_PROC_ROOT=str(self.proc))

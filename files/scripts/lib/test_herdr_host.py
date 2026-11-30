@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""Offline suite for lib/herdr_host.py and the herdr host of claude-sessions.
+
+A fake herdr-core (newline-delimited JSON-RPC 2.0 on a unix socket in a temp
+directory) keeps terminals and the herdr-app document and records every call.
+Stubs stand in for hc, tmux, codex, claude, pgrep, ps and Codex's thread
+helper, and every child gets an environment built from scratch: nothing here
+can reach the live core, the Codex server, tmux or the real process list.
+"""
+
+import argparse
+import contextlib
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+LIB = Path(__file__).resolve().parent
+HOST = LIB / "herdr_host.py"
+SESSIONS = LIB.parent / "claude-sessions"
+US = "\x1f"
+SID_A = "11111111-2222-3333-4444-555555555555"
+SID_B = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+SID_C = "cccccccc-0000-4000-8000-000000000001"
+SID_D = "dddddddd-0000-4000-8000-000000000002"
+SID_LANE = "eeeeeeee-1111-4222-8333-444444444444"
+MACHINE = "9d2cb36e27df4a8b9c0d1e2f3a4b5c6d"
+
+# The suite may run inside an agent's Herdr terminal: none of its variables
+# may reach a function under test, and an accidental Core() finds no socket.
+for _key in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE", "HC_SESSION", "CODEX_THREAD_ID",
+             "CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "TMUX", "WT_SESSION"):
+    os.environ.pop(_key, None)
+os.environ["HC_SOCKET"] = "/nonexistent/herdr-host-test.sock"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(LIB))
+import herdr_host  # noqa: E402
+from herdr_core import Core, Refusal  # noqa: E402
+
+# The suite's PATH without Windows interop (wt.exe); stubs go in front of it.
+SYSTEM_PATH = os.pathsep.join(
+    entry for entry in os.environ.get("PATH", "").split(os.pathsep)
+    if entry and not entry.startswith("/mnt/") and not os.path.exists(os.path.join(entry, "wt.exe")))
+ZSH = shutil.which("zsh", path=SYSTEM_PATH)
+
+STUBS = {
+    "hc": 'print -r -- "hc $*" >> "$STUB_LOG"',
+    "tmux": 'print -r -- "tmux $*" >> "$STUB_LOG"; exit 1',
+    "codex": 'print -r -- "codex $*" >> "$STUB_LOG"; exit 1',
+    "claude": 'print -r -- "claude $*" >> "$STUB_LOG"; exit 1',
+    "pgrep": "exit 1",
+    "ps": "print 5",
+    "login-shell": 'print -r -- "argv=$*"; print -r -- "PATH=$PATH"; print -r -- "HERDR_PATH=${FLAKELAB_HERDR_PATH-unset}"',
+    "codex-threads": r"""print -r -- "codex-threads $*" >> "$STUB_LOG"
+case $1 in
+  start) cat >/dev/null; printf '{"session":"%s","model":"m1","effort":"high"}\n' "$HELPER_SID" ;;
+  state) shift; [[ $1 == --deadline ]] && shift 2
+    jq -cn '[$ARGS.positional[] | {session: ., state: "idle", model: "m1", effort: "high"}]' --args "$@" ;;
+  close-check) printf '{"session":"%s","finished":true,"state":"idle","reasons":[],"cwd":"%s"}\n' "${@[-1]}" "$PWD" ;;
+  *) exit 2 ;;
+esac""",
+}
+
+
+class Fault(Exception):
+    def __init__(self, message, kind, code=-32000):
+        super().__init__(message)
+        self.error = {"code": code, "message": message, "data": {"kind": kind}}
+
+
+class FakeCore:
+    """herdr-core's JSON-RPC surface as herdr_host uses it; every call is recorded."""
+
+    def __init__(self, path):
+        self.path = path
+        self.terminals = {}
+        self.doc = {"value": None, "version": 0}
+        self.calls = []
+        self.conflicts = 0  # doc.set calls refused as if another writer came first
+        self.count = 0
+        self.lock = threading.Lock()
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(path)
+        self.server.listen(16)
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def add(self, **fields):
+        self.count += 1
+        address = f"t{self.count}"
+        self.terminals[address] = {
+            "address": address, "argv": ["zsh"], "cwd": "/", "name": None, "labels": {}, "parent": None,
+            "pid": 4000 + self.count, "state": "live", "title": "", "status": {}, "env": {}, **fields}
+        return address
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.server.shutdown(socket.SHUT_RDWR)
+        self.server.close()
+        with contextlib.suppress(OSError):
+            os.unlink(self.path)
+
+    def accept(self):
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+
+    def serve(self, conn):
+        with conn, conn.makefile("rwb") as stream:
+            for line in stream:
+                request = json.loads(line)
+                params = request.get("params") or {}
+                with self.lock:
+                    self.calls.append((request["method"], copy.deepcopy(params)))
+                    try:
+                        reply = {"result": self.dispatch(request["method"], params)}
+                    except Fault as fault:
+                        reply = {"error": fault.error}
+                reply.update(jsonrpc="2.0", id=request["id"])
+                stream.write(json.dumps(reply).encode() + b"\n")
+                stream.flush()
+
+    def terminal(self, params):
+        if params.get("terminal") not in self.terminals:
+            raise Fault("no such terminal", "not_found")
+        return self.terminals[params["terminal"]]
+
+    def dispatch(self, method, params):
+        if method == "hello":
+            return {"core": {"id": "fakecore"}}
+        if method == "terminal.list":
+            return {"terminals": copy.deepcopy(list(self.terminals.values()))}
+        if method == "terminal.get":
+            return copy.deepcopy(self.terminal(params))
+        if method == "terminal.run":
+            name = params.get("name")
+            if name and any(t["name"] == name and t["state"] == "live" for t in self.terminals.values()):
+                raise Fault("name taken", "conflict")
+            if name and re.fullmatch(r"t[0-9]+", name):
+                raise Fault("a name cannot look like an address", "invalid")
+            address = self.add(argv=params["argv"], cwd=params.get("cwd"), name=name, parent=params.get("parent"),
+                               labels=dict(params.get("labels") or {}), env=dict(params.get("env") or {}))
+            return copy.deepcopy(self.terminals[address])
+        if method == "terminal.label":
+            info = self.terminal(params)
+            info["labels"].update(params["labels"])
+            return copy.deepcopy(info)
+        if method == "terminal.kill":
+            info = self.terminal(params)
+            info["state"] = "finished"
+            return copy.deepcopy(info)
+        if method == "terminal.rm":
+            self.terminal(params)
+            del self.terminals[params["terminal"]]
+            return {"removed": True}
+        if method == "terminal.read":
+            return {"text": self.terminal(params).get("screen", "")}
+        if method in ("terminal.keys", "terminal.send"):
+            self.terminal(params)
+            return {}
+        if method == "doc.get":
+            return {"value": copy.deepcopy(self.doc["value"]), "version": self.doc["version"]}
+        if method == "doc.set":
+            if self.conflicts:
+                self.conflicts -= 1
+                self.doc["version"] += 1
+            if params.get("version") != self.doc["version"]:
+                raise Fault("version conflict", "conflict")
+            self.doc = {"value": copy.deepcopy(params["value"]), "version": self.doc["version"] + 1}
+            return {"version": self.doc["version"]}
+        raise Fault(f"unknown method {method}", "unknown", -32601)
+
+
+def codex(sid):
+    return {"flakelab.tool": "codex", "flakelab.session": sid}
+
+
+def claude(sid):
+    return {"flakelab.tool": "claude", "flakelab.session": sid}
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="herdr-host-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        # A unix socket path holds at most 107 bytes.
+        sockets = Path(tempfile.mkdtemp(prefix="hh-", dir=None if len(str(self.tmp)) < 70 else "/tmp"))
+        self.addCleanup(shutil.rmtree, sockets, True)
+        self.core = FakeCore(str(sockets / "core.sock"))
+        self.addCleanup(self.core.close)
+        self.home, self.bin, self.work = self.tmp / "home", self.tmp / "bin", self.tmp / "work"
+        self.codex_home = self.home / ".codex"
+        for path in (self.home, self.bin, self.work, self.codex_home, self.tmp / "proc", self.tmp / "state", self.tmp / "run"):
+            path.mkdir(parents=True, exist_ok=True)
+        for name, body in STUBS.items():
+            stub = self.bin / name
+            stub.write_text("#!/usr/bin/env zsh\n" + body + "\n")
+            stub.chmod(0o755)
+        (self.tmp / "boot_id").write_text("aaaaaaaa-1111-2222-3333-444444444444\n")
+        (self.tmp / "machine-id").write_text(MACHINE + "\n")
+        self.env = {
+            "PATH": f"{self.bin}{os.pathsep}{SYSTEM_PATH}", "HOME": str(self.home), "CODEX_HOME": str(self.codex_home),
+            "XDG_CONFIG_HOME": str(self.tmp / "config"), "XDG_STATE_HOME": str(self.tmp / "xstate"),
+            "XDG_DATA_HOME": str(self.tmp / "data"), "XDG_CACHE_HOME": str(self.tmp / "cache"),
+            "XDG_RUNTIME_DIR": str(self.tmp / "run"), "HC_SOCKET": self.core.path, "LANG": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1", "__NIXOS_SET_ENVIRONMENT_DONE": "1", "__ETC_ZSHENV_SOURCED": "1",
+            "FLAKELAB_SESSIONS_BACKEND": "herdr", "FLAKELAB_PROC_ROOT": str(self.tmp / "proc"),
+            "FLAKELAB_BOOT_ID_FILE": str(self.tmp / "boot_id"), "FLAKELAB_MACHINE_ID_FILE": str(self.tmp / "machine-id"),
+            "FLAKELAB_STATE_ROOT": str(self.tmp / "state"), "FLAKELAB_TYCSWAP_ROOT": str(self.tmp / "tycswap"),
+            "FLAKELAB_SESSIONS_SETTLE": "0", "FLAKELAB_CODEX_THREADS": str(self.bin / "codex-threads"),
+            "SHELL": str(self.bin / "login-shell"), "STUB_LOG": str(self.tmp / "stub.log"), "HELPER_SID": SID_LANE,
+        }
+
+    def host(self, *args, stdin="", **env):
+        return subprocess.run([sys.executable, str(HOST), *args], env={**self.env, **env}, input=stdin,
+                              text=True, capture_output=True, timeout=60)
+
+    def sessions(self, *args, **env):
+        return subprocess.run([ZSH, str(SESSIONS), *args], env={**self.env, **env}, stdin=subprocess.DEVNULL,
+                              text=True, capture_output=True, timeout=120)
+
+    @contextlib.contextmanager
+    def environ(self, **env):
+        with mock.patch.dict(os.environ, {**self.env, **env}, clear=True):
+            yield
+
+    def calls(self, method):
+        return [params for name, params in self.core.calls if name == method]
+
+    def rollout(self, sid, *turns):
+        path = self.codex_home / "sessions/2026/11/29" / f"rollout-2026-11-29T10-00-00-{sid}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [{"type": "session_meta", "payload": {"id": sid, "cwd": str(self.work)}}]
+        lines += [{"type": "turn_context", "payload": {"model": model, "effort": effort}} for model, effort in turns]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return path
+
+
+class BindingTest(Case):
+    def test_labels_alone_bind(self):
+        self.assertEqual(herdr_host.binding({"labels": claude(SID_A)}), ("claude", SID_A))
+
+    def test_codex_full_title_wins_over_a_stale_label(self):
+        self.assertEqual(herdr_host.binding({"labels": codex(SID_A), "title": SID_B}), ("codex", SID_B))
+
+    def test_codex_short_title_matching_the_label_keeps_its_full_id(self):
+        with self.environ():
+            self.assertEqual(herdr_host.binding({"labels": codex(SID_A), "title": SID_A[:29] + "..."}), ("codex", SID_A))
+
+    def test_codex_short_title_of_another_thread_resolves_through_its_rollout(self):
+        self.rollout(SID_B)
+        with self.environ():
+            self.assertEqual(herdr_host.binding({"labels": codex(SID_A), "title": SID_B[:29] + "..."}), ("codex", SID_B))
+
+    def test_claude_terminal_title_is_no_session(self):
+        info = {"labels": claude(SID_A), "title": SID_B, "status": {"app": "claude-code"}}
+        self.assertEqual(herdr_host.binding(info), ("claude", SID_A))
+
+    def test_hosts_follows_the_codex_title_not_the_stale_label(self):
+        info = {"labels": codex(SID_A), "title": SID_B[:29] + "..."}
+        self.assertEqual((herdr_host.hosts(info, SID_A), herdr_host.hosts(info, SID_B)), (False, True))
+
+
+class CallerTest(Case):
+    def caller(self, explicit=None, **env):
+        with self.environ(**env), Core() as core:
+            return herdr_host.caller(core, explicit)
+
+    def test_explicit_parent_by_session(self):
+        self.core.add()
+        lead = self.core.add(labels=claude(SID_A))
+        self.assertEqual(self.caller(SID_A), lead)
+
+    def test_explicit_parent_by_address(self):
+        self.core.add()
+        lead = self.core.add()
+        self.assertEqual(self.caller(lead), lead)
+
+    def test_codex_thread_finds_its_labelled_terminal(self):
+        lead = self.core.add(labels=codex(SID_A))
+        self.assertEqual(self.caller(CODEX_THREAD_ID=SID_A), lead)
+
+    def test_codex_thread_finds_its_titled_terminal_full_or_short(self):
+        full = self.core.add(status={"app": "codex"}, title=SID_A)
+        short = self.core.add(status={"app": "codex"}, title=SID_B[:29] + "...")
+        self.assertEqual((self.caller(CODEX_THREAD_ID=SID_A), self.caller(CODEX_THREAD_ID=SID_B)), (full, short))
+
+    def test_codex_thread_ignores_the_terminal_variable_even_without_a_match(self):
+        shell = self.core.add()
+        self.assertIsNone(self.caller(CODEX_THREAD_ID=SID_A, HC_TERMINAL_ID=shell, HC_TERMINAL_SOCKET=self.core.path))
+
+    def test_claude_session_finds_its_labelled_terminal(self):
+        lead = self.core.add(labels=claude(SID_A))
+        shell = self.core.add()
+        self.assertEqual(self.caller(CLAUDE_CODE_SESSION_ID=SID_A, HC_TERMINAL_ID=shell, HC_TERMINAL_SOCKET=self.core.path), lead)
+
+    def test_unmatched_claude_session_falls_back_to_the_terminal_variable(self):
+        shell = self.core.add()
+        self.assertEqual(self.caller(CLAUDE_CODE_SESSION_ID=SID_A, HC_TERMINAL_ID=shell, HC_TERMINAL_SOCKET=self.core.path), shell)
+
+    def test_terminal_variable_counts_only_on_this_core_and_live(self):
+        shell = self.core.add()
+        gone = self.core.add(state="finished")
+        found = [self.caller(HC_TERMINAL_ID=shell, HC_TERMINAL_SOCKET=self.core.path),
+                 self.caller(HC_TERMINAL_ID=shell, HC_TERMINAL_SOCKET=self.core.path + ".other"),
+                 self.caller(HC_TERMINAL_ID=gone, HC_TERMINAL_SOCKET=self.core.path),
+                 self.caller(HC_TERMINAL_ID=shell)]
+        self.assertEqual(found, [shell, None, None, None])
+
+    def test_no_hint_is_a_lead(self):
+        self.core.add(labels=claude(SID_A))
+        self.assertIsNone(self.caller())
+
+    def test_unknown_explicit_parent_starts_nothing(self):
+        proc = self.host("run", "--tool", "codex", "--cwd", str(self.work), "--title", "x", "--parent", SID_B, "--", "zsh")
+        self.assertEqual((proc.returncode, self.calls("terminal.run")), (1, []))
+
+
+class RunTest(Case):
+    def run_host(self, *extra, **env):
+        proc = self.host("run", "--tool", "codex", "--cwd", str(self.work), "--title", "Lane A", *extra,
+                         "--", "zsh", "-c", "exec true", **env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip(), self.calls("terminal.run")[-1]
+
+    def test_lead_gets_a_tab_in_the_agents_space_and_no_parent(self):
+        _, params = self.run_host()
+        self.assertEqual(
+            (params["labels"]["herdr.space"], params["labels"]["herdr.tab"][:4], params.get("no_parent"),
+             params.get("keep"), params.get("no_notify"), "parent" in params),
+            ("flakelab-agents", "tab-", True, True, True, False))
+
+    def test_lead_tab_is_named_in_the_app_document(self):
+        address, params = self.run_host()
+        space = next(s for s in self.core.doc["value"]["spaces"] if s["id"] == "flakelab-agents")
+        tab = next(t for t in space["tabs"] if t["id"] == params["labels"]["herdr.tab"])
+        self.assertEqual((tab["name"], tab["root"]["children"][0]["content"]), ("Lane A", {"terminal": address}))
+
+    def test_existing_unnamed_tab_gets_the_name(self):
+        self.core.doc = {"version": 3, "value": {"spaces": [
+            {"id": "flakelab-agents", "name": "Agents", "tabs": [{"id": "tab-x", "root": {"id": "r"}}]}]}}
+        with self.environ(), Core() as core:
+            herdr_host.name_tab(core, "tab-x", "Lane A", "t9")
+        self.assertEqual(self.core.doc["value"]["spaces"][0]["tabs"], [{"id": "tab-x", "root": {"id": "r"}, "name": "Lane A"}])
+
+    def test_doc_conflict_is_retried(self):
+        self.core.conflicts = 1
+        _, params = self.run_host()
+        tabs = self.core.doc["value"]["spaces"][0]["tabs"]
+        self.assertEqual((len(self.calls("doc.set")), [t["name"] for t in tabs if t["id"] == params["labels"]["herdr.tab"]]),
+                         (2, ["Lane A"]))
+
+    def test_worker_goes_under_its_parent_and_outlives_it(self):
+        lead = self.core.add(labels=claude(SID_A))
+        _, params = self.run_host("--parent", lead)
+        self.assertEqual((params.get("parent"), params.get("outlive_parent"), "no_parent" in params), (lead, True, False))
+
+    def test_worker_has_no_tab_and_writes_no_document(self):
+        lead = self.core.add(labels=claude(SID_A))
+        _, params = self.run_host("--parent", lead)
+        self.assertEqual(({"herdr.space", "herdr.tab"} & set(params["labels"]), self.calls("doc.set")), (set(), []))
+
+    def test_env_values_travel_in_params_and_never_on_argv(self):
+        secret = "fixture-secret-value-0451"
+        _, params = self.run_host("--env", "FIXTURE_TOKEN", "--env", "FIXTURE_ABSENT", FIXTURE_TOKEN=secret)
+        self.assertEqual((params["env"].get("FIXTURE_TOKEN"), "FIXTURE_ABSENT" in params["env"],
+                          secret in json.dumps([params["argv"], params["labels"]])), (secret, False, False))
+
+    def test_set_pairs_land_in_env(self):
+        _, params = self.run_host("--set", "CODEX_HOME=/x/codex", "--set", "PATH=/custom/bin")
+        self.assertEqual({k: params["env"].get(k) for k in ("CODEX_HOME", "PATH")}, {"CODEX_HOME": "/x/codex", "PATH": "/custom/bin"})
+
+    def test_valid_free_name_is_passed(self):
+        _, params = self.run_host("--name", "lane-a")
+        self.assertEqual(params.get("name"), "lane-a")
+
+    def test_invalid_name_is_dropped(self):
+        for name in ("Lane-A", "lane a", "x" * 33, "lane.a"):
+            with self.subTest(name=name):
+                _, params = self.run_host("--name", name)
+                self.assertNotIn("name", params)
+
+    def test_name_of_a_live_terminal_is_dropped_but_a_finished_ones_is_free(self):
+        self.core.add(name="lane-a")
+        self.core.add(name="lane-b", state="finished")
+        _, live = self.run_host("--name", "lane-a")
+        _, finished = self.run_host("--name", "lane-b")
+        self.assertEqual((live.get("name"), finished.get("name")), (None, "lane-b"))
+
+    def test_refused_name_is_retried_once_without_it(self):
+        address, _ = self.run_host("--name", "t7")
+        self.assertEqual(([("name" in p) for p in self.calls("terminal.run")], self.core.terminals[address]["name"]), ([True, False], None))
+
+    def test_model_and_effort_labels_only_when_given(self):
+        _, bare = self.run_host()
+        _, chosen = self.run_host("--model", "m1", "--effort", "high")
+        self.assertEqual(({"flakelab.model", "flakelab.effort"} & set(bare["labels"]),
+                          chosen["labels"].get("flakelab.model"), chosen["labels"].get("flakelab.effort")), (set(), "m1", "high"))
+
+
+class ListingTest(Case):
+    def fixture(self):
+        self.core.add(argv=["zsh", "-c", "exec lane"], name="lane-a", parent="t9", pid=4242,
+                      labels={**codex(SID_A), "flakelab.name": "Lane A"}, status={"app": "codex", "state": "working"})
+        # After a core loss argv is the recovery shell: the labels name the start.
+        self.core.add(argv=["flakelab-herdr-recover"], labels=claude(SID_B), pid=4343)
+        self.core.add(argv=["/bin/zsh", "-c", "exec codex\nresume"], pid=4444, status={"app": "codex"})
+        self.core.add(argv=["claude"], labels={"flakelab.tool": "claude"}, pid=4545)
+        self.core.add(state="finished")
+
+    def rows(self, command):
+        return [line.split(US) for line in self.host(command).stdout.splitlines()]
+
+    def test_panes_rows(self):
+        self.fixture()
+        self.assertEqual(self.rows("panes"), [
+            ["4242", "t1", "Lane A", SID_A, "t9", "working", f"flakelab:codex:{SID_A}", SID_A],
+            ["4343", "t2", "t2", f"claude:{SID_B}", "", "", f"flakelab:claude:{SID_B}", SID_B],
+            ["4444", "t3", "t3", "", "", "", "exec codex resume", "-"],
+            ["4545", "t4", "t4", "", "", "", "claude", ""]])
+
+    def test_windows_rows(self):
+        self.fixture()
+        self.assertEqual(self.rows("windows"), [
+            ["t1", "Lane A", SID_A, "1", f"flakelab:codex:{SID_A}"],
+            ["t2", "t2", f"claude:{SID_B}", "1", f"flakelab:claude:{SID_B}"],
+            ["t3", "t3", "", "1", "exec codex resume"],
+            ["t4", "t4", "", "1", "claude"]])
+
+    def test_claude_panes_lists_live_claude_code_with_a_pid(self):
+        self.core.add(status={"app": "claude-code", "state": "idle"}, pid=4545)
+        self.core.add(status={"app": "codex"}, pid=4646)
+        self.core.add(status={"app": "claude-code"}, pid=None)
+        self.core.add(status={"app": "claude-code"}, pid=4747, state="finished")
+        self.assertEqual(self.host("claude-panes").stdout, "ht1 0 claude 4545\n")
+
+
+class KillTest(Case):
+    """kill() itself, called as main() would call it; the command line is broken (below)."""
+
+    def lane(self):
+        return self.core.add(argv=["zsh", "-c", "exec lane"], labels=codex(SID_A))
+
+    def kill(self, lane, mark, command=None):
+        with self.environ():
+            return herdr_host.kill(argparse.Namespace(terminal=lane, mark=mark, command=command))
+
+    def assert_refused(self, lane, mark, command=None):
+        with self.assertRaisesRegex(Refusal, "changed since it was judged"):
+            self.kill(lane, mark, command)
+        self.assertEqual((self.core.terminals[lane]["state"], self.calls("terminal.kill")), ("live", []))
+
+    def test_refuses_when_the_mark_changed(self):
+        self.assert_refused(self.lane(), SID_B, f"flakelab:codex:{SID_A}")
+
+    def test_refuses_when_the_start_command_changed(self):
+        self.assert_refused(self.lane(), SID_A, f"flakelab:codex:{SID_B}")
+
+    def test_kills_and_removes_the_judged_lane(self):
+        lane = self.lane()
+        code = self.kill(lane, SID_A, f"flakelab:codex:{SID_A}")
+        self.assertEqual((code, len(self.calls("terminal.kill")), lane in self.core.terminals), (0, 1, False))
+
+    # The kill subcommand's --command must not clash with the subcommand dest.
+    def test_command_line_kill_with_a_command_check(self):
+        lane = self.lane()
+        proc = self.host("kill", lane, SID_A, "--command", f"flakelab:codex:{SID_A}")
+        self.assertEqual((proc.returncode, lane in self.core.terminals), (0, False), proc.stderr)
+    def test_command_line_kill_without_a_command_check(self):
+        lane = self.lane()
+        proc = self.host("kill", lane, SID_A)
+        self.assertEqual((proc.returncode, lane in self.core.terminals), (0, False), proc.stderr)
+
+
+class RecoverTest(Case):
+    def recover(self, terminal):
+        return self.host("recover", HC_TERMINAL_ID=terminal, HC_TERMINAL_SOCKET=self.core.path)
+
+    def test_prints_the_claude_binding_from_labels(self):
+        lead = self.core.add(labels={**claude(SID_A), "flakelab.model": "opus", "flakelab.effort": "high"})
+        proc = self.recover(lead)
+        self.assertEqual((proc.returncode, proc.stdout), (0, US.join(["claude", SID_A, "opus", "high"]) + "\n"))
+
+    def test_codex_rollout_selection_wins_over_labels(self):
+        self.rollout(SID_A, ("old-model", "low"), ("gpt-new", "xhigh"))
+        lead = self.core.add(labels={**codex(SID_A), "flakelab.model": "m1", "flakelab.effort": "high"})
+        self.assertEqual(self.recover(lead).stdout, US.join(["codex", SID_A, "gpt-new", "xhigh"]) + "\n")
+
+    def test_no_binding_exits_1(self):
+        proc = self.recover(self.core.add())
+        self.assertEqual((proc.returncode, proc.stdout), (1, ""))
+
+
+class LabelTest(Case):
+    def test_owned_labels_only_a_live_terminal_of_that_tool(self):
+        mine = self.core.add(labels={"flakelab.tool": "codex"})
+        other = self.core.add(labels={"flakelab.tool": "claude"})
+        gone = self.core.add(labels={"flakelab.tool": "codex"}, state="finished")
+        raw = self.core.add()
+        codes = [self.host("label", t, f"flakelab.session={SID_A}", "--owned", "codex").returncode for t in (mine, other, gone, raw)]
+        self.assertEqual((codes, [p["terminal"] for p in self.calls("terminal.label")]), ([0, 1, 1, 1], [mine]))
+
+
+class SessionsTest(Case):
+    """claude-sessions with FLAKELAB_SESSIONS_BACKEND=herdr against the fake core."""
+
+    def start_lane(self):
+        prompt = self.tmp / "prompt.txt"
+        prompt.write_text("do the task\n")
+        proc = self.sessions("--start", "codex", str(self.work), "--prompt-file", str(prompt), "--model", "m1",
+                             "--effort", "high", "--name", "lane-a", "--detach")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        runs = self.calls("terminal.run")
+        self.assertEqual(len(runs), 1)
+        return runs[0]
+
+    def test_codex_lane_runs_the_shared_server_resume(self):
+        argv = self.start_lane()["argv"]
+        self.assertEqual(argv[:2], [ZSH, "-c"])
+        self.assertTrue(argv[2].startswith("exec python3 "), argv[2])
+        self.assertIn(f"/lib/tycsnap-codex.py --herdr resume {SID_LANE} --model m1 -c", argv[2])
+
+    def test_codex_lane_is_labelled_with_its_session(self):
+        labels = self.start_lane()["labels"]
+        self.assertEqual({k: labels.get(k) for k in ("flakelab.tool", "flakelab.session", "flakelab.model")},
+                         {"flakelab.tool": "codex", "flakelab.session": SID_LANE, "flakelab.model": "m1"})
+
+    def test_claude_task_reports_window_and_session(self):
+        proc = self.sessions("--start", "claude", str(self.work), "--prompt", "hi", "--detach")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        labels = self.core.terminals[out["window"]]["labels"]
+        self.assertEqual((labels["flakelab.tool"], labels["flakelab.session"]), ("claude", out["session"]))
+
+    def test_claude_task_started_by_a_claude_lead_goes_under_it(self):
+        lead = self.core.add(labels=claude(SID_A), status={"app": "claude-code"})
+        proc = self.sessions("--start", "claude", str(self.work), "--prompt", "hi", "--detach", CLAUDE_CODE_SESSION_ID=SID_A)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        run = self.calls("terminal.run")[0]
+        self.assertEqual((run.get("parent"), "herdr.space" in run["labels"]), (lead, False))
+
+    def test_claude_lifecycle_finds_its_herdr_terminal(self):
+        # The panes row has 8 fields; a 7-field read made every Claude --state/--read/--close miss.
+        lane = self.core.add(labels=claude(SID_A), status={"app": "claude-code"})
+        self.core.terminals[lane]["screen"] = "the lane's screen\n"
+        proc = self.sessions("--state", SID_A)
+        self.assertEqual(json.loads(proc.stdout).get("window"), lane, proc.stderr)
+        proc = self.sessions("--read", SID_A)
+        self.assertEqual((proc.returncode, proc.stdout), (0, "the lane's screen\n"), proc.stderr)
+
+    def test_recover_without_a_binding_opens_the_login_shell_on_the_saved_path(self):
+        saved = f"{self.tmp}/herdr-path{os.pathsep}{SYSTEM_PATH}"
+        proc = self.sessions("--herdr-recover", HC_TERMINAL_ID=self.core.add(), HC_TERMINAL_SOCKET=self.core.path,
+                             FLAKELAB_HERDR_PATH=saved)
+        self.assertEqual(proc.stdout.splitlines(), ["argv=-l", f"PATH={saved}", "HERDR_PATH=unset"])
+
+    def open_saved(self):
+        saved = self.tmp / "saved.txt"
+        saved.write_text(f"codex  {self.work}  {SID_C}\ncodex  {self.work}  {SID_D}\n")
+        self.core.add(labels=codex(SID_D), status={"app": "codex", "state": "idle"})
+        proc = self.sessions("--open", str(saved))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc
+
+    def test_open_resumes_a_saved_codex_session_as_a_lead(self):
+        self.open_saved()
+        runs = self.calls("terminal.run")
+        self.assertEqual(len(runs), 1)
+        self.assertIn(f"--herdr-restore {SID_C}", runs[0]["argv"][2])
+        self.assertEqual((runs[0]["labels"]["flakelab.session"], runs[0]["labels"].get("herdr.space")), (SID_C, "flakelab-agents"))
+
+    def test_open_restores_the_rollouts_model_and_effort(self):
+        self.rollout(SID_C, ("gpt-new", "xhigh"))
+        self.open_saved()
+        self.assertIn(f"--herdr-restore {SID_C} --model gpt-new -c", self.calls("terminal.run")[0]["argv"][2])
+
+    def test_open_skips_a_session_a_live_terminal_holds(self):
+        proc = self.open_saved()
+        self.assertIn(f"codex {SID_D} already has a Herdr terminal", proc.stderr)
+
+    def claude_transcript(self):
+        project = self.home / ".claude/projects/x"
+        project.mkdir(parents=True)
+        (project / f"{SID_A}.jsonl").write_text('{"type":"user","message":{"content":"hello"}}\n')
+        return self.core.add(labels=claude(SID_A), status={"app": "claude-code", "state": "idle"})
+
+    def test_send_to_claude_uses_herdrs_send_on_its_terminal(self):
+        lead = self.claude_transcript()
+        proc = self.sessions("--send", SID_A, "--prompt", "hi")
+        self.assertEqual((proc.returncode, self.calls("terminal.send")), (0, [{"terminal": lead, "text": "hi"}]), proc.stderr)
+
+    def test_compact_of_claude_is_refused(self):
+        self.claude_transcript()
+        proc = self.sessions("--compact", SID_A)
+        self.assertEqual((proc.returncode, "--compact is for Codex" in proc.stderr,
+                          self.calls("terminal.send") + self.calls("terminal.keys")), (1, True, []))
+    def test_close_removes_a_finished_herdr_lane(self):
+        self.start_lane()
+        lane = next(iter(self.core.terminals))
+        proc = self.sessions("--close", "lane-a")
+        self.assertEqual((proc.returncode, lane in self.core.terminals), (0, False), proc.stderr)
+
+    # zsh's $HOST is the hostname that names every save: the backend switch must not overwrite it.
+    def test_save_names_the_box_by_its_hostname(self):
+        saved = self.tmp / "save.txt"
+        self.sessions("--save", str(saved))
+        header = saved.read_text().splitlines()[0]
+        self.assertTrue(header.startswith(f"# claude-sessions {socket.gethostname()}-{MACHINE[:12]} "), header)
+
+
+if __name__ == "__main__":
+    unittest.main()

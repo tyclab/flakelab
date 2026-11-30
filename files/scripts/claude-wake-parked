@@ -5,7 +5,8 @@
 # that session hit. A store must match the reported login. An unknown store waits for native recovery.
 # Once per pane, store, account and window; never into a pane that
 # works, shows a dialog, is in copy mode or holds typed text. The tmux transport
-# sends Enter only after its pane shows the line; Herdr uses native peer messages.
+# sends Enter only after its pane shows the line; in a Herdr terminal, Herdr's
+# own send delivers it only while the agent is idle and nobody is typing.
 emulate -L zsh
 setopt pipefail extended_glob
 
@@ -13,10 +14,10 @@ STATE="${FLAKELAB_WAKE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/flakelab/wak
 PROC="${FLAKELAB_WAKE_PROC:-/proc}"
 SCRIPT_DIR="${0:A:h}"
 command -v tycswap >/dev/null 2>&1 || exit 0
-herdr() { python3 "${SCRIPT_DIR}/lib/herdr_sessions.py" "$@" }
+herdr() { python3 "${SCRIPT_DIR}/lib/herdr_host.py" "$@" }
 panes() {
   command -v tmux >/dev/null 2>&1 && tmux list-panes -a -F '#{pane_id} #{pane_in_mode} #{pane_current_command} #{pane_pid}' 2>/dev/null
-  [[ "${FLAKELAB_SESSIONS_BACKEND:-tmux}" == herdr ]] && herdr --wake-list 2>/dev/null
+  [[ "${FLAKELAB_SESSIONS_BACKEND:-tmux}" == herdr ]] && herdr claude-panes 2>/dev/null
   return 0
 }
 st="$(tycswap status --json 2>/dev/null)" || exit 0
@@ -98,14 +99,14 @@ pane_store() {
 
 source "${0:A:h}/lib/claude_input.zsh" || exit 1
 claude_capture() {
-  if [[ "$1" == h* ]]; then herdr --wake-screen "${1#h}" 2>/dev/null
+  if [[ "$1" == h* ]]; then herdr read "${1#h}" 2>/dev/null
   else tmux capture-pane -e -p -t "$1" 2>/dev/null
   fi
 }
 
 mkdir -p "$STATE" 2>/dev/null || exit 0
 panes | while read -r pane mode cmd top; do
-  [[ "$pane" == \%<-> || "$pane" == h[0-9a-f-](#c36) ]] || continue
+  [[ "$pane" == \%<-> || "$pane" == ht[0-9a-z]## ]] || continue
   [[ "$cmd" == claude || "$cmd" == [0-9]##.[0-9]##.[0-9]## ]] || continue
   [[ "$mode" == 0 ]] || continue
   look "$pane" || continue
@@ -129,7 +130,7 @@ panes | while read -r pane mode cmd top; do
   [[ "$store" == fable ]] && login="Fable login" || login="shared login"
   msg="flakelab: the ${login} is on an account with room now (account ${acct}); go on where you stopped."
   if [[ "$pane" == h* ]]; then
-    herdr --wake-send "${pane#h}" --prompt "$msg" >/dev/null || continue
+    print -rn -- "$msg" | herdr send "${pane#h}" --if idle >/dev/null || continue
   else
     tmux send-keys -t "$pane" -l "$msg" || continue
     sleep "${FLAKELAB_WAKE_SETTLE:-0.5}"

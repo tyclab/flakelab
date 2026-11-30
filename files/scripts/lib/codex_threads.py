@@ -716,6 +716,67 @@ def stop(args):
     return {"session": args.id, "interrupted": interrupted, "cleaned": cleaned, **({"until": deadline.end} if args.with_deadline else {})}
 
 
+def message(args):
+    """A message to the conversation on the shared server: a new turn when it is idle, else
+    into its one running turn (send and steer alike, as #479 did). Never typed into a terminal."""
+    text = sys.stdin.read()
+    if not text.strip():
+        raise Refusal("a message needs text on stdin; nothing was sent")
+    server = Server()
+    try:
+        thread = server.need(server.call("thread/read", {"threadId": args.id, "includeTurns": True}), "thread", "thread/read", dict)
+        now = state_of(server, thread)
+        params = {"threadId": args.id, "input": [{"type": "text", "text": text}]}
+        if now == "working":
+            running = [turn["id"] for turn in thread.get("turns") or [] if turn.get("status") == "inProgress"]
+            if len(running) != 1:
+                raise Refusal(f"{args.id} has {len(running)} running turns; nothing was sent")
+            result = server.call("turn/steer", {**params, "expectedTurnId": running[0]})
+        elif now == "idle":
+            result = server.call("turn/start", params)
+        else:
+            raise Refusal(f"{args.id} {REASONS.get(now, 'is ' + now)}; nothing was sent")
+    finally:
+        server.close()
+    return {"session": args.id, "state": now, "sent": "steer" if now == "working" else "turn", "result": result}
+
+
+def compact(args):
+    server = Server()
+    try:
+        now = state_of(server, read(server, args.id))
+        if now != "idle":
+            raise Refusal(f"{args.id} is {now}; compaction needs an idle session")
+        server.call("thread/compact/start", {"threadId": args.id})
+    finally:
+        server.close()
+    return {"session": args.id, "compacting": True}
+
+
+GOAL_STATES = {"active", "paused", "blocked", "usageLimited", "budgetLimited", "complete"}
+
+
+def admission(args):
+    """Would resuming continue work by itself? Codex 0.172 resumes an active goal and
+    queued input on its own (measured: a cold thread/resume sent a provider request).
+    Read from persisted state without loading the conversation; unsure counts as held."""
+    server = None
+    try:
+        server = Server(experimental=True)
+        goal = server.call("thread/goal/get", {"threadId": args.id}).get("goal")
+        if goal is not None and (not isinstance(goal, dict) or goal.get("status") not in GOAL_STATES):
+            raise Refusal("its goal status is unknown")
+        queued = server.pages("thread/queue/list", {"threadId": args.id})
+        reasons = (["an active goal"] if goal and goal["status"] == "active" else []) + \
+            ([f"{len(queued)} queued message" + ("s" if len(queued) != 1 else "")] if queued else [])
+        return {"session": args.id, "held": bool(reasons), "reason": " and ".join(reasons)}
+    except (Refusal, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return {"session": args.id, "held": True, "reason": f"a quiet resume could not be verified ({error})"}
+    finally:
+        if server:
+            server.close()
+
+
 def archive(args):
     server = Server()
     server.call("thread/archive", {"threadId": args.id})
@@ -741,11 +802,13 @@ def main(argv=None):
     p.add_argument("--after-stop", action="store_true")
     p.add_argument("id", metavar="ID")
     p.set_defaults(run=close_check)
-    for name, run in (("stop", stop), ("archive", archive)):
+    for name, run in (("stop", stop), ("archive", archive), ("send", message), ("compact", compact), ("admission", admission)):
         p = sub.add_parser(name)
         p.add_argument("id", metavar="ID")
         if name == "stop":
             p.add_argument("--with-deadline", action="store_true")
+        if name == "send":
+            p.add_argument("--steer", action="store_true")
         p.set_defaults(run=run)
     args = parser.parse_args(argv)
     try:
