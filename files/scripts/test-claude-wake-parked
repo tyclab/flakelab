@@ -2,6 +2,12 @@
 # Offline tests for claude-wake-parked: stub transports and a stub tycswap status.
 emulate -L zsh
 setopt pipefail
+# Nothing here may reach a live Herdr core: an agent's Herdr shell exports the
+# herdr backend and its terminal's HC_* variables. The Herdr cases below stub
+# herdr_host.py; any other route fails closed on a socket that does not exist.
+unset FLAKELAB_SESSIONS_BACKEND
+unset -m 'HC_*'
+export HC_SOCKET=/nonexistent/flakelab-test-no-core.sock
 SCRIPT_DIR="${0:A:h}"
 CMD="${SCRIPT_DIR}/claude-wake-parked"
 BASE="$(mktemp -d)"
