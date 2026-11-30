@@ -505,9 +505,13 @@ class RecoverTest(Case):
         lead = self.core.add(labels={**codex(SID_A), "flakelab.model": "m1", "flakelab.effort": "high"})
         self.assertEqual(self.recover(lead).stdout, US.join(["codex", SID_A, "gpt-new", "xhigh"]) + "\n")
 
-    def test_no_binding_exits_1(self):
+    def test_no_binding_exits_3_quietly(self):
         proc = self.recover(self.core.add())
-        self.assertEqual((proc.returncode, proc.stdout), (1, ""))
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (3, "", ""))
+
+    def test_an_unreachable_core_is_an_error_not_a_plain_terminal(self):
+        proc = self.host("recover", HC_TERMINAL_ID="t1", HC_TERMINAL_SOCKET=str(self.tmp / "gone.sock"))
+        self.assertEqual((proc.returncode, "Herdr is not reachable" in proc.stderr), (1, True), proc.stderr)
 
 
 class LabelTest(Case):
@@ -571,7 +575,26 @@ class SessionsTest(Case):
         saved = f"{self.tmp}/herdr-path{os.pathsep}{SYSTEM_PATH}"
         proc = self.sessions("--herdr-recover", HC_TERMINAL_ID=self.core.add(), HC_TERMINAL_SOCKET=self.core.path,
                              FLAKELAB_HERDR_PATH=saved)
-        self.assertEqual(proc.stdout.splitlines(), ["argv=-l", f"PATH={saved}", "HERDR_PATH=unset"])
+        self.assertEqual((proc.stdout.splitlines(), proc.stderr), (["argv=-l", f"PATH={saved}", "HERDR_PATH=unset"], ""))
+
+    def test_recover_with_an_unreachable_core_opens_the_login_shell_and_says_why(self):
+        # fl-3: a lookup that fails must still give the terminal its shell, and say why.
+        proc = self.sessions("--herdr-recover", HC_TERMINAL_ID="t1", HC_TERMINAL_SOCKET=str(self.tmp / "gone.sock"))
+        self.assertEqual((proc.stdout.splitlines()[:1], "Herdr is not reachable" in proc.stderr,
+                          "it opens a shell" in proc.stderr), (["argv=-l"], True, True), proc.stderr)
+
+    def test_recover_resumes_a_claude_session_with_its_model_and_effort(self):
+        lane = self.core.add(labels={**claude(SID_A), "flakelab.model": "opus", "flakelab.effort": "high"})
+        self.sessions("--herdr-recover", HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path)
+        self.assertIn(f"claude --resume {SID_A} --model opus --effort high", (self.tmp / "stub.log").read_text())
+
+    def test_recover_holds_a_codex_session_until_someone_releases_it(self):
+        # q-resume: a restore never lets Codex go on by itself before a person or a lead says so.
+        # Here the shared server cannot confirm a quiet resume, which holds as well.
+        lane = self.core.add(labels=codex(SID_C))
+        proc = self.sessions("--herdr-recover", HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path)
+        log = (self.tmp / "stub.log").read_text()
+        self.assertEqual((f"flakelab sessions --release {SID_C}" in proc.stdout, "resume" in log), (True, False), log)
 
     def open_saved(self):
         saved = self.tmp / "saved.txt"

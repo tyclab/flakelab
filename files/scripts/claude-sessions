@@ -1151,7 +1151,14 @@ resume_window() {
 herdr_recover() {
   local binding tool="" sid="" model="" effort="" cmd mark row p rtool rsid
   local -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=() provider_keys=() args=()
-  if binding="$(herdr_host recover 2>/dev/null)"; then
+  local -i found
+  # A plain terminal (3) opens its shell quietly; a lookup that failed says so,
+  # with Herdr's error above it, so a kept agent that came back as a shell is explained.
+  binding="$(herdr_host recover)"
+  found=$?
+  (( found == 0 || found == 3 )) ||
+    print -ru2 -- "flakelab: Herdr could not tell which session this terminal holds; it opens a shell (flakelab sessions --open resumes saved sessions)"
+  if (( found == 0 )); then
     IFS="$US" read -r tool sid model effort <<<"$binding"
     gather 2>/dev/null
     for row in "${ROWS[@]}"; do

@@ -314,16 +314,20 @@ def selection(args):
     print(US.join(codex_selection(args.session)))
 
 
+NO_BINDING = 3
+
+
 def recover(_args):
-    """tool US session US model US effort for this terminal's binding; exit 1 without one."""
+    """tool US session US model US effort for this terminal's binding. Exit 3 when it
+    holds none (a plain shell); 1 with the error when Herdr cannot tell."""
     tid, socket = os.environ.get("HC_TERMINAL_ID"), os.environ.get("HC_TERMINAL_SOCKET")
     if not tid or not socket:
-        return 1
+        return NO_BINDING
     with Core(socket) as core:
         info = core.call("terminal.get", {"terminal": tid})
     tool, sid = binding(info)
     if tool not in ("claude", "codex") or not UUID.fullmatch(sid):
-        return 1
+        return NO_BINDING
     labels = info.get("labels") or {}
     model, effort = labels.get("flakelab.model", ""), labels.get("flakelab.effort", "")
     if tool == "codex":
