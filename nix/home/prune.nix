@@ -1,7 +1,7 @@
 # flakelab-prune: what grows without bound and nothing else trims — the Codex
-# releases its installer keeps, uv's and pre-commit's caches, and the toolchain, model
-# and build caches a build fills and nothing reads between builds. Docker's half is
-# virtualisation.docker.autoPrune on the same pruneSchedule.
+# releases its installer keeps, uv's and pre-commit's caches, the toolchain, model
+# and build caches a build fills and nothing reads between builds, and npx's package
+# folders. Docker's half is virtualisation.docker.autoPrune on the same pruneSchedule.
 {
   lib,
   pkgs,
@@ -27,8 +27,14 @@ let
     # and the unit ends failed, so `flakelab doctor` and `systemctl --user --failed`
     # show it.
     failed=0
-    # What a live process executes from or holds open stays, whatever its age.
-    running="$(for pid in /proc/[0-9]*; do readlink "$pid/exe" "$pid"/fd/* 2> /dev/null; done)"
+    # What a live process executes from, holds open, runs in or names as an argument
+    # stays, whatever its age: an npx server runs the store's node with its package
+    # only as an argument. Each path ends in a slash, so "$dir/" also matches $dir.
+    running="$(for pid in /proc/[0-9]*; do
+      readlink "$pid/exe" "$pid/cwd" "$pid"/fd/* 2> /dev/null
+      tr '\0' '\n' < "$pid/cmdline" 2> /dev/null
+    done)"
+    running=''${running//$'\n'/$'/\n'}/
     ${lib.optionalString installCodex ''
       # ~430 MB a release, one a day at times. Sessions outlive an update, so the
       # releases a running process executes from stay with the current one.
@@ -60,6 +66,22 @@ let
       failed=1
       echo "flakelab-prune: some unused entries in ~/.buildcache could not be deleted" >&2
     fi
+    # npx installs each package set into ~/.npm/_npx/<hash> and touches that folder at
+    # every launch; npm unpacks files with their tarball's mtimes, so ctime shows the
+    # install. FLAKELAB_NOW is a test seam: a test cannot set a ctime back.
+    weekAgo="@$((''${FLAKELAB_NOW:-$(date +%s)} - 7 * 86400))"
+    for dir in "$HOME"/.npm/_npx/*/; do
+      [ -d "$dir" ] || continue
+      dir="''${dir%/}"
+      # A find error keeps the folder: what it could not read may be recent.
+      recent="$(find "$dir" \( -newermt "$weekAgo" -o -newerct "$weekAgo" \) -print -quit)" || continue
+      [ -n "$recent" ] && continue
+      printf '%s\n' "$running" | grep -q -F -- "$dir/" && continue
+      if ! rm -rf -- "$dir"; then
+        failed=1
+        echo "flakelab-prune: cannot delete $dir" >&2
+      fi
+    done
     # uv cache prune needs the cache to itself. Two things kept it from running on
     # GamerTyc while the unit still reported success: a `uv run` holds the cache's lock
     # for as long as it lives, so the prune timed out every night from 2026-11-15 to
@@ -91,7 +113,7 @@ let
 in
 lib.mkIf (cfg.pruneSchedule != null) {
   systemd.user.services.flakelab-prune = lib.recursiveUpdate neverRestartedByActivation {
-    Unit.Description = "flakelab: prune old Codex releases, the uv and pre-commit caches, and stale toolchain, model and build caches";
+    Unit.Description = "flakelab: prune old Codex releases, the uv and pre-commit caches, stale toolchain, model and build caches and unused npx folders";
     Service = {
       Type = "oneshot";
       Nice = 19;

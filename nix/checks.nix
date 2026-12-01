@@ -2200,6 +2200,27 @@ in
       touch -d '9 days ago' "$bc/0a/stale" "$bc/1b/stale" "$bc/config" "$bc/.sconsign.dblite"
       ${prune}
       expect "$(cd "$bc" && find . -type f | sort | tr '\n' ' ')" "./.sconsign.dblite ./0a/used ./config " "the build cache"
+
+      echo "an npx folder goes once nothing in it changed for a week and no process uses it"
+      npx="$HOME/.npm/_npx"
+      for f in old arg cwd; do
+        mkdir -p "$npx/$f/node_modules/.bin"
+        # npm unpacks a package with the mtimes its tarball carries.
+        touch -d '1985-10-26 08:15' "$npx/$f/node_modules/.bin/x" "$npx/$f/node_modules/.bin" "$npx/$f/node_modules" "$npx/$f"
+      done
+      ${prune}
+      expect "$(ls "$npx" | tr '\n' ' ')" "arg cwd old " "folders unpacked this week"
+      # `; :` keeps sh from exec'ing sleep, which would drop the argument.
+      sh -c 'sleep 60; :' "$npx/arg/node_modules/.bin/x" &
+      byArg=$!
+      (cd "$npx/cwd" && exec sleep 60) &
+      byCwd=$!
+      until tr '\0' '\n' < "/proc/$byArg/cmdline" | grep -q -F "$npx/arg/"; do sleep 0.1; done
+      until [ "$(readlink "/proc/$byCwd/cwd")" = "$npx/cwd" ]; do sleep 0.1; done
+      # A ctime cannot be set back, so the clock moves forward instead.
+      FLAKELAB_NOW=$(($(date +%s) + 8 * 86400)) ${prune}
+      kill "$byArg" "$byCwd"
+      expect "$(ls "$npx" | tr '\n' ' ')" "arg cwd " "a week on, the folders a process names or runs in"
       touch "$out"
     '';
 
