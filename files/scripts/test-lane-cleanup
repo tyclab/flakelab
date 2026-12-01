@@ -369,6 +369,39 @@ kill ${pid} 2> /dev/null
 present "the lane stays"                        "${ROOT}/open/repo"
 has     "its reason"                            "${OUT}" "lane-cleanup: kept open: busy: pid ${pid} holds repo/README open"
 
+print -r -- "a process that enters a lane after the first look keeps it"
+fresh
+clone "${ROOT}/late/repo"
+clone "${ROOT}/other/repo"
+# A git that, at the lane's last git call (the ignored-file count), starts a
+# process working in the lane: after the first /proc look, before the move.
+mkdir -p "${C}/stubs"
+cat > "${C}/stubs/git" <<'STUB'
+#!/usr/bin/env zsh
+if [[ "$*" == *"-C ${LATE_REPO} ls-files "* && ! -e "${LATE_PID}" ]]; then
+  ( cd "${LATE_REPO}" && exec sleep 300 ) < /dev/null > /dev/null 2>&1 &
+  print -r -- $! > "${LATE_PID}"
+  for i in {1..100}; do
+    [[ "$(readlink "/proc/$!/cwd" 2> /dev/null)" == "${LATE_REPO}" ]] && break
+    sleep 0.05
+  done
+fi
+exec "${REAL_GIT}" "$@"
+STUB
+chmod +x "${C}/stubs/git"
+export REAL_GIT="$(whence -p git)" LATE_REPO="${ROOT}/late/repo" LATE_PID="${C}/late.pid"
+PATH="${C}/stubs:${PATH}" run
+unset REAL_GIT LATE_REPO LATE_PID
+pid="$(cat "${C}/late.pid" 2> /dev/null)"
+[[ -n "${pid}" ]] && PIDS+=( ${pid} ) && kill ${pid} 2> /dev/null
+check   "the stub started its process"          "${pid:+started}" "started"
+check   "the run exits 0"                       "${RC}" "0"
+present "the lane stays"                        "${ROOT}/late/repo/README"
+absent  "a lane nobody entered goes"            "${ROOT}/other"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept late: busy: pid ${pid} has its working directory in it"
+check   "it counts as busy"                     "${SUMMARY}" "$(counts 2 1 0 1 0 0)"
+check   "nothing on stderr"                     "${ERR}" ""
+
 print -r -- "a folder the walk cannot enter keeps the lane as unreadable"
 if (( EUID == 0 )); then
   print -r -- "  skip (running as root: a mode-000 folder is still readable)"

@@ -11,7 +11,8 @@ set -uo pipefail
 # ref, since a tag goes with the lane. Git directories do not count for age: a
 # fetch or a `git status` writes into them. Every doubt keeps the lane, and the
 # first reason in this order is logged: unreadable or foreign-owned (counted as
-# unreadable), young, busy, git. A deletion moves the lane into
+# unreadable), young, busy, git. Just before a lane moves, /proc is read again
+# for it, and a process found then keeps it as busy. A deletion moves it into
 # <root>/.lane-cleanup-trash, unregisters its linked worktrees from owners
 # outside it, then removes it; a run that finds the trash not empty finishes it
 # first. Output: a line per kept lane, a line per deleted lane with what it
@@ -119,32 +120,39 @@ if [[ -e "${TRASH}" || -L "${TRASH}" ]]; then
   fi
 fi
 
-# One /proc snapshot for every lane. Other users' processes (root's, a
+# snapshot: one look at /proc for every lane. BUSY maps a lane's name to what
+# a process does in it (its exe, cwd or an open file), HITS holds each
+# "pid<TAB>argument" naming the root. Other users' processes (root's, a
 # container's) show only their arguments, and a bind mount shows nowhere.
 typeset -A BUSY=()
 typeset -a HITS=()
-for line in "${(@f)$(find /proc/<->/exe(N) /proc/<->/cwd(N) /proc/<->/fd(N) -maxdepth 1 \
-  -printf '%h\t%f\t%l\n' 2> /dev/null)}"; do
-  target="${line#*$'\t'*$'\t'}"
-  [[ "${target}" == "${ROOT}"/* ]] || continue
-  name="${${target#${ROOT}/}%%/*}"
-  [[ -n "${BUSY[${name}]:-}" ]] && continue
-  pid="${${line#/proc/}%%[/$'\t']*}"
-  case "${${line%%$'\t'*}:t}"$'\t'"${${line#*$'\t'}%%$'\t'*}" in
-    *$'\t'exe) BUSY[${name}]="pid ${pid} runs from it" ;;
-    *$'\t'cwd) BUSY[${name}]="pid ${pid} has its working directory in it" ;;
-    fd$'\t'*) BUSY[${name}]="pid ${pid} holds ${${target#${ROOT}/${name}/}% (deleted)} open" ;;
-  esac
-done
-for f in /proc/<->/cmdline(N); do
-  {
-    while IFS= read -r -d '' arg; do
-      for prefix in "${ARG_ROOTS[@]}"; do
-        [[ "${arg}" == *"${prefix}/"* ]] && HITS+=( "${${f:h}:t}"$'\t'"${arg}" ) && break
-      done
-    done < "${f}"
-  } 2> /dev/null
-done
+snapshot() {
+  local line target name pid f arg prefix
+  BUSY=() HITS=()
+  for line in "${(@f)$(find /proc/<->/exe(N) /proc/<->/cwd(N) /proc/<->/fd(N) -maxdepth 1 \
+    -printf '%h\t%f\t%l\n' 2> /dev/null)}"; do
+    target="${line#*$'\t'*$'\t'}"
+    [[ "${target}" == "${ROOT}"/* ]] || continue
+    name="${${target#${ROOT}/}%%/*}"
+    [[ -n "${BUSY[${name}]:-}" ]] && continue
+    pid="${${line#/proc/}%%[/$'\t']*}"
+    case "${${line%%$'\t'*}:t}"$'\t'"${${line#*$'\t'}%%$'\t'*}" in
+      *$'\t'exe) BUSY[${name}]="pid ${pid} runs from it" ;;
+      *$'\t'cwd) BUSY[${name}]="pid ${pid} has its working directory in it" ;;
+      fd$'\t'*) BUSY[${name}]="pid ${pid} holds ${${target#${ROOT}/${name}/}% (deleted)} open" ;;
+    esac
+  done
+  for f in /proc/<->/cmdline(N); do
+    {
+      while IFS= read -r -d '' arg; do
+        for prefix in "${ARG_ROOTS[@]}"; do
+          [[ "${arg}" == *"${prefix}/"* ]] && HITS+=( "${${f:h}:t}"$'\t'"${arg}" ) && break
+        done
+      done < "${f}"
+    } 2> /dev/null
+  done
+}
+snapshot
 
 # kept <counter> <reason>: the verdict for the lane in hand; returns 1.
 kept() {
@@ -159,6 +167,26 @@ rel() {
 
 # within <path>: whether the path is the lane or inside it.
 within() { [[ "$1" == "${LANE}" || "$1" == "${LANE}"/* ]] }
+
+# busy <lane>: whether a process of the last snapshot uses the lane (kept as busy).
+busy() {
+  local name="${1:t}" hit prefix
+  if [[ -n "${BUSY[${name}]:-}" ]]; then
+    kept kept_busy "busy: ${BUSY[${name}]}"
+    return 0
+  fi
+  for hit in "${HITS[@]}"; do
+    for prefix in "${ARG_ROOTS[@]}"; do
+      # A lane "a" is not named by "a-2/x": the name ends at a character a
+      # name of its own would not carry.
+      if [[ "${hit#*$'\t'}" == *"${prefix}/${name}"(|[^[:alnum:]._-]*) ]]; then
+        kept kept_busy "busy: pid ${hit%%$'\t'*} names it in its arguments"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
 
 # walk_failed <rc>: a find that failed or complained keeps the lane.
 walk_failed() {
@@ -302,21 +330,7 @@ check_lane() {
     return 1
   fi
 
-  if [[ -n "${BUSY[${LANE:t}]:-}" ]]; then
-    kept kept_busy "busy: ${BUSY[${LANE:t}]}"
-    return 1
-  fi
-  local hit prefix
-  for hit in "${HITS[@]}"; do
-    for prefix in "${ARG_ROOTS[@]}"; do
-      # A lane "a" is not named by "a-2/x": the name ends at a character a
-      # name of its own would not carry.
-      if [[ "${hit#*$'\t'}" == *"${prefix}/${LANE:t}"(|[^[:alnum:]._-]*) ]]; then
-        kept kept_busy "busy: pid ${hit%%$'\t'*} names it in its arguments"
-        return 1
-      fi
-    done
-  done
+  busy "${LANE}" && return 1
 
   local entry
   for wt in "${inside[@]%%$'\t'*}" "${outside[@]%%$'\t'*}"; do
@@ -373,7 +387,8 @@ check_lane() {
 }
 
 # remove_lane <lane>: the lane into the trash, its outside registrations
-# dropped, then the trash entry removed. 1 when the lane could not go.
+# dropped, then the trash entry removed. 1 when the lane could not go, 2 when
+# a process uses it now (VERDICT and WHY set).
 remove_lane() {
   local name="${1:t}" entry first=""
   if ! trash_ok && ! mkdir -m 700 -- "${TRASH}" 2> "${W}/err"; then
@@ -381,6 +396,9 @@ remove_lane() {
     print -r -u2 -- "lane-cleanup: ${name}: could not make the trash: ${first}"
     return 1
   fi
+  # The first snapshot is as old as the scan of every lane before this one.
+  snapshot
+  busy "$1" && return 2
   if ! trash_ok || ! mv --no-copy -T -- "$1" "${TRASH}/${name}" 2> "${W}/err"; then
     IFS= read -r first < "${W}/err"
     print -r -u2 -- "lane-cleanup: ${name}: could not move it into the trash: ${first:-not a directory of $(id -un)}"
@@ -412,11 +430,13 @@ for lane in "${ROOT}"/*(N/); do
   if (( DRY )); then
     print -r -- "lane-cleanup: would delete ${lane:t} ${loses}"
     deleted+=1
-  elif remove_lane "${lane}"; then
-    print -r -- "lane-cleanup: deleted ${lane:t} ${loses}"
-    deleted+=1
   else
-    failed+=1
+    remove_lane "${lane}"
+    case $? in
+      0) print -r -- "lane-cleanup: deleted ${lane:t} ${loses}"; deleted+=1 ;;
+      2) print -r -- "lane-cleanup: kept ${lane:t}: ${WHY}"; (( ${VERDICT} += 1 )) ;;
+      *) failed+=1 ;;
+    esac
   fi
 done
 (( DRY )) || rmdir -- "${TRASH}" 2> /dev/null
