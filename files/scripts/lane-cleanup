@@ -1,0 +1,425 @@
+#!/usr/bin/env zsh
+
+set -uo pipefail
+
+#
+# lane-cleanup — the daily cleanup behind laneCleanupRoot (the
+# flakelab-lane-cleanup user timer). A lane is a real directory directly under
+# the root that holds one piece of agent work. It is deleted when nothing in it
+# outside its git directories changed for --days days, no process uses it and
+# its git work is clean and pushed. Git directories do not count for age: a
+# fetch or a `git status` writes into them. Every doubt keeps the lane, and the
+# first reason in this order is logged: unreadable or foreign-owned (counted as
+# unreadable), young, busy, git. A deletion moves the lane into
+# <root>/.lane-cleanup-trash, unregisters its linked worktrees from owners
+# outside it, then removes it; a run that finds the trash not empty finishes it
+# first. Output: a line per kept lane, a line per deleted lane with what it
+# loses (git-ignored paths, files outside any repo), and one line of counts:
+#   lane-cleanup: scanned=N deleted=N kept_young=N kept_busy=N kept_git=N kept_unreadable=N
+#
+# Environment: FLAKELAB_NOW (epoch seconds) is the test seam for the clock.
+# Exit: 0 done, 1 a delete failed or another run holds the root, 2 a usage error.
+#
+
+usage() {
+  print -r -- "Usage: lane-cleanup --root DIR --days N [--dry-run]"
+  print -r -- ""
+  print -r -- "Deletes each lane (a real directory directly under DIR) that is unchanged outside"
+  print -r -- "its git directories for N days, used by no process, and whose git work is clean"
+  print -r -- "and pushed. Every lane it keeps is printed with the reason. --dry-run deletes"
+  print -r -- "nothing and prints what a run would delete. The flakelab-lane-cleanup timer runs"
+  print -r -- "it with laneCleanupRoot and laneCleanupPeriodDays."
+}
+die_usage() {
+  print -r -u2 -- "lane-cleanup: $1; see --help"
+  exit 2
+}
+
+ROOT_ARG="" DAYS=""
+typeset -i DRY=0
+while (( $# )); do
+  case "$1" in
+    --root) (( $# > 1 )) || die_usage "--root needs a directory"; ROOT_ARG="$2"; shift 2 ;;
+    --days) (( $# > 1 )) || die_usage "--days needs a number"; DAYS="$2"; shift 2 ;;
+    --dry-run) DRY=1; shift ;;
+    -h | --help) usage; exit 0 ;;
+    *) die_usage "unknown argument '$1'" ;;
+  esac
+done
+[[ "${DAYS}" == <1-> ]] || die_usage "--days must be a positive number of days"
+[[ "${ROOT_ARG}" == /* ]] || die_usage "--root must be an absolute path"
+[[ -d "${ROOT_ARG}" ]] || die_usage "--root is not a directory: ${ROOT_ARG}"
+[[ -n "${HOME:-}" ]] || die_usage "HOME is not set"
+ROOT="${ROOT_ARG:A}"
+HOME_DIR="${HOME:A}"
+if [[ "${ROOT}" == / || "${HOME_DIR}" == "${ROOT}" || "${HOME_DIR}" == "${ROOT}"/* ]]; then
+  die_usage "--root must lie below the home directory's level, not at or above it"
+fi
+if [[ -n "${FLAKELAB_NOW:-}" ]]; then
+  [[ "${FLAKELAB_NOW}" == <-> ]] || die_usage "FLAKELAB_NOW must be epoch seconds"
+  NOW="${FLAKELAB_NOW}"
+elif ! NOW="$(date +%s)"; then
+  print -r -u2 -- "lane-cleanup: could not read the clock; nothing deleted"
+  exit 1
+fi
+typeset -i CUT=$(( NOW - DAYS * 86400 ))
+TRASH="${ROOT}/.lane-cleanup-trash"
+# Arguments may name the root as given, before its symlinks are resolved.
+typeset -aU ARG_ROOTS=( "${ROOT}" "${ROOT_ARG%/}" )
+
+# Each git call sees one lane's repos: nothing from the caller's environment,
+# no discovery above the root, and no index refresh written by a check.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX
+export GIT_CEILING_DIRECTORIES="${ROOT}" GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C
+
+if ! W="$(mktemp -d)"; then
+  print -r -u2 -- "lane-cleanup: no temporary directory; nothing deleted"
+  exit 1
+fi
+trap 'rm -rf -- "${W}"' EXIT
+
+if (( ! DRY )); then
+  # Two runs at once would empty the trash under each other.
+  if ! { exec {LOCK}< "${ROOT}" && flock -n "${LOCK}" } 2> /dev/null; then
+    print -r -u2 -- "lane-cleanup: another run holds ${ROOT}; nothing deleted"
+    exit 1
+  fi
+fi
+
+typeset -i scanned=0 deleted=0 kept_young=0 kept_busy=0 kept_git=0 kept_unreadable=0 failed=0
+typeset -i IGNORED=0 LOOSE=0
+typeset -a REMOVE=()
+
+trash_ok() { [[ -d "${TRASH}" && ! -L "${TRASH}" && -O "${TRASH}" ]] }
+
+# finish <path>: remove what a deletion moved into the trash. Directories get
+# their owner's rwx back first (a Go module cache is read-only); files keep
+# their modes, which hard links elsewhere share.
+finish() {
+  find "$1" -xdev -type d ! -perm -u=rwx -exec chmod u+rwx -- {} + 2> /dev/null
+  rm -rf --one-file-system -- "$1" 2> /dev/null
+  [[ ! -e "$1" && ! -L "$1" ]]
+}
+
+if [[ -e "${TRASH}" || -L "${TRASH}" ]]; then
+  if ! trash_ok; then
+    print -r -u2 -- "lane-cleanup: ${TRASH} is not a directory of $(id -un); nothing deleted"
+    exit 1
+  fi
+  left=( "${TRASH}"/*(ND) )
+  if (( ${#left} && DRY )); then
+    print -r -- "lane-cleanup: would finish the trash of an interrupted run: ${(j:, :)left:t}"
+  elif (( ${#left} )); then
+    for f in "${left[@]}"; do
+      finish "${f}" || { print -r -u2 -- "lane-cleanup: could not empty ${f}"; failed+=1 }
+    done
+    print -r -- "lane-cleanup: finished the trash of an interrupted run: ${(j:, :)left:t}"
+  fi
+fi
+
+# One /proc snapshot for every lane. Other users' processes (root's, a
+# container's) show only their arguments, and a bind mount shows nowhere.
+typeset -A BUSY=()
+typeset -a HITS=()
+for line in "${(@f)$(find /proc/<->/exe(N) /proc/<->/cwd(N) /proc/<->/fd(N) -maxdepth 1 \
+  -printf '%h\t%f\t%l\n' 2> /dev/null)}"; do
+  target="${line#*$'\t'*$'\t'}"
+  [[ "${target}" == "${ROOT}"/* ]] || continue
+  name="${${target#${ROOT}/}%%/*}"
+  [[ -n "${BUSY[${name}]:-}" ]] && continue
+  pid="${${line#/proc/}%%[/$'\t']*}"
+  case "${${line%%$'\t'*}:t}"$'\t'"${${line#*$'\t'}%%$'\t'*}" in
+    *$'\t'exe) BUSY[${name}]="pid ${pid} runs from it" ;;
+    *$'\t'cwd) BUSY[${name}]="pid ${pid} has its working directory in it" ;;
+    fd$'\t'*) BUSY[${name}]="pid ${pid} holds ${${target#${ROOT}/${name}/}% (deleted)} open" ;;
+  esac
+done
+for f in /proc/<->/cmdline(N); do
+  {
+    while IFS= read -r -d '' arg; do
+      for prefix in "${ARG_ROOTS[@]}"; do
+        [[ "${arg}" == *"${prefix}/"* ]] && HITS+=( "${${f:h}:t}"$'\t'"${arg}" ) && break
+      done
+    done < "${f}"
+  } 2> /dev/null
+done
+
+# kept <counter> <reason>: the verdict for the lane in hand; returns 1.
+kept() {
+  VERDICT="$1" WHY="$2"
+  return 1
+}
+
+# rel <path>: REPLY = the path inside the lane, as the lines name it.
+rel() {
+  if [[ "$1" == "${LANE}" ]]; then REPLY=.; else REPLY="${1#${LANE}/}"; fi
+}
+
+# within <path>: whether the path is the lane or inside it.
+within() { [[ "$1" == "${LANE}" || "$1" == "${LANE}"/* ]] }
+
+# walk_failed <rc>: a find that failed or complained keeps the lane.
+walk_failed() {
+  (( $1 == 0 )) && [[ ! -s "${W}/err" ]] && return 1
+  local first=""
+  IFS= read -r first < "${W}/err"
+  kept kept_unreadable "unreadable: ${first:-find failed}"
+  return 0
+}
+
+# git_out <repo> <git arg...>: OUT = git's stdout; a failure keeps the lane.
+git_out() {
+  local repo="$1" first=""
+  shift
+  OUT="$(git "$@" 2> "${W}/gerr")" && return 0
+  IFS= read -r first < "${W}/gerr"
+  kept kept_unreadable "unreadable: git: ${repo}: ${first:-git failed}"
+}
+
+# pushed <repo> <gitdir> <commit> <what>: whether a remote-tracking ref or a
+# tag contains the commit (gitcleaner's test, without local branches).
+pushed() {
+  git_out "$1" --git-dir="$2" for-each-ref --count=1 --contains "$3" --format='%(refname)' \
+    refs/remotes/ refs/tags/ || return 1
+  [[ -n "${OUT}" ]] || kept kept_git "git: $1: $4 is in no remote ref and no tag"
+}
+
+# head_pushed <repo> <checkout or gitdir> <common dir>: the checkout's HEAD,
+# a branch or detached, is pushed; an unborn HEAD has nothing to push.
+head_pushed() {
+  local sha branch first=""
+  sha="$(git --git-dir="$2" rev-parse -q --verify HEAD 2> "${W}/gerr")"
+  case $? in
+    0) ;;
+    1) return 0 ;;
+    *)
+      IFS= read -r first < "${W}/gerr"
+      kept kept_unreadable "unreadable: git: $1: ${first:-HEAD unreadable}"
+      return 1
+      ;;
+  esac
+  branch="$(git --git-dir="$2" symbolic-ref -q --short HEAD 2> /dev/null)"
+  if [[ -n "${branch}" ]]; then
+    pushed "$1" "$3" "${sha}" "branch ${branch}"
+  else
+    pushed "$1" "$3" "${sha}" "detached HEAD ${sha[1,12]}"
+  fi
+}
+
+# owner_ok <repo> <common dir>: a repository whose store is in the lane.
+owner_ok() {
+  local repo="$1" common="$2" line p
+  git_out "${repo}" --git-dir="${common}" for-each-ref --format=x refs/stash || return 1
+  [[ -z "${OUT}" ]] || { kept kept_git "git: ${repo}: a stash"; return 1 }
+  git_out "${repo}" --git-dir="${common}" remote || return 1
+  [[ -n "${OUT}" ]] || { kept kept_git "git: ${repo}: no remote"; return 1 }
+  git_out "${repo}" --git-dir="${common}" for-each-ref --format='%(objectname) %(refname:short)' refs/heads/ || return 1
+  for line in "${(@f)OUT}"; do
+    [[ -n "${line}" ]] || continue
+    pushed "${repo}" "${common}" "${line%% *}" "branch ${line#* }" || return 1
+  done
+  head_pushed "${repo}" "${common}" "${common}" || return 1
+  git_out "${repo}" --git-dir="${common}" worktree list --porcelain -z || return 1
+  for line in "${(@0)OUT}"; do
+    [[ "${line}" == "worktree "* ]] || continue
+    p="${line#worktree }"
+    if ! within "${p:A}" && [[ -e "${p}" ]]; then
+      kept kept_git "git: ${repo}: linked worktree ${p} outside the lane"
+      return 1
+    fi
+  done
+}
+
+# check_lane <lane>: 0 when the lane may go (IGNORED, LOOSE and REMOVE set
+# for its line and its deletion), else 1 with VERDICT and WHY.
+check_lane() {
+  LANE="$1"
+  local d wt out common gitdir registered
+  local -a foreign gits heads gitpaths wts prune lines
+  local -A owners=()
+  local -a inside=() outside=()
+  REMOVE=() IGNORED=0 LOOSE=0
+
+  find "${LANE}" \( -type d ! -uid "${EUID}" -fprint0 "${W}/foreign" \) , \
+    \( -name .git -fprint0 "${W}/gits" \) , \
+    \( -type f -name HEAD ! -path '*/.git/*' -fprint0 "${W}/heads" \) 2> "${W}/err"
+  walk_failed $? && return 1
+
+  foreign=( ${(0)"$(< "${W}/foreign")"} )
+  if (( ${#foreign} )); then
+    local me="$(id -un)"
+    kept kept_unreadable "foreign-owned: ${#foreign} folder(s) not owned by ${me}, the first ${foreign[1]} (owner $(stat -c %U -- "${foreign[1]}" 2> /dev/null)); sudo chown -R ${me} ${LANE} gives them back"
+    return 1
+  fi
+
+  # The repos: every .git entry's checkout, and every directory git takes for
+  # a git directory of its own (HEAD, objects, refs): a bare or separate one.
+  gits=( ${(0)"$(< "${W}/gits")"} )
+  heads=( ${(0)"$(< "${W}/heads")"} )
+  gitpaths=( "${gits[@]}" )
+  wts=( "${gits[@]:h}" )
+  for d in "${heads[@]:h}"; do
+    [[ -e "${d}/objects" && -e "${d}/refs" ]] || continue
+    rel "${d}"
+    git_out "${REPLY}" -C "${d}" rev-parse --path-format=absolute --git-common-dir --absolute-git-dir || return 1
+    lines=( "${(@f)OUT}" )
+    [[ "${lines[2]:A}" == "${d:A}" ]] || continue
+    gitpaths+=( "${d}" )
+    [[ -n "${owners[${lines[1]:A}]:-}" ]] || owners[${lines[1]:A}]="${REPLY}"
+  done
+  for wt in "${wts[@]}"; do
+    rel "${wt}"
+    git_out "${REPLY}" -C "${wt}" rev-parse --path-format=absolute --show-toplevel --git-common-dir --git-dir || return 1
+    lines=( "${(@f)OUT}" )
+    if (( ${#lines} != 3 )) || [[ "${lines[1]:A}" != "${wt:A}" ]]; then
+      kept kept_unreadable "unreadable: git: ${REPLY}: git takes it for part of ${lines[1]:-another checkout}"
+      return 1
+    fi
+    common="${lines[2]:A}" gitdir="${lines[3]:A}"
+    if within "${common}"; then
+      inside+=( "${wt}"$'\t'"${common}"$'\t'"${gitdir}" )
+      [[ -n "${owners[${common}]:-}" ]] || owners[${common}]="${REPLY}"
+    else
+      outside+=( "${wt}"$'\t'"${common}"$'\t'"${gitdir}" )
+    fi
+  done
+
+  prune=()
+  for d in "${gitpaths[@]}"; do prune+=( -o -path "${(b)d}" ); done
+  if (( ${#prune} )); then
+    out="$(find "${LANE}" \( "${prune[@]:1}" \) -prune -o \
+      \( -newermt "@${CUT}" -o -newerct "@${CUT}" \) -print -quit 2> "${W}/err")"
+  else
+    out="$(find "${LANE}" \( -newermt "@${CUT}" -o -newerct "@${CUT}" \) -print -quit 2> "${W}/err")"
+  fi
+  walk_failed $? && return 1
+  if [[ -n "${out}" ]]; then
+    rel "${out}"
+    kept kept_young "young: ${REPLY} changed within ${DAYS} days"
+    return 1
+  fi
+
+  if [[ -n "${BUSY[${LANE:t}]:-}" ]]; then
+    kept kept_busy "busy: ${BUSY[${LANE:t}]}"
+    return 1
+  fi
+  local hit prefix
+  for hit in "${HITS[@]}"; do
+    for prefix in "${ARG_ROOTS[@]}"; do
+      # A lane "a" is not named by "a-2/x": the name ends at a character a
+      # name of its own would not carry.
+      if [[ "${hit#*$'\t'}" == *"${prefix}/${LANE:t}"(|[^[:alnum:]._-]*) ]]; then
+        kept kept_busy "busy: pid ${hit%%$'\t'*} names it in its arguments"
+        return 1
+      fi
+    done
+  done
+
+  local entry
+  for wt in "${inside[@]%%$'\t'*}" "${outside[@]%%$'\t'*}"; do
+    rel "${wt}"
+    git_out "${REPLY}" -C "${wt}" --no-optional-locks status --porcelain --untracked-files=all || return 1
+    [[ -z "${OUT}" ]] || { kept kept_git "git: ${REPLY}: uncommitted or untracked changes"; return 1 }
+  done
+  for common in "${(@k)owners}"; do
+    owner_ok "${owners[${common}]}" "${common}" || return 1
+  done
+  for entry in "${inside[@]}" "${outside[@]}"; do
+    wt="${entry%%$'\t'*}" common="${${entry#*$'\t'}%%$'\t'*}" gitdir="${entry##*$'\t'}"
+    rel "${wt}"
+    head_pushed "${REPLY}" "${gitdir}" "${common}" || return 1
+  done
+  # A linked worktree of a repository elsewhere: only its own state counts,
+  # the owner's other branches stay with the owner.
+  for entry in "${outside[@]}"; do
+    wt="${entry%%$'\t'*}" common="${${entry#*$'\t'}%%$'\t'*}" gitdir="${entry##*$'\t'}"
+    rel "${wt}"
+    if [[ -e "${gitdir}/locked" ]]; then
+      kept kept_git "git: ${REPLY}: locked in ${common}"
+      return 1
+    fi
+    registered=""
+    IFS= read -r registered < "${gitdir}/gitdir" 2> /dev/null
+    if [[ -z "${registered}" ]]; then
+      kept kept_unreadable "unreadable: git: ${REPLY}: ${gitdir}/gitdir is unreadable"
+      return 1
+    elif [[ "${registered:h:A}" != "${wt:A}" ]]; then
+      kept kept_unreadable "unreadable: git: ${REPLY}: ${common} has it registered at ${registered:h}"
+      return 1
+    fi
+    REMOVE+=( "${common}"$'\t'"${wt}" )
+  done
+
+  # What a deletion loses: git-ignored paths (a wholly ignored folder counts
+  # once) and files outside every repo.
+  for wt in "${inside[@]%%$'\t'*}" "${outside[@]%%$'\t'*}"; do
+    rel "${wt}"
+    git_out "${REPLY}" -C "${wt}" ls-files -z --others --ignored --exclude-standard --directory || return 1
+    IGNORED+=${#${(0)OUT}}
+  done
+  prune=()
+  for d in "${wts[@]}" "${gitpaths[@]}"; do prune+=( -o -path "${(b)d}" ); done
+  if (( ${#prune} )); then
+    out="$(find "${LANE}" \( "${prune[@]:1}" \) -prune -o ! -type d -printf x 2> "${W}/err")"
+  else
+    out="$(find "${LANE}" ! -type d -printf x 2> "${W}/err")"
+  fi
+  walk_failed $? && return 1
+  LOOSE=${#out}
+  return 0
+}
+
+# remove_lane <lane>: the lane into the trash, its outside registrations
+# dropped, then the trash entry removed. 1 when the lane could not go.
+remove_lane() {
+  local name="${1:t}" entry first=""
+  if ! trash_ok && ! mkdir -m 700 -- "${TRASH}" 2> "${W}/err"; then
+    IFS= read -r first < "${W}/err"
+    print -r -u2 -- "lane-cleanup: ${name}: could not make the trash: ${first}"
+    return 1
+  fi
+  if ! trash_ok || ! mv --no-copy -T -- "$1" "${TRASH}/${name}" 2> "${W}/err"; then
+    IFS= read -r first < "${W}/err"
+    print -r -u2 -- "lane-cleanup: ${name}: could not move it into the trash: ${first:-not a directory of $(id -un)}"
+    return 1
+  fi
+  # Git accepts a worktree whose folder is already gone.
+  for entry in "${REMOVE[@]}"; do
+    if ! git --git-dir="${entry%%$'\t'*}" worktree remove --force -- "${entry#*$'\t'}" 2> "${W}/err"; then
+      IFS= read -r first < "${W}/err"
+      print -r -u2 -- "lane-cleanup: ${name}: could not unregister ${entry#*$'\t'} from ${entry%%$'\t'*}: ${first}"
+      failed+=1
+    fi
+  done
+  if ! finish "${TRASH}/${name}"; then
+    print -r -u2 -- "lane-cleanup: ${name}: could not remove it from the trash; the next run tries again"
+    return 1
+  fi
+}
+
+for lane in "${ROOT}"/*(N/); do
+  [[ "${lane:t}" == .* ]] && continue
+  scanned+=1
+  if ! check_lane "${lane}"; then
+    print -r -- "lane-cleanup: kept ${lane:t}: ${WHY}"
+    (( ${VERDICT} += 1 ))
+    continue
+  fi
+  loses="(${IGNORED} git-ignored, ${LOOSE} outside a repo)"
+  if (( DRY )); then
+    print -r -- "lane-cleanup: would delete ${lane:t} ${loses}"
+    deleted+=1
+  elif remove_lane "${lane}"; then
+    print -r -- "lane-cleanup: deleted ${lane:t} ${loses}"
+    deleted+=1
+  else
+    failed+=1
+  fi
+done
+(( DRY )) || rmdir -- "${TRASH}" 2> /dev/null
+
+summary="lane-cleanup: scanned=${scanned} deleted=${deleted} kept_young=${kept_young} kept_busy=${kept_busy} kept_git=${kept_git} kept_unreadable=${kept_unreadable}"
+(( DRY )) && summary+=" (dry run: nothing deleted)"
+print -r -- "${summary}"
+(( failed == 0 ))

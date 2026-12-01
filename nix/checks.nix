@@ -373,6 +373,7 @@ in
   ] "web";
   # The compressed-rollout cases make and read .zst files; stdenv has no zstd.
   codex-cleanup = suiteCheckWith [ pkgs.zstd ] "codex-cleanup";
+  lane-cleanup = suiteCheck "lane-cleanup";
   # The input report reads the lock with `nix eval`, which is under test too.
   nix-update = suiteCheckWith [ pkgs.nix ] "nix-update";
   nix-access-tokens = suiteCheckWith [ pkgs.nix ] "nix-access-tokens";
