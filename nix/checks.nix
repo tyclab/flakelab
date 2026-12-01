@@ -1149,6 +1149,9 @@ in
     assert
       (tmpAged self.nixosConfigurations.proxmox-vm).system.build.toplevel.drvPath
       == vm.system.build.toplevel.drvPath;
+    # fstrim.service never passes its ConditionVirtualization=!container on wsl.
+    assert !wsl.services.fstrim.enable;
+    assert vm.services.fstrim.enable;
     assert vm.services.cloud-init.enable;
     # default_user must arrive alongside the module's own system_info defaults.
     assert vm.services.cloud-init.settings.system_info.default_user.name == vm.flakelab.username;
