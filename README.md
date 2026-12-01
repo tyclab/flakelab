@@ -572,11 +572,16 @@ local copy; resuming a path inside the state root would send raw appends past
 the secret gate.
 
 Where a hub archives the state root (as its `stateSyncthing.trustedHub`, below),
-the state root holds a session for 90 days after its last entry;
-`--fetch-session` serves those 90 days. After that, and for 180 days in all, the
-full transcript is a cold copy on the Drive folder the hub archives to
+the state root holds a session until the hub prunes it, a number of days after
+its last entry that the hub's deployment sets; `--fetch-session` serves a session
+only while the state root holds it. After that, and for as long as the hub keeps
+it, the full transcript is a cold copy on the Drive folder the hub archives to
 (`<uuid>.<sha8>.jsonl.gz`, its subagents beside it), found through the session's
-card, which lives as long as the copy. After 180 days the session is gone.
+card, which lives as long as the copy. To resume such a session, unpack that
+copy to `~/.claude/projects/<slug>/<uuid>.jsonl` and run
+`claude --resume <uuid>`; like the state root's copy it carries
+`[REDACTED:<rule>]` where the secret gate found a secret. Once the hub expires
+the cold copy, the session is gone.
 
 `codexCleanupPeriodDays = 7;` gives Codex rollouts a local window too: the
 daily `flakelab-codex-cleanup` timer deletes a rollout in `~/.codex/sessions`
