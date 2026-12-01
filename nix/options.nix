@@ -358,6 +358,19 @@ in
       description = "Days a local Codex rollout (~/.codex/sessions/**/rollout-*.jsonl, ~/.codex/archived_sessions/**/*.jsonl, either one compressed to .zst) stays after its last entry: the daily user timer flakelab-codex-cleanup deletes one that is older, measured from the timestamp in its tail, once its copy in stateRoot (stateTranscripts) is complete: at least as many lines as the rollout (unpacked), and at the number of its last line with a top-level timestamp (the tail line its age is read from) a line with the same timestamp. Bytes are not compared, since a redacted copy is shorter. A rollout with no such copy, or one a running process holds open, stays whatever its age. Each run logs one line of counts. The state sync's pull and restore follow the same window: a missing rollout older than it stays in stateRoot, so a deleted one is not pulled back. That holds only when every box sharing the stateRoot sets this option: a box left at null pulls old rollouts back, and its push re-creates copies pruned from stateRoot. null schedules none and pulls every rollout. Needs stateRoot and stateTranscripts.";
     };
 
+    laneCleanupRoot = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "/home/alice/git/worktrees/lanes";
+      description = "Absolute path of a folder whose subfolders are disposable agent work areas (lanes: the clones, linked worktrees, build output and notes of one piece of work). The daily user timer flakelab-lane-cleanup deletes a lane once nothing in it outside its git directories changed for laneCleanupPeriodDays days (a fetch or `git status` writes only into those), no process has its executable, an open file, its working directory or an argument in it (read once per run and again just before the lane is moved), and its git work is clean and pushed: no uncommitted or untracked change, no stash, a remote, every branch and detached HEAD contained in a remote-tracking ref (a tag does not count: it goes with the lane), and no linked worktree outside the lane that still exists. A linked worktree of a repository elsewhere must be clean, pushed and unlocked; it is unregistered from that repository, whose other branches do not count. Every doubt keeps the lane: a folder it cannot read, one another user owns, a git error. Each run logs every lane it keeps with its reason, every lane it deletes with its count of git-ignored paths and of files outside any repository (what that lane loses), and one line of counts. Only real folders directly under the root are lanes; files, symlinks and dot-names stay. Processes of other users (root, containers) are checked by their arguments only, and a bind mount into a lane is not seen. null (the default) schedules none. Must not be /, the home directory, or the folder of or above repoPath, stateRoot, backupRoot or ~/git.";
+    };
+
+    laneCleanupPeriodDays = mkOption {
+      type = types.ints.positive;
+      default = 14;
+      description = "Days a lane under laneCleanupRoot must stay unchanged outside its git directories before flakelab-lane-cleanup deletes it. Ignored while laneCleanupRoot is null.";
+    };
+
     claudeOutputStyle = mkOption {
       type = types.nullOr types.str;
       default = null;

@@ -373,6 +373,8 @@ in
   ] "web";
   # The compressed-rollout cases make and read .zst files; stdenv has no zstd.
   codex-cleanup = suiteCheckWith [ pkgs.zstd ] "codex-cleanup";
+  # The foreign-owned case fakes a second owner: CI's sandbox has no user namespace.
+  lane-cleanup = suiteCheckWith [ pkgs.fakeroot ] "lane-cleanup";
   # The input report reads the lock with `nix eval`, which is under test too.
   nix-update = suiteCheckWith [ pkgs.nix ] "nix-update";
   nix-access-tokens = suiteCheckWith [ pkgs.nix ] "nix-access-tokens";
@@ -2281,6 +2283,70 @@ in
         echo "nix-backup exports a Codex pull window without codexCleanupPeriodDays" >&2
         exit 1
       fi
+      touch $out
+    '';
+
+  # The lane cleanup timer exists only with laneCleanupRoot. Its wrapper pins zsh,
+  # coreutils, findutils, git and util-linux and hands the script the root and the
+  # window. A root at or above a folder the box keeps is refused: every folder
+  # directly under it is deleted once old, idle, clean and pushed.
+  lane-cleanup-timer =
+    let
+      inherit (nixpkgs) lib;
+      base = self.nixosConfigurations.default;
+      ext = attrs: base.extendModules { modules = [ { flakelab = attrs; } ]; };
+      hmOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
+      inherit (base.config.flakelab) repoPath;
+      home = (hmOf base).home.homeDirectory;
+      root = "${home}/git/worktrees/lanes";
+      on = ext {
+        laneCleanupRoot = root;
+        laneCleanupPeriodDays = 9;
+      };
+      refused =
+        attrs:
+        lib.any (a: !a.assertion && lib.hasInfix "laneCleanupRoot" a.message) (hmOf (ext attrs)).assertions;
+      timer = (hmOf on).systemd.user.timers.flakelab-lane-cleanup;
+      service = (hmOf on).systemd.user.services.flakelab-lane-cleanup;
+      wrapper = builtins.head service.Service.ExecStart;
+    in
+    assert (hmOf on).systemd.user.timers ? flakelab-lane-cleanup;
+    assert !((hmOf base).systemd.user.timers ? flakelab-lane-cleanup);
+    assert !((hmOf base).systemd.user.services ? flakelab-lane-cleanup);
+    assert timer.Timer.OnCalendar == "daily";
+    assert timer.Timer.Persistent;
+    assert timer.Timer.RandomizedDelaySec == "1h";
+    assert service.Service.Type == "oneshot";
+    assert service.Service.Nice == 19;
+    assert service.Service.IOSchedulingClass == "idle";
+    assert service.Service.TimeoutStartSec == "30min";
+    assert service.Unit."X-RestartIfChanged" == false;
+    assert service.Service."X-RestartIfChanged" == false;
+    assert !(refused { laneCleanupRoot = root; });
+    assert lib.all refused [
+      { laneCleanupRoot = "lanes"; }
+      { laneCleanupRoot = "/"; }
+      { laneCleanupRoot = "//"; }
+      { laneCleanupRoot = home; }
+      { laneCleanupRoot = "${home}/"; }
+      { laneCleanupRoot = "${home}/git"; }
+      { laneCleanupRoot = "${home}/git/worktrees/../.."; }
+      { laneCleanupRoot = repoPath; }
+      { laneCleanupRoot = dirOf repoPath; }
+      {
+        laneCleanupRoot = "/srv";
+        stateRoot = "/srv/state";
+      }
+      {
+        laneCleanupRoot = "/srv/";
+        backupRoot = "/srv/payload";
+      }
+    ];
+    pkgs.runCommandLocal "flakelab-check-lane-cleanup-timer" { } ''
+      for pkg in zsh coreutils findutils git util-linux; do
+        grep -q -- "-$pkg-[^/:]*/bin" ${wrapper} || { echo "the wrapper's PATH lacks $pkg" >&2; exit 1; }
+      done
+      grep -q -- '-scripts/lane-cleanup --root ${root} --days 9 "\$@"$' ${wrapper}
       touch $out
     '';
 

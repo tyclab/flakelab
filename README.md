@@ -323,6 +323,25 @@ rebasing. Linked worktrees and nested repositories inside a clone are not swept
 separately. The live overlay at `repoPath` remains managed by `flakelab update`.
 Clones without an origin or with a mismatched discovery destination are reported.
 
+`laneCleanupRoot = "/home/<user>/git/worktrees/lanes";` names a folder whose
+subfolders are disposable work areas (lanes), each holding the clones, linked
+worktrees, build output and notes of one piece of agent work. The daily
+`flakelab-lane-cleanup` timer deletes a lane once nothing in it outside its git
+directories changed for `laneCleanupPeriodDays` days (14 by default), no
+process uses it (checked again just before it is moved), and its git work is
+clean and pushed: no uncommitted or untracked change, no stash, a remote, every
+branch and detached HEAD in a remote-tracking ref (a tag goes with the lane, so
+it does not count), and no linked worktree outside the lane. A linked
+worktree of a repository elsewhere goes once it is clean, pushed and unlocked,
+and that repository forgets it. Every doubt keeps the lane.
+`journalctl --user -u flakelab-lane-cleanup` lists each lane kept with its
+reason and each one deleted with what it lost (git-ignored paths, files outside
+any repository).
+`zsh files/scripts/lane-cleanup --dry-run --root <dir> --days 14` prints the
+same lines and deletes nothing. A bare clone without
+remote-tracking refs (`git clone --bare`, `--mirror`) reads as unpushed and
+keeps its lane. Unset (the default), nothing is scheduled.
+
 ## Where configuration lives
 
 `nix/users/default.nix` in this repo holds **placeholders**, and the supported

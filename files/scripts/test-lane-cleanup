@@ -1,0 +1,539 @@
+#!/usr/bin/env zsh
+
+set -uo pipefail
+
+# Offline suite for lane-cleanup (files/scripts/lane-cleanup): lanes under a
+# fixture root, with their remotes and outside owners beside it, and real
+# processes for the busy cases. ctime cannot be set back, so an old lane is
+# judged with FLAKELAB_NOW fifteen days ahead and a young one with the real
+# clock. Every case checks what is left on disk and the lines the run prints.
+#
+# Usage: files/scripts/test-lane-cleanup
+
+SCRIPT_DIR="${0:A:h}"
+CMD="${SCRIPT_DIR}/lane-cleanup"
+typeset -i PASS=0 FAIL=0 N=0
+
+ok()       { print -r -- "  ok   $1"; (( PASS++ )); return 0 }
+bad()      { print -r -u2 -- "  FAIL $1"; (( FAIL++ )); return 0 }
+check()    { [[ "$2" == "$3" ]] && ok "$1" || { bad "$1"; print -r -u2 -- "       expected: $3"; print -r -u2 -- "       actual:   $2" } }
+has()      { [[ "$2" == *"$3"* ]] && ok "$1" || { bad "$1"; print -r -u2 -- "       missing: $3"; print -r -u2 -- "       in:      $2" } }
+excludes() { [[ "$2" != *"$3"* ]] && ok "$1" || bad "$1 (unexpected: $3)" }
+present()  { [[ -e "$2" || -L "$2" ]] && ok "$1" || bad "$1 (gone: $2)" }
+absent()   { [[ ! -e "$2" && ! -L "$2" ]] && ok "$1" || bad "$1 (still there: $2)" }
+
+BASE="$(mktemp -d)"
+BASE="${BASE:A}"
+typeset -a PIDS=()
+trap 'kill ${PIDS} 2> /dev/null; chmod -R u+rwx "${BASE}" 2> /dev/null; rm -rf "${BASE}"' EXIT
+
+# The fixtures' own git config, so a commit signing or hook setting of the box
+# running the suite cannot change them.
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="${BASE}/gitconfig"
+git config --global user.name "lane fixture"
+git config --global user.email "lane@example.invalid"
+git config --global init.defaultBranch main
+git config --global advice.detachedHead false
+git config --global protocol.file.allow always
+
+REAL="$(date +%s)"
+LATER=$(( REAL + 15 * 86400 ))
+
+# fresh: a new root, a place outside it and a remote holding one pushed commit.
+fresh() {
+  N+=1
+  C="${BASE}/case${N}"
+  ROOT="${C}/lanes"
+  ELSE="${C}/elsewhere"
+  REMOTE="${ELSE}/remote.git"
+  mkdir -p "${ROOT}" "${ELSE}"
+  git init -q --bare "${REMOTE}"
+  git init -q "${ELSE}/seed"
+  print -r -- "seed" > "${ELSE}/seed/README"
+  git -C "${ELSE}/seed" add README
+  git -C "${ELSE}/seed" commit -q -m seed
+  git -C "${ELSE}/seed" push -q "${REMOTE}" main
+  AT="${LATER}"
+}
+
+# clone <dir>: a clean clone of the remote, everything pushed.
+clone() { git clone -q "${REMOTE}" "$1" }
+
+# commit <repo> <file>: one more commit, not pushed.
+commit() {
+  print -r -- "$2" > "$1/$2"
+  git -C "$1" add -- "$2"
+  git -C "$1" commit -q -m "$2"
+}
+
+# bare_clone <dir>: a bare clone with remote-tracking refs, the way a bare
+# owner of linked worktrees is set up.
+bare_clone() {
+  git clone -q --bare "${REMOTE}" "$1"
+  git -C "$1" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+  git -C "$1" fetch -q origin
+}
+
+# run [arg...]: the cleanup over ROOT with a 14-day window, judged at AT (the
+# real clock when AT is empty).
+run() {
+  if [[ -n "${AT}" ]]; then
+    OUT="$(FLAKELAB_NOW="${AT}" "${CMD}" --root "${ROOT}" --days 14 "$@" 2> "${BASE}/err")"
+  else
+    OUT="$(env -u FLAKELAB_NOW "${CMD}" --root "${ROOT}" --days 14 "$@" 2> "${BASE}/err")"
+  fi
+  RC=$?
+  ERR="$(< "${BASE}/err")"
+  SUMMARY="${OUT##*$'\n'}"
+}
+
+counts() { print -r -- "lane-cleanup: scanned=$1 deleted=$2 kept_young=$3 kept_busy=$4 kept_git=$5 kept_unreadable=$6" }
+
+# started <pid> <what>: wait until /proc shows the background process as the
+# case needs it; <what> is a zsh condition on CWD and ARGS.
+started() {
+  local -i tries=0
+  while (( tries++ < 100 )); do
+    CWD="$(readlink "/proc/$1/cwd" 2> /dev/null)"
+    ARGS="$(tr '\0' ' ' < "/proc/$1/cmdline" 2> /dev/null)"
+    eval "$2" && return 0
+    sleep 0.05
+  done
+  bad "the background process $1 never got ready"
+}
+
+# A process that waits without a child, so its arguments stay in /proc.
+WAITER='zmodload zsh/zselect && zselect -t 30000'
+
+# ---------------------------------------------------------------------------
+print -r -- "an old, clean, pushed lane is deleted"
+fresh
+clone "${ROOT}/done/repo"
+print -r -- "notes" > "${ROOT}/done/notes.md"
+# A read-only folder (a Go module cache) and a file hard-linked from outside.
+mkdir -p "${ROOT}/done/cache/mod"
+print -r -- "module" > "${ROOT}/done/cache/mod/file"
+chmod 555 "${ROOT}/done/cache/mod"
+print -r -- "shared" > "${ELSE}/shared"
+chmod 444 "${ELSE}/shared"
+ln "${ELSE}/shared" "${ROOT}/done/cache/hard"
+clone "${ROOT}/direct"
+run
+check   "the run exits 0"                       "${RC}" "0"
+absent  "the lane is gone"                      "${ROOT}/done"
+absent  "a lane that is itself a clone is gone" "${ROOT}/direct"
+has     "its line counts what it loses"         "${OUT}" "lane-cleanup: deleted done (0 git-ignored, 3 outside a repo)"
+has     "the clone lane's line"                 "${OUT}" "lane-cleanup: deleted direct (0 git-ignored, 0 outside a repo)"
+check   "the counts"                            "${SUMMARY}" "$(counts 2 2 0 0 0 0)"
+check   "nothing on stderr"                     "${ERR}" ""
+absent  "no trash is left"                      "${ROOT}/.lane-cleanup-trash"
+present "the remote stays"                      "${REMOTE}/HEAD"
+check   "a hard-linked file outside keeps its mode" "$(stat -c %a -- "${ELSE}/shared")" "444"
+
+print -r -- "a young lane stays"
+fresh
+clone "${ROOT}/young/repo"
+AT="" run
+check   "the run exits 0"                       "${RC}" "0"
+present "the lane stays"                        "${ROOT}/young/repo/README"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept young: young: "
+check   "the counts"                            "${SUMMARY}" "$(counts 1 0 1 0 0 0)"
+
+print -r -- "an old lane whose only recent change is a fetch into its bare repo is deleted"
+fresh
+bare_clone "${ROOT}/fetched/repo.git"
+clone "${ROOT}/control/repo"
+T0="$(date +%s)"
+until (( $(date +%s) >= T0 + 2 )); do sleep 0.2; done
+commit "${ELSE}/seed" later.txt
+git -C "${ELSE}/seed" push -q "${REMOTE}" main
+git -C "${ROOT}/fetched/repo.git" fetch -q origin
+print -r -- "a note written as late" > "${ROOT}/control/notes"
+# The window ends between the fixtures and the fetch.
+CUT=$(( T0 + 1 ))
+has     "the fetch wrote into the bare repo after the window's end" \
+  "$(find "${ROOT}/fetched/repo.git" -newermt "@${CUT}" -print -quit)" "${ROOT}/fetched/repo.git"
+AT=$(( CUT + 14 * 86400 )) run
+check   "the run exits 0"                       "${RC}" "0"
+absent  "the fetched lane is gone"              "${ROOT}/fetched"
+present "a lane with a file written as late stays" "${ROOT}/control/notes"
+has     "the control's reason"                  "${OUT}" "lane-cleanup: kept control: young: . changed within 14 days"
+check   "the counts"                            "${SUMMARY}" "$(counts 2 1 1 0 0 0)"
+
+print -r -- "a dirty lane stays"
+fresh
+clone "${ROOT}/dirty/repo"
+print -r -- "changed" >> "${ROOT}/dirty/repo/README"
+run
+present "the lane stays"                        "${ROOT}/dirty/repo/README"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept dirty: git: repo: uncommitted or untracked changes"
+check   "the counts"                            "${SUMMARY}" "$(counts 1 0 0 0 1 0)"
+
+print -r -- "an untracked file keeps the lane"
+fresh
+clone "${ROOT}/untracked/repo"
+print -r -- "new" > "${ROOT}/untracked/repo/new.txt"
+run
+present "the lane stays"                        "${ROOT}/untracked/repo/new.txt"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept untracked: git: repo: uncommitted or untracked changes"
+
+print -r -- "an ignored file alone does not keep the lane, and its line counts it"
+fresh
+clone "${ROOT}/ignored/repo"
+print -r -- '*.log' > "${ROOT}/ignored/repo/.gitignore"
+git -C "${ROOT}/ignored/repo" add .gitignore
+git -C "${ROOT}/ignored/repo" commit -q -m ignore
+git -C "${ROOT}/ignored/repo" push -q origin main
+print -r -- "debug" > "${ROOT}/ignored/repo/debug.log"
+run
+check   "the run exits 0"                       "${RC}" "0"
+absent  "the lane is gone"                      "${ROOT}/ignored"
+has     "the line names 1 ignored file"         "${OUT}" "lane-cleanup: deleted ignored (1 git-ignored, 0 outside a repo)"
+
+print -r -- "an unpushed branch keeps the lane"
+fresh
+clone "${ROOT}/unpushed/repo"
+git -C "${ROOT}/unpushed/repo" switch -q -c feature
+commit "${ROOT}/unpushed/repo" feature.txt
+git -C "${ROOT}/unpushed/repo" switch -q main
+run
+present "the lane stays"                        "${ROOT}/unpushed/repo"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept unpushed: git: repo: branch feature is in no remote-tracking ref"
+check   "the counts"                            "${SUMMARY}" "$(counts 1 0 0 0 1 0)"
+
+print -r -- "a stash keeps the lane"
+fresh
+clone "${ROOT}/stash/repo"
+print -r -- "changed" >> "${ROOT}/stash/repo/README"
+git -C "${ROOT}/stash/repo" stash -q
+run
+present "the lane stays"                        "${ROOT}/stash/repo"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept stash: git: repo: a stash"
+
+print -r -- "a detached HEAD a remote ref contains does not keep the lane"
+fresh
+clone "${ROOT}/detached/repo"
+git -C "${ROOT}/detached/repo" checkout -q --detach
+run
+absent  "the lane is gone"                      "${ROOT}/detached"
+check   "the counts"                            "${SUMMARY}" "$(counts 1 1 0 0 0 0)"
+
+print -r -- "a detached HEAD only a tag contains keeps the lane, even a pushed tag"
+# The lane's whole repository goes, so a tag in it protects nothing.
+fresh
+clone "${ROOT}/tagged/repo"
+git -C "${ROOT}/tagged/repo" checkout -q --detach
+commit "${ROOT}/tagged/repo" tagged.txt
+git -C "${ROOT}/tagged/repo" tag v1
+git -C "${ROOT}/tagged/repo" push -q origin v1
+run
+present "the lane stays"                        "${ROOT}/tagged/repo"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept tagged: git: repo: detached HEAD $(git -C "${ROOT}/tagged/repo" rev-parse --short=12 HEAD) is in no remote-tracking ref"
+check   "the counts"                            "${SUMMARY}" "$(counts 1 0 0 0 1 0)"
+
+print -r -- "a detached HEAD at a tag that a remote branch contains does not keep the lane"
+fresh
+clone "${ROOT}/released/repo"
+git -C "${ROOT}/released/repo" tag v1
+git -C "${ROOT}/released/repo" checkout -q --detach v1
+run
+absent  "the lane is gone"                      "${ROOT}/released"
+check   "the counts"                            "${SUMMARY}" "$(counts 1 1 0 0 0 0)"
+
+print -r -- "a detached HEAD in no remote-tracking ref keeps the lane"
+fresh
+clone "${ROOT}/loose/repo"
+git -C "${ROOT}/loose/repo" checkout -q --detach
+commit "${ROOT}/loose/repo" loose.txt
+run
+present "the lane stays"                        "${ROOT}/loose/repo"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept loose: git: repo: detached HEAD $(git -C "${ROOT}/loose/repo" rev-parse --short=12 HEAD) is in no remote-tracking ref"
+
+print -r -- "a repo without a remote keeps the lane"
+fresh
+git init -q "${ROOT}/local/repo"
+commit "${ROOT}/local/repo" a.txt
+run
+present "the lane stays"                        "${ROOT}/local/repo"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept local: git: repo: no remote"
+
+print -r -- "a submodule with a stash keeps the lane"
+fresh
+git init -q --bare "${ELSE}/super.git"
+git clone -q "${ELSE}/super.git" "${ELSE}/super-seed" 2> /dev/null
+git -C "${ELSE}/super-seed" submodule add -q "${REMOTE}" sub
+git -C "${ELSE}/super-seed" commit -q -m "add sub"
+git -C "${ELSE}/super-seed" push -q origin main
+git clone -q --recurse-submodules "${ELSE}/super.git" "${ROOT}/sub/super"
+print -r -- "changed" >> "${ROOT}/sub/super/sub/README"
+git -C "${ROOT}/sub/super/sub" stash -q
+run
+present "the lane stays"                        "${ROOT}/sub/super/sub"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept sub: git: super/sub: a stash"
+
+print -r -- "a bare owner whose in-lane worktree holds a stash keeps the lane"
+fresh
+bare_clone "${ROOT}/bare/repo.git"
+git -C "${ROOT}/bare/repo.git" worktree add -q "${ROOT}/bare/wt" main
+print -r -- "changed" >> "${ROOT}/bare/wt/README"
+git -C "${ROOT}/bare/wt" stash -q
+run
+present "the lane stays"                        "${ROOT}/bare/wt"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept bare: git: repo.git: a stash"
+
+print -r -- "an in-lane clone with a linked worktree outside the lane keeps the lane"
+fresh
+clone "${ROOT}/owns/repo"
+git -C "${ROOT}/owns/repo" worktree add -q "${ELSE}/wt" -b side
+print -r -- "changed" >> "${ELSE}/wt/README"
+run
+present "the lane stays"                        "${ROOT}/owns/repo"
+present "the outside worktree stays"            "${ELSE}/wt/README"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept owns: git: repo: linked worktree ${ELSE}/wt outside the lane"
+
+print -r -- "a clean linked worktree of an outside owner goes, and the owner forgets it"
+fresh
+OWNER="${ELSE}/owner"
+clone "${OWNER}"
+git -C "${OWNER}" switch -q -c local-only
+commit "${OWNER}" only.txt
+git -C "${OWNER}" switch -q main
+git -C "${OWNER}" worktree add -q "${ROOT}/linked/wt" -b topic
+run
+check   "the run exits 0"                       "${RC}" "0"
+absent  "the lane is gone"                      "${ROOT}/linked"
+has     "its line"                              "${OUT}" "lane-cleanup: deleted linked (0 git-ignored, 0 outside a repo)"
+check   "the counts"                            "${SUMMARY}" "$(counts 1 1 0 0 0 0)"
+check   "nothing on stderr"                     "${ERR}" ""
+listed=( ${(M)${(f)"$(git -C "${OWNER}" worktree list --porcelain)"}:#worktree *} )
+check   "the owner lists only its own checkout" "${listed}" "worktree ${OWNER}"
+check   "the owner's unpushed branch stays"     "$(git -C "${OWNER}" for-each-ref --format='%(refname:short)' refs/heads/local-only)" "local-only"
+check   "so does the worktree's branch"         "$(git -C "${OWNER}" for-each-ref --format='%(refname:short)' refs/heads/topic)" "topic"
+
+print -r -- "a locked worktree of an outside owner keeps the lane"
+fresh
+OWNER="${ELSE}/owner"
+clone "${OWNER}"
+git -C "${OWNER}" worktree add -q "${ROOT}/locked/wt" -b topic
+git -C "${OWNER}" worktree lock "${ROOT}/locked/wt"
+run
+present "the lane stays"                        "${ROOT}/locked/wt"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept locked: git: wt: locked in ${OWNER}/.git"
+
+print -r -- "a worktree its owner has registered elsewhere keeps the lane"
+fresh
+OWNER="${ELSE}/owner"
+clone "${OWNER}"
+git -C "${OWNER}" worktree add -q "${ELSE}/moved" -b topic
+mkdir -p "${ROOT}/moved"
+mv "${ELSE}/moved" "${ROOT}/moved/wt"
+run
+present "the lane stays"                        "${ROOT}/moved/wt"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept moved: unreadable: git: wt: ${OWNER}/.git has it registered at ${ELSE}/moved"
+check   "the counts"                            "${SUMMARY}" "$(counts 1 0 0 0 0 1)"
+
+print -r -- "a live process with its working directory inside keeps the lane"
+fresh
+clone "${ROOT}/cwd/repo"
+( cd "${ROOT}/cwd/repo" && exec sleep 300 ) &
+pid=$!
+PIDS+=( ${pid} )
+started ${pid} '[[ "${CWD}" == "${ROOT}/cwd/repo" ]]'
+run
+kill ${pid} 2> /dev/null
+present "the lane stays"                        "${ROOT}/cwd/repo"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept cwd: busy: pid ${pid} has its working directory in it"
+check   "the counts"                            "${SUMMARY}" "$(counts 1 0 0 1 0 0)"
+
+print -r -- "a live process naming a file inside as an argument keeps the lane"
+fresh
+clone "${ROOT}/arg/repo"
+zsh -fc "${WAITER}" "${ROOT}/arg/repo/README" &
+pid=$!
+PIDS+=( ${pid} )
+started ${pid} '[[ "${ARGS}" == *"${ROOT}/arg/repo/README"* ]]'
+run
+kill ${pid} 2> /dev/null
+present "the lane stays"                        "${ROOT}/arg/repo"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept arg: busy: pid ${pid} names it in its arguments"
+
+print -r -- "a live process holding a file inside open keeps the lane"
+fresh
+clone "${ROOT}/open/repo"
+zsh -fc "${WAITER}" 3< "${ROOT}/open/repo/README" &
+pid=$!
+PIDS+=( ${pid} )
+started ${pid} '[[ "${ARGS}" == *zselect* ]]'
+run
+kill ${pid} 2> /dev/null
+present "the lane stays"                        "${ROOT}/open/repo"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept open: busy: pid ${pid} holds repo/README open"
+
+print -r -- "a process that enters a lane after the first look keeps it"
+fresh
+clone "${ROOT}/late/repo"
+clone "${ROOT}/other/repo"
+# A git that, at the lane's last git call (the ignored-file count), starts a
+# process working in the lane: after the first /proc look, before the move.
+mkdir -p "${C}/stubs"
+cat > "${C}/stubs/git" <<'STUB'
+#!/usr/bin/env zsh
+if [[ "$*" == *"-C ${LATE_REPO} ls-files "* && ! -e "${LATE_PID}" ]]; then
+  ( cd "${LATE_REPO}" && exec sleep 300 ) < /dev/null > /dev/null 2>&1 &
+  print -r -- $! > "${LATE_PID}"
+  for i in {1..100}; do
+    [[ "$(readlink "/proc/$!/cwd" 2> /dev/null)" == "${LATE_REPO}" ]] && break
+    sleep 0.05
+  done
+fi
+exec "${REAL_GIT}" "$@"
+STUB
+chmod +x "${C}/stubs/git"
+export REAL_GIT="$(whence -p git)" LATE_REPO="${ROOT}/late/repo" LATE_PID="${C}/late.pid"
+PATH="${C}/stubs:${PATH}" run
+unset REAL_GIT LATE_REPO LATE_PID
+pid="$(cat "${C}/late.pid" 2> /dev/null)"
+[[ -n "${pid}" ]] && PIDS+=( ${pid} ) && kill ${pid} 2> /dev/null
+check   "the stub started its process"          "${pid:+started}" "started"
+check   "the run exits 0"                       "${RC}" "0"
+present "the lane stays"                        "${ROOT}/late/repo/README"
+absent  "a lane nobody entered goes"            "${ROOT}/other"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept late: busy: pid ${pid} has its working directory in it"
+check   "it counts as busy"                     "${SUMMARY}" "$(counts 2 1 0 1 0 0)"
+check   "nothing on stderr"                     "${ERR}" ""
+
+print -r -- "a folder the walk cannot enter keeps the lane as unreadable"
+if (( EUID == 0 )); then
+  print -r -- "  skip (running as root: a mode-000 folder is still readable)"
+else
+  fresh
+  clone "${ROOT}/sealed/repo"
+  mkdir -p "${ROOT}/sealed/box"
+  chmod 000 "${ROOT}/sealed/box"
+  run
+  chmod 755 "${ROOT}/sealed/box"
+  check   "the run exits 0"                     "${RC}" "0"
+  present "the lane stays"                      "${ROOT}/sealed/repo"
+  has     "its reason"                          "${OUT}" "lane-cleanup: kept sealed: unreadable: "
+  check   "the counts"                          "${SUMMARY}" "$(counts 1 0 0 0 0 1)"
+fi
+
+print -r -- "a folder another user owns keeps the lane"
+# A second uid without root: fakeroot fakes the chown (the flake check, whose
+# CI sandbox has no user namespace), or a namespace that maps only this user
+# shows a store folder bound into the lane as the unmapped owner.
+fresh
+STORE_DIR="${$(whence -p zsh):A:h}"
+FOREIGN=1
+if whence -p fakeroot > /dev/null; then
+  OUT="$(FLAKELAB_NOW="${AT}" fakeroot -- zsh -fc 'mkdir -p "$1" && chown 65534 "$1" && shift && exec "$@"' \
+    zsh "${ROOT}/foreign/mnt" "${CMD}" --root "${ROOT}" --days 14 2> "${BASE}/err")"
+  RC=$?
+elif mkdir -p "${ROOT}/foreign/mnt" && unshare -rm true 2> /dev/null; then
+  OUT="$(FLAKELAB_NOW="${AT}" unshare -rm zsh -fc 'mount --bind "$1" "$2" && shift 2 && exec "$@"' \
+    zsh "${STORE_DIR}" "${ROOT}/foreign/mnt" "${CMD}" --root "${ROOT}" --days 14 2> "${BASE}/err")"
+  RC=$?
+else
+  FOREIGN=0
+  print -r -- "  skip (neither fakeroot nor a user namespace: the foreign-owned case)"
+fi
+if (( FOREIGN )); then
+  SUMMARY="${OUT##*$'\n'}"
+  check   "the run exits 0"                     "${RC}" "0"
+  present "the lane stays"                      "${ROOT}/foreign/mnt"
+  has     "its reason"                          "${OUT}" "lane-cleanup: kept foreign: foreign-owned: 1 folder(s) not owned by root, the first ${ROOT}/foreign/mnt (owner "
+  has     "and how to give them back"           "${OUT}" "; sudo chown -R root ${ROOT}/foreign gives them back"
+  check   "the counts"                          "${SUMMARY}" "$(counts 1 0 0 0 0 1)"
+fi
+
+print -r -- "a run finishes the trash an interrupted run left"
+fresh
+TRASH="${ROOT}/.lane-cleanup-trash"
+mkdir -p "${TRASH}/half/ro/deeper"
+print -r -- "left" > "${TRASH}/half/ro/deeper/file"
+chmod 555 "${TRASH}/half/ro"
+clone "${ROOT}/next/repo"
+run
+check   "the run exits 0"                       "${RC}" "0"
+absent  "the trash is gone"                     "${TRASH}"
+absent  "the next old lane goes too"            "${ROOT}/next"
+has     "the trash line"                        "${OUT}" "lane-cleanup: finished the trash of an interrupted run: half"
+check   "the counts"                            "${SUMMARY}" "$(counts 1 1 0 0 0 0)"
+
+print -r -- "files, symlinks and dot-names at the top are skipped"
+fresh
+print -r -- "a file" > "${ROOT}/file.txt"
+clone "${ELSE}/target/repo"
+ln -s "${ELSE}/target" "${ROOT}/link"
+clone "${ROOT}/.hidden/repo"
+run
+check   "the run exits 0"                       "${RC}" "0"
+present "the file stays"                        "${ROOT}/file.txt"
+present "the symlink stays"                     "${ROOT}/link"
+present "and what it points at"                 "${ELSE}/target/repo/README"
+present "the dot-named folder stays"            "${ROOT}/.hidden/repo/README"
+check   "none is scanned"                       "${SUMMARY}" "$(counts 0 0 0 0 0 0)"
+
+print -r -- "--dry-run deletes nothing and names what a run would"
+fresh
+clone "${ROOT}/done/repo"
+clone "${ROOT}/dirty/repo"
+print -r -- "changed" >> "${ROOT}/dirty/repo/README"
+mkdir -p "${ROOT}/.lane-cleanup-trash/left"
+run --dry-run
+check   "the run exits 0"                       "${RC}" "0"
+present "the old clean lane stays"              "${ROOT}/done/repo/README"
+present "the trash stays"                       "${ROOT}/.lane-cleanup-trash/left"
+has     "the would-delete line"                 "${OUT}" "lane-cleanup: would delete done (0 git-ignored, 0 outside a repo)"
+has     "the trash line"                        "${OUT}" "lane-cleanup: would finish the trash of an interrupted run: left"
+has     "the kept line"                         "${OUT}" "lane-cleanup: kept dirty: git: repo: uncommitted or untracked changes"
+check   "the counts say nothing was deleted"    "${SUMMARY}" "$(counts 2 1 0 0 1 0) (dry run: nothing deleted)"
+check   "nothing on stderr"                     "${ERR}" ""
+
+print -r -- "a delete that fails exits 1"
+if (( EUID == 0 )); then
+  print -r -- "  skip (running as root: a read-only root is still writable)"
+else
+  fresh
+  clone "${ROOT}/done/repo"
+  chmod a-w "${ROOT}"
+  run
+  chmod u+w "${ROOT}"
+  check   "the run exits 1"                     "${RC}" "1"
+  present "the lane stays"                      "${ROOT}/done/repo/README"
+  has     "stderr names it"                     "${ERR}" "lane-cleanup: done: could not"
+  check   "the counts"                          "${SUMMARY}" "$(counts 1 0 0 0 0 0)"
+fi
+
+print -r -- "a bad root, window or argument is a usage error and touches nothing"
+fresh
+clone "${ROOT}/done/repo"
+print -r -- "a file" > "${C}/file"
+FAKE_HOME="${C}/home"
+mkdir -p "${FAKE_HOME}/lanes"
+for args in \
+  "--days 14" \
+  "--root" \
+  "--root lanes --days 14" \
+  "--root ${C}/missing --days 14" \
+  "--root ${C}/file --days 14" \
+  "--root / --days 14" \
+  "--root ${FAKE_HOME} --days 14" \
+  "--root ${C} --days 14" \
+  "--root ${ROOT}" \
+  "--root ${ROOT} --days 0" \
+  "--root ${ROOT} --days fourteen" \
+  "--root ${ROOT} --days 14 --bogus"; do
+  # Each with --dry-run too: a broken guard must not delete anything either.
+  HOME="${FAKE_HOME}" FLAKELAB_NOW="${LATER}" "${CMD}" ${(z)args} --dry-run > /dev/null 2>&1
+  check "'${args}' exits 2" "$?" "2"
+done
+HOME="${FAKE_HOME}" FLAKELAB_NOW="soon" "${CMD}" --root "${ROOT}" --days 14 --dry-run > /dev/null 2>&1
+check   "a FLAKELAB_NOW that is no number exits 2" "$?" "2"
+"${CMD}" --help > /dev/null 2>&1
+check   "--help exits 0"                        "$?" "0"
+present "none deletes"                          "${ROOT}/done/repo/README"
+
+print -r -- ""
+print -r -- "${PASS} passed, ${FAIL} failed"
+(( FAIL == 0 ))
