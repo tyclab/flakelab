@@ -2192,6 +2192,14 @@ in
       echo "with both gone it prunes and succeeds"
       ${prune}
       expect "$(ls "$cache/archive-v0" 2> /dev/null)" "" "the unused entry"
+
+      echo "the build cache loses entries unused for a week and keeps its top level"
+      bc="$HOME/.buildcache"
+      mkdir -p "$bc/0a" "$bc/1b"
+      touch "$bc/0a/used"
+      touch -d '9 days ago' "$bc/0a/stale" "$bc/1b/stale" "$bc/config" "$bc/.sconsign.dblite"
+      ${prune}
+      expect "$(cd "$bc" && find . -type f | sort | tr '\n' ' ')" "./.sconsign.dblite ./0a/used ./config " "the build cache"
       touch "$out"
     '';
 

@@ -1,6 +1,6 @@
 # flakelab-prune: what grows without bound and nothing else trims — the Codex
-# releases its installer keeps, uv's and pre-commit's caches, and the toolchain and
-# model caches a build fills and nothing reads between builds. Docker's half is
+# releases its installer keeps, uv's and pre-commit's caches, and the toolchain, model
+# and build caches a build fills and nothing reads between builds. Docker's half is
 # virtualisation.docker.autoPrune on the same pruneSchedule.
 {
   lib,
@@ -23,9 +23,9 @@ let
         pkgs.pre-commit
       ]
     }"
-    # A uv or pre-commit prune that fails no longer passes for done: the run goes on with
-    # the rest and the unit ends failed, so `flakelab doctor` and
-    # `systemctl --user --failed` show it.
+    # A cache step that fails no longer passes for done: the run goes on with the rest
+    # and the unit ends failed, so `flakelab doctor` and `systemctl --user --failed`
+    # show it.
     failed=0
     # What a live process executes from or holds open stays, whatever its age.
     running="$(for pid in /proc/[0-9]*; do readlink "$pid/exe" "$pid"/fd/* 2> /dev/null; done)"
@@ -53,6 +53,13 @@ let
       printf '%s\n' "$running" | grep -q -F -- "$cache/" && continue
       rm -rf -- "$cache"
     done
+    # PlatformIO's build cache, where WLED's platformio.ini puts it, is an SCons cache:
+    # a hit refreshes an entry's mtime and an entry lands by rename, so an entry unused
+    # for a week goes and a build at worst misses it. The top level is its config.
+    if [ -d "$HOME/.buildcache" ] && ! find "$HOME/.buildcache" -mindepth 2 -type f -mtime +7 -delete; then
+      failed=1
+      echo "flakelab-prune: some unused entries in ~/.buildcache could not be deleted" >&2
+    fi
     # uv cache prune needs the cache to itself. Two things kept it from running on
     # GamerTyc while the unit still reported success: a `uv run` holds the cache's lock
     # for as long as it lives, so the prune timed out every night from 2026-11-15 to
@@ -84,7 +91,7 @@ let
 in
 lib.mkIf (cfg.pruneSchedule != null) {
   systemd.user.services.flakelab-prune = lib.recursiveUpdate neverRestartedByActivation {
-    Unit.Description = "flakelab: prune old Codex releases, the uv and pre-commit caches and stale toolchain and model caches";
+    Unit.Description = "flakelab: prune old Codex releases, the uv and pre-commit caches, and stale toolchain, model and build caches";
     Service = {
       Type = "oneshot";
       Nice = 19;
