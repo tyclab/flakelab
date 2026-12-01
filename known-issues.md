@@ -323,6 +323,24 @@ does not is updated with `wsl --update`. On one box a compaction after the
 cleanup took the image from 164 GB to 101 GB for 72 GB of files and gave the
 host drive 64 GB back.
 
+## Lane folders grow until something deletes them
+
+Agent sessions leave lane folders behind (clones, linked worktrees, build
+output) that nothing else removes, tens of GiB on a busy box within two weeks.
+`laneCleanupRoot` turns on the daily `flakelab-lane-cleanup`, which deletes a
+lane once it is old, idle, clean and pushed, and logs every lane it keeps with
+the reason (`journalctl --user -u flakelab-lane-cleanup`). A lane kept day
+after day needs its owner: commit and push, drop the stash, or delete the
+folder by hand. Some reasons are the check's limits, not the lane's:
+
+- A bare clone without remote-tracking refs (`git clone --bare` or `--mirror`)
+  has its branches only in `refs/heads`, so they read as unpushed.
+- A folder that root or a container wrote reads as foreign-owned; the log line
+  names it and the `sudo chown` that gives it back.
+- A process of another user (root, a container) is seen by its arguments only,
+  and a Docker bind mount not at all: stop such a container before its lane
+  ages out.
+
 ## Slow session start or dead interop: no memory block for the vsock ring
 
 A WSL session that takes about ten seconds to start, or Windows executables
