@@ -198,7 +198,7 @@ commit "${ROOT}/unpushed/repo" feature.txt
 git -C "${ROOT}/unpushed/repo" switch -q main
 run
 present "the lane stays"                        "${ROOT}/unpushed/repo"
-has     "its reason"                            "${OUT}" "lane-cleanup: kept unpushed: git: repo: branch feature is in no remote ref and no tag"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept unpushed: git: repo: branch feature is in no remote-tracking ref"
 check   "the counts"                            "${SUMMARY}" "$(counts 1 0 0 0 1 0)"
 
 print -r -- "a stash keeps the lane"
@@ -218,7 +218,8 @@ run
 absent  "the lane is gone"                      "${ROOT}/detached"
 check   "the counts"                            "${SUMMARY}" "$(counts 1 1 0 0 0 0)"
 
-print -r -- "a detached HEAD only a tag contains does not keep the lane"
+print -r -- "a detached HEAD only a tag contains keeps the lane, even a pushed tag"
+# The lane's whole repository goes, so a tag in it protects nothing.
 fresh
 clone "${ROOT}/tagged/repo"
 git -C "${ROOT}/tagged/repo" checkout -q --detach
@@ -226,17 +227,27 @@ commit "${ROOT}/tagged/repo" tagged.txt
 git -C "${ROOT}/tagged/repo" tag v1
 git -C "${ROOT}/tagged/repo" push -q origin v1
 run
-absent  "the lane is gone"                      "${ROOT}/tagged"
+present "the lane stays"                        "${ROOT}/tagged/repo"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept tagged: git: repo: detached HEAD $(git -C "${ROOT}/tagged/repo" rev-parse --short=12 HEAD) is in no remote-tracking ref"
+check   "the counts"                            "${SUMMARY}" "$(counts 1 0 0 0 1 0)"
+
+print -r -- "a detached HEAD at a tag that a remote branch contains does not keep the lane"
+fresh
+clone "${ROOT}/released/repo"
+git -C "${ROOT}/released/repo" tag v1
+git -C "${ROOT}/released/repo" checkout -q --detach v1
+run
+absent  "the lane is gone"                      "${ROOT}/released"
 check   "the counts"                            "${SUMMARY}" "$(counts 1 1 0 0 0 0)"
 
-print -r -- "a detached HEAD in no remote ref and no tag keeps the lane"
+print -r -- "a detached HEAD in no remote-tracking ref keeps the lane"
 fresh
 clone "${ROOT}/loose/repo"
 git -C "${ROOT}/loose/repo" checkout -q --detach
 commit "${ROOT}/loose/repo" loose.txt
 run
 present "the lane stays"                        "${ROOT}/loose/repo"
-has     "its reason"                            "${OUT}" "lane-cleanup: kept loose: git: repo: detached HEAD $(git -C "${ROOT}/loose/repo" rev-parse --short=12 HEAD) is in no remote ref and no tag"
+has     "its reason"                            "${OUT}" "lane-cleanup: kept loose: git: repo: detached HEAD $(git -C "${ROOT}/loose/repo" rev-parse --short=12 HEAD) is in no remote-tracking ref"
 
 print -r -- "a repo without a remote keeps the lane"
 fresh

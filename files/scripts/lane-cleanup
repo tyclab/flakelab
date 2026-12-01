@@ -7,7 +7,8 @@ set -uo pipefail
 # flakelab-lane-cleanup user timer). A lane is a real directory directly under
 # the root that holds one piece of agent work. It is deleted when nothing in it
 # outside its git directories changed for --days days, no process uses it and
-# its git work is clean and pushed. Git directories do not count for age: a
+# its git work is clean and pushed: every branch and HEAD in a remote-tracking
+# ref, since a tag goes with the lane. Git directories do not count for age: a
 # fetch or a `git status` writes into them. Every doubt keeps the lane, and the
 # first reason in this order is logged: unreadable or foreign-owned (counted as
 # unreadable), young, busy, git. A deletion moves the lane into
@@ -177,12 +178,13 @@ git_out() {
   kept kept_unreadable "unreadable: git: ${repo}: ${first:-git failed}"
 }
 
-# pushed <repo> <gitdir> <commit> <what>: whether a remote-tracking ref or a
-# tag contains the commit (gitcleaner's test, without local branches).
+# pushed <repo> <gitdir> <commit> <what>: whether a remote-tracking ref
+# contains the commit (gitcleaner's test, without local branches and tags: the
+# lane's whole repository goes, so a tag in it protects nothing).
 pushed() {
   git_out "$1" --git-dir="$2" for-each-ref --count=1 --contains "$3" --format='%(refname)' \
-    refs/remotes/ refs/tags/ || return 1
-  [[ -n "${OUT}" ]] || kept kept_git "git: $1: $4 is in no remote ref and no tag"
+    refs/remotes/ || return 1
+  [[ -n "${OUT}" ]] || kept kept_git "git: $1: $4 is in no remote-tracking ref"
 }
 
 # head_pushed <repo> <checkout or gitdir> <common dir>: the checkout's HEAD,
