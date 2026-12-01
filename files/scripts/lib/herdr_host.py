@@ -212,11 +212,13 @@ def panes(_args):
 
 
 def claude_panes(_args):
-    """h<address> 0 claude <pid> per terminal Herdr sees running Claude Code (claude-wake-parked)."""
+    """h<address> 0 claude <pid> <restore time> per terminal Herdr sees running Claude Code
+    (claude-wake-parked); the restore time is flakelab.restored, empty when it has none."""
     with Core() as core:
         for info in live_terminals(core):
             if (info.get("status") or {}).get("app") == "claude-code" and info.get("pid"):
-                print(f"h{info['address']} 0 claude {info['pid']}")
+                restored = (info.get("labels") or {}).get("flakelab.restored", "")
+                print(f"h{info['address']} 0 claude {info['pid']} {restored if restored.isdigit() else ''}".rstrip())
 
 
 def windows(_args):

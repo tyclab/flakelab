@@ -186,7 +186,7 @@ in
   claude-start = suiteCheckWith [ pkgs.python3 ] "claude-start";
   # One block of cases runs lib/codex_threads.py against its stand-in server.
   claude-sessions = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "claude-sessions";
-  claude-wake-parked = suiteCheckWith [ pkgs.jq pkgs.gawk ] "claude-wake-parked";
+  claude-wake-parked = suiteCheckWith [ pkgs.jq pkgs.gawk pkgs.python3 ] "claude-wake-parked";
   codex-threads = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "codex-threads";
   herdr-host = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "herdr-host";
   herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";

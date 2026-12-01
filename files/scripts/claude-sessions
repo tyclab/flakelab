@@ -220,7 +220,8 @@ Usage: flakelab sessions [--start <tool> [dir] [--detach] [-- args...]]
   --compact <id>    compact an idle Codex session
   --release <id>    resume a restored Codex session held in its Herdr terminal
                     or tmux window (an active goal or queued input would
-                    otherwise go on by itself)
+                    otherwise go on by itself); for a restored Claude session,
+                    let claude-wake-parked wake it again
 
 With the herdr backend, windows are kept Herdr terminals: a lead is a tab in
 the Agents space, a worker started by an agent goes under that agent's
@@ -1142,6 +1143,18 @@ resume_command() {
   fi
 }
 
+# A restored Claude's terminal records when it came back: claude-wake-parked leaves
+# that session alone until a prompt reached it afterwards, or --release (q-resume).
+mark_restored() {
+  local now
+  now="$(date +%s)"
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    herdr_host label "$1" "flakelab.restored=${now}" >/dev/null 2>&1
+  else
+    tmux set-option -w -t "$1" @flakelab_restored "$now" >/dev/null 2>&1
+  fi
+}
+
 resume_window() {
   local tool="$1" name="$2" dir="$3" sid="$4" group="$5" profile="$6" model="${7:-}" effort="${8:-}" cmd wid mark
   local -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=() provider_keys=()
@@ -1152,6 +1165,7 @@ resume_window() {
     print -ru2 -- "Error: window ${wid} resumed ${sid}, but tmux could not record its id"
     return 1
   fi
+  [[ "$tool" == claude ]] && mark_restored "$wid"
   print -r -- "$wid"
 }
 
@@ -1184,6 +1198,7 @@ herdr_recover() {
       sid=""; break
     done
     if [[ -n "$sid" ]] && resume_command "$tool" "$sid" "" ""; then
+      [[ "$tool" == claude ]] && mark_restored "$HC_TERMINAL_ID"
       export PATH  # the window's PATH: the wrapper's, as for a new window
       exec "${commands[zsh]:-zsh}" -c "$cmd"
     fi
@@ -1775,6 +1790,18 @@ session_message() {
       [[ "$WINDOW_HOST" == herdr && -n "$wid" ]] || { print -ru2 -- "Error: messages to Claude need its Herdr terminal (herdr backend); nothing was sent"; return 1 }
       print -rn -- "$text" | herdr_host send "$wid" ;;
     compact:claude) print -ru2 -- "Error: --compact is for Codex; Claude compacts on its own"; return 1 ;;
+    release:claude)
+      # A restored Claude waits for nothing itself; claude-wake-parked leaves it alone while
+      # its terminal carries the restore's time. Released, the wake policy applies again.
+      [[ -n "$wid" ]] || { print -ru2 -- "Error: no window holds ${sid}"; return 1 }
+      if [[ "$WINDOW_HOST" == herdr ]]; then
+        [[ -n "$(herdr_host get "$wid" | jq -r '.labels["flakelab.restored"] // empty')" ]] || { print -ru2 -- "Error: ${sid} is not held in ${wid}; nothing was changed"; return 1 }
+        herdr_host label "$wid" "flakelab.restored=" >/dev/null || return 1
+      else
+        [[ -n "$(tmux show-options -w -v -t "$wid" @flakelab_restored 2>/dev/null)" ]] || { print -ru2 -- "Error: ${sid} is not held in ${wid}; nothing was changed"; return 1 }
+        tmux set-option -uw -t "$wid" @flakelab_restored || return 1
+      fi
+      print -r -- "released ${sid} in ${wid}" ;;
     release:*)
       [[ -n "$wid" ]] || { print -ru2 -- "Error: no window holds ${sid}"; return 1 }
       # The hold reports itself: Herdr's agent status, or the pane title in tmux.

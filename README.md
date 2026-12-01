@@ -730,7 +730,10 @@ fable --slot N`; a box without a Fable login runs as before. The waker that
 tells parked sessions to go on after a tick (`claude-wake-parked`) follows
 the store reported for the pane’s Claude process. It uses the shared or Fable
 login’s reported room. Dedicated stores, private profiles and processes it
-cannot identify stay on Claude’s native recovery schedule. `flakelab
+cannot identify stay on Claude’s native recovery schedule. A session a restore
+brought back (`flakelab sessions --open`, TycSnap, Herdr recovery) is not told
+to go on until a prompt reached it after the restore or `flakelab sessions
+--release <id>` names it: its terminal records when it came back. `flakelab
 backup` carries the Fable logins (`credentials-fable/`) but not the Fable
 store, whose live login belongs to the running sessions, and `flakelab doctor`
 checks their modes. The rest is in tycswap's README.

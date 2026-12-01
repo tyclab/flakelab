@@ -282,7 +282,7 @@ case "$1" in
   -V|has-session|set-hook|select-window|list-panes|list-sessions) exit 0;;
   new-window) echo '@7';;
   new-session) exit 0;;
-  set-option) printf '%s\\n' "$6" > "$HOME/window-mark";;
+  set-option) if [ "$5" = @flakelab_session ]; then printf '%s\\n' "$6" > "$HOME/window-mark"; fi;;
   show-options) cat "$HOME/window-mark";;
   attach-session) printf '%s\\n' "$3" > "$HOME/attached";;
   display-message)
@@ -309,6 +309,8 @@ esac
         self.assertEqual(sum(line.startswith("attach-session ") for line in log), 2)
         self.assertFalse((self.home / "claude-args").exists())
         self.assertEqual((self.home / "window-mark").read_text().strip(), "claude:" + SID)
+        # q-resume: the restored Claude window records when it came back, for claude-wake-parked.
+        self.assertRegex((self.home / "tmux-log").read_text(), r"set-option -w -t @7 @flakelab_restored [0-9]+\n")
         self.boot.write_text("bbbbbbbbbbbb")
         self.state("enter", pid="20")
         self.cli("--restore-tab", pid="20")

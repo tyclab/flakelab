@@ -1,5 +1,6 @@
 """Native Claude task inputs and turn completion for flakelab sessions."""
 
+from datetime import datetime
 import json
 import os
 import re
@@ -66,6 +67,54 @@ def last_turn(path):
                         return "idle"
                     return "working"
     return "working" if compact_output else "starting"
+
+
+def _backwards(path):
+    """The transcript's events, newest first, without loading it whole."""
+    with path.open("rb") as stream:
+        offset = stream.seek(0, 2)
+        partial = b""
+        while offset:
+            size = min(offset, 65536)
+            offset -= size
+            stream.seek(offset)
+            lines = (stream.read(size) + partial).split(b"\n")
+            partial = lines.pop(0) if offset else b""
+            for line in reversed(lines):
+                try:
+                    event = json.loads(line) if line.strip() else None
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    yield event
+
+
+def _prompt(event):
+    """A message a person typed or another session sent (Claude 2.1.332 names its origin);
+    not Claude's own task notices, tool results or local commands."""
+    if event.get("type") != "user":
+        return False
+    origin = event.get("origin")
+    if isinstance(origin, dict):
+        return origin.get("kind") in ("human", "peer")
+    content = event.get("message", {}).get("content") if isinstance(event.get("message"), dict) else None
+    text = isinstance(content, str) or (isinstance(content, list) and bool(content) and all(
+        isinstance(block, dict) and block.get("type") == "text" for block in content))
+    return text and not event.get("isMeta") and event.get("rowSource") is None and "toolUseResult" not in event
+
+
+def prompted(path, since):
+    """Whether a prompt reached the session after since (epoch seconds)."""
+    for event in _backwards(path):
+        try:
+            when = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, AttributeError, TypeError, ValueError):
+            continue
+        if when <= since:
+            return False
+        if _prompt(event):
+            return True
+    return False
 
 
 # Pass provider inputs from this client only. Cloud credentials can have a
@@ -158,6 +207,8 @@ def new_window(keys, args):
 if __name__ == "__main__":
     if sys.argv[1] == "turn":
         print(last_turn(Path(sys.argv[2])))
+    elif sys.argv[1] == "prompted":
+        sys.exit(0 if prompted(Path(sys.argv[2]), float(sys.argv[3])) else 1)
     elif sys.argv[1] == "resume":
         resume(Path(sys.argv[2]), *sys.argv[3:])
     elif sys.argv[1] == "keys":

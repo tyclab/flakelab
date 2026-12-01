@@ -376,6 +376,44 @@ rm -rf "$FLAKELAB_WAKE_STATE"
 run
 check "Herdr does not wake while its store lacks room" "$(<"$HERDR_LOG")" ""
 
+print -r -- "a session a restore brought back waits for a person or a lead (q-resume)"
+export HOME="${BASE}/home"
+RID="10000000-0000-4000-8000-0000000000aa" HRESTORED=t9
+RESTORED=$(( $(date +%s) - 60 ))
+TRANSCRIPT="${HOME}/.claude/projects/p/${RID}.jsonl"
+mkdir -p "${HOME}/.claude/sessions" "${TRANSCRIPT:h}"
+proc 1500 "$CV" "" "PATH=/bin"
+proc 1600 "$CV" "" "PATH=/bin"
+print -r -- "{\"pid\":1500,\"sessionId\":\"${RID}\"}" > "${HOME}/.claude/sessions/1500.json"
+prompt() { # when (epoch seconds), origin kind: the transcript line Claude 2.1.332 writes
+  print -r -- "{\"type\":\"user\",\"timestamp\":\"$(date -u -d "@$1" +%Y-%m-%dT%H:%M:%S.000Z)\",\"origin\":{\"kind\":\"$2\"},\"message\":{\"role\":\"user\",\"content\":\"go on\"}}" >> "$TRANSCRIPT"
+}
+prompt $(( RESTORED - 3600 )) human
+screen 15 "❯ " "${PARKED[@]}"
+screen 16 "❯ " "${PARKED[@]}"
+screen 17 "❯ " "${PARKED[@]}"
+screen "h$HRESTORED" "❯ " "${PARKED[@]}"
+# %15 and t9 were restored, %16 too but its session cannot be found, %17 never was.
+print -rl -- "%15 0 claude 1500 ${RESTORED}" "%16 0 claude 1600 ${RESTORED}" "%17 0 claude 1100 " > "${PANES}/list"
+print -r -- "h$HRESTORED 0 claude 1500 ${RESTORED}" > "${PANES}/herdr-list"
+status2 4 88 100 on 3 10 20 30
+rm -rf "$FLAKELAB_WAKE_STATE"; : > "$TMUX_LOG"; : > "$HERDR_LOG"
+run
+excludes "a restored tmux pane parked on its limit is not told to go on" "$SENT" "-t %15 "
+excludes "nor a restored Herdr terminal" "$(<"$HERDR_LOG")" "send $HRESTORED "
+contains "and it says why" "$OUT" "held %15: a restore brought it back"
+excludes "a restored session whose transcript cannot be found waits as well" "$SENT" "-t %16 "
+contains "a parked session no restore brought back keeps today's policy" "$SENT" "send-keys -t %17 Enter"
+prompt $(( RESTORED + 10 )) task-notification
+: > "$TMUX_LOG"; run
+excludes "Claude's own task notice after the restore says nothing to go on" "$SENT" "-t %15 "
+prompt $(( RESTORED + 30 )) human
+: > "$TMUX_LOG"; : > "$HERDR_LOG"; run
+contains "a prompt after the restore releases it to the wake policy" "$SENT" "send-keys -t %15 Enter"
+contains "in Herdr too" "$(<"$HERDR_LOG")" "send $HRESTORED --if idle"
+check "the transcript check itself: a peer's message counts" "$(print -r -- '{"type":"user","timestamp":"2099-01-01T00:00:00Z","origin":{"kind":"peer"},"message":{"content":"x"}}' > "${BASE}/peer.jsonl"; python3 "${SCRIPT_DIR}/lib/claude_lane.py" prompted "${BASE}/peer.jsonl" 0; print $?)" "0"
+check "a tool result does not" "$(print -r -- '{"type":"user","timestamp":"2099-01-01T00:00:00Z","toolUseResult":{},"message":{"content":[{"type":"tool_result"}]}}' > "${BASE}/tool.jsonl"; python3 "${SCRIPT_DIR}/lib/claude_lane.py" prompted "${BASE}/tool.jsonl" 0; print $?)" "1"
+
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"
 (( FAIL == 0 ))

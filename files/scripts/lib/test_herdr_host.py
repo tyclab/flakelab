@@ -455,7 +455,9 @@ class ListingTest(Case):
         self.core.add(status={"app": "codex"}, pid=4646)
         self.core.add(status={"app": "claude-code"}, pid=None)
         self.core.add(status={"app": "claude-code"}, pid=4747, state="finished")
-        self.assertEqual(self.host("claude-panes").stdout, "ht1 0 claude 4545\n")
+        self.core.add(status={"app": "claude-code"}, pid=4848, labels={"flakelab.restored": "1764600000"})
+        self.core.add(status={"app": "claude-code"}, pid=4949, labels={"flakelab.restored": "not a time"})
+        self.assertEqual(self.host("claude-panes").stdout, "ht1 0 claude 4545\nht5 0 claude 4848 1764600000\nht6 0 claude 4949\n")
 
 
 class KillTest(Case):
@@ -624,6 +626,26 @@ class SessionsTest(Case):
         self.assertEqual((proc.returncode, run["argv"][2].endswith(f"--resume {SID_A} --model claude-fable-5-2 --effort xhigh"),
                           run["labels"].get("flakelab.model"), run["labels"].get("flakelab.effort")),
                          (0, True, "claude-fable-5-2", "xhigh"), proc.stderr)
+
+    def test_a_restored_claude_terminal_records_when_it_came_back(self):
+        # q-resume: claude-wake-parked leaves it alone until a prompt or --release.
+        saved = self.tmp / "saved.txt"
+        saved.write_text(f"claude  {self.work}  {SID_A}\ncodex  {self.work}  {SID_C}\n")
+        self.assertEqual(self.sessions("--open", str(saved)).returncode, 0)
+        recovered = self.core.add(labels=claude(SID_B))
+        self.sessions("--herdr-recover", HC_TERMINAL_ID=recovered, HC_TERMINAL_SOCKET=self.core.path)
+        stamps = {info["labels"].get("flakelab.session"): info["labels"].get("flakelab.restored", "")
+                  for info in self.core.terminals.values()}
+        self.assertEqual((stamps[SID_A].isdigit(), stamps[SID_B].isdigit(), stamps[SID_C]), (True, True, ""))
+
+    def test_release_lets_the_wake_reach_a_restored_claude_again(self):
+        held = self.core.add(labels={**claude(SID_A), "flakelab.restored": "1764600000"}, status={"app": "claude-code"})
+        free = self.core.add(labels=claude(SID_B), status={"app": "claude-code"})
+        released = self.sessions("--release", SID_A)
+        refused = self.sessions("--release", SID_B)
+        self.assertEqual((released.returncode, self.core.terminals[held]["labels"]["flakelab.restored"], refused.returncode,
+                          "is not held" in refused.stderr, "flakelab.restored" in self.core.terminals[free]["labels"]),
+                         (0, "", 1, True, False), released.stderr)
 
     def test_recover_holds_a_codex_session_until_someone_releases_it(self):
         # q-resume: a restore never lets Codex go on by itself before a person or a lead says so.
