@@ -619,7 +619,10 @@ name carries the hostname and the machine id, so two boxes that share a
 hostname and a synced state root never read each other's). After a crash,
 `flakelab sessions --resume` prints — and on WSL `--open` reopens — every
 session that was open here; `flakelab sessions --recent` lists the ones closed
-in the last day.
+in the last day. Nothing a restore brings back goes on by itself: a Codex
+conversation with an active goal or queued input, or one whose quiet resume
+cannot be checked, waits as "Restore held" until someone presses Enter in it or
+a lead runs `flakelab sessions --release <id>`, in a tmux window as in Herdr.
 
 On WSL, TycSnap registers each top-level zsh pane in Windows Terminal. When
 Terminal reopens a saved layout, each recognized pane restores its directory,

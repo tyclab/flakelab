@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -644,13 +645,13 @@ class SessionsTest(Case):
         self.open_saved()
         runs = self.calls("terminal.run")
         self.assertEqual(len(runs), 1)
-        self.assertIn(f"--herdr-restore {SID_C}", runs[0]["argv"][2])
+        self.assertIn(f"tycsnap-codex.py --restore {SID_C}", runs[0]["argv"][2])
         self.assertEqual((runs[0]["labels"]["flakelab.session"], runs[0]["labels"].get("herdr.space")), (SID_C, "flakelab-agents"))
 
     def test_open_restores_the_rollouts_model_and_effort(self):
         self.rollout(SID_C, ("gpt-new", "xhigh"))
         self.open_saved()
-        self.assertIn(f"--herdr-restore {SID_C} --model gpt-new -c", self.calls("terminal.run")[0]["argv"][2])
+        self.assertIn(f"--restore {SID_C} --model gpt-new -c", self.calls("terminal.run")[0]["argv"][2])
 
     def test_open_skips_a_session_a_live_terminal_holds(self):
         proc = self.open_saved()
@@ -872,6 +873,28 @@ class LegacyTmuxTest(Case):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual((lane in self.core.terminals, self.lane in self.tmux("list-windows", "-a", "-F", "#{window_id}").splitlines()),
                          (False, True))
+
+    def wait_for(self, predicate, what):
+        for _ in range(100):
+            if predicate():
+                return
+            time.sleep(0.1)
+        self.fail(what)
+
+    def test_a_tmux_restore_holds_until_release_presses_enter(self):
+        # q-resume on the tmux backend: the real hold, with no Codex server to vouch for a quiet resume.
+        held = self.tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "agents",
+                         f"exec python3 {LIB}/tycsnap-codex.py --restore {SID_D}")
+        self.tmux("set-option", "-w", "-t", held, "@flakelab_session", SID_D)
+        title = lambda: self.tmux("display-message", "-p", "-t", held, "#{pane_title}")
+        screen = lambda: self.tmux("capture-pane", "-p", "-J", "-t", held)
+        self.wait_for(lambda: title() == "flakelab: restore held", "the hold never showed")
+        self.assertEqual(("Restored, not resumed" in screen(), f"resume {SID_D}" in screen()), (True, False))
+        refused = self.sessions("--release", SID_C, FLAKELAB_SESSIONS_BACKEND="tmux")
+        released = self.sessions("--release", SID_D, FLAKELAB_SESSIONS_BACKEND="tmux")
+        self.assertEqual((refused.returncode, "is not held" in refused.stderr, released.returncode), (1, True, 0), released.stderr)
+        # The client stand-in prints its arguments: the same conversation resumes, once released.
+        self.wait_for(lambda: f"resume {SID_D}" in screen(), "Enter did not resume it")
 
     def test_an_unknown_target_is_still_a_usage_error(self):
         proc = self.sessions("--close", "@999")

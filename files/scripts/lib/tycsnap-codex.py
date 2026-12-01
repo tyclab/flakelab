@@ -327,24 +327,44 @@ def status(text):
     print("\x1b]7501;" + text + "\x1b\\", end="", flush=True)
 
 
-def herdr_restore(sid, extra):
+# While a restore is held, the terminal's title (tmux: the pane's) says so; --release reads it.
+HELD_TITLE = "flakelab: restore held"
+
+
+def title(text):
+    print("\x1b]2;" + text + "\x1b\\", end="", flush=True)
+
+
+def hold(sid, args):
     """A restored conversation that Codex would continue by itself (an active goal, queued
-    input) waits for a person or a lead: Enter here, or flakelab sessions --release."""
-    args = ["resume", sid, *extra]
+    input) waits for a person or a lead: Enter here, or flakelab sessions --release. So does
+    one whose quiet resume cannot be checked. Returns its launch: (transport, shared argv)."""
     transport = local_launch(args)
     shared = transport and transport != "observe" and shared_launch(args, launch_directory(args), transport)
     check = codex_threads.admission(type("Args", (), {"id": sid})())
     if check["held"]:
-        note = (f"Restored, not resumed: Codex {sid} has {check['reason']}, which it would continue by itself. "
-                f"Press Enter here or run: flakelab sessions --release {sid}")
+        if check["reason"].startswith("a quiet resume could not be verified"):
+            why = f"Codex {sid} may continue by itself: {check['reason']}"
+        else:
+            why = f"Codex {sid} has {check['reason']}, which it would continue by itself"
+        note = f"Restored, not resumed: {why}. Press Enter here or run: flakelab sessions --release {sid}"
         encode = lambda value: base64.b64encode(value.encode()).decode()
         status("state=blocked:kind=question:app=flakelab:title=" + encode("Restore held") + ":msg=" + encode(note))
+        title(HELD_TITLE)
         print(note, flush=True)
         try:
             input()
         except EOFError:
             sys.exit(1)
+        title("")
         status("state=clear")
+    return transport, shared
+
+
+def restore(sid, extra):
+    """Resume a restored conversation once its hold, if any, is released (Herdr and tmux)."""
+    args = ["resume", sid, *extra]
+    transport, shared = hold(sid, args)
     os.execvp("codex", shared or ["codex", "-c", TITLE, *args] if transport else ["codex", *args])
 
 
@@ -354,8 +374,12 @@ def main():
         sys.exit(0 if local_launch(sys.argv[2:]) else 1)
     if sys.argv[1:2] == ["--herdr"]:
         herdr(sys.argv[2:])
-    if sys.argv[1:2] == ["--herdr-restore"] and len(sys.argv) > 2:
-        herdr_restore(sys.argv[2], sys.argv[3:])
+    if sys.argv[1:2] == ["--restore"] and len(sys.argv) > 2:
+        restore(sys.argv[2], sys.argv[3:])
+    if sys.argv[1:2] == ["--hold"] and len(sys.argv) == 3:
+        # A Windows Terminal pane's own restore: the hold alone, then its usual launch.
+        hold(sys.argv[2], ["resume", sys.argv[2]])
+        sys.exit(0)
     snapshot = sys.argv[1:5]
     args = sys.argv[5:]
     native = ["codex", *args]

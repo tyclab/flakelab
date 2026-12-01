@@ -297,7 +297,10 @@ contains "a restored Claude window resumes on the model and effort it last repor
 check "--open with tmux exits 0" "${RC}" "0"
 check "--open with tmux opens a window per session" "$(grep -c '^new-window' "${TMUX_LOG}")" "3"
 check "--open records each native session on its restored window" "$(grep -c '^set-option .*@flakelab_session' "${TMUX_LOG}")/$(grep -cE "^set-option -w -t @[0-9]+ @flakelab_session claude:${SID_A}\$" "${TMUX_LOG}")" "3/1"
-OPEN_WID="$(awk -F"$US" -v sid="$SID_X" '$2 == "codex resume " sid {print $1}' "${TMUX_CREATED}")"
+# q-resume: a restored Codex runs through the hold that waits when Codex would go on by itself.
+OPEN_WID="$(awk -F"$US" -v cmd="exec python3 ${(q)SCRIPT_DIR}/lib/tycsnap-codex.py --restore ${SID_X}" '$2 == cmd {print $1}' "${TMUX_CREATED}")"
+contains "a restored Codex window resumes through the restore hold, as on Herdr" "$(<"${TMUX_LOG}")" "-c ${BASE}/codex proj exec python3 ${(q)SCRIPT_DIR}/lib/tycsnap-codex.py --restore ${SID_X}"
+excludes "and never with a bare codex resume" "$(<"${TMUX_LOG}")" "codex resume ${SID_X}"
 check "--open marks the actual created Codex window" "$(PATH="${TMUXBIN}:${PATH}" tmux show-options -w -v -t "$OPEN_WID" @flakelab_session)" "$SID_X"
 PATH="${TMUXBIN}:${PATH}" tmux set-option -w -t @999 @flakelab_session "$SID_X" >/dev/null 2>&1
 check "the recovery stand-in refuses a mark on a nonexistent window" "$?" 1
@@ -369,7 +372,7 @@ unset TMUX_SESSIONS
 : > "${WT_LOG}"; : > "${TMUX_LOG}"
 FAKE_PGREP_ONLY=500 run_tmux --open
 check "--open resumes the stopped sessions" "$(grep -c '^new-window' "${TMUX_LOG}")" "2"
-excludes "but not the running codex session" "$(<"${TMUX_LOG}")" "codex resume"
+excludes "but not the running codex session" "$(<"${TMUX_LOG}")" "tycsnap-codex.py --restore"
 check "which gets a view on its window instead" "$(wt_rows | grep -c 'agents-5-')" "1"
 contains "--open counts new and reattached tabs alike" "${ERR}" "opened 3 tab(s)"
 unset FAKE_TMUX_HAS WSL_DISTRO_NAME
@@ -1362,6 +1365,17 @@ check "stdout is the command that reopens it" "${OUT}" "cd ${(q)WORK} && codex r
 fresh; windows
 run_lane --close argv
 check "a start command tmux reports without quotes is a lane as well" "${RC}/$(kills)" "0/kill-window -t @15 "
+
+# --open and TycSnap restore Codex through the hold of tycsnap-codex.py (q-resume).
+RESTORED="exec python3 ${(q)SCRIPT_DIR}/lib/tycsnap-codex.py --restore ${SID_L}"
+fresh; print -r -- "@20${US}restored${US}${SID_L}${US}1${US}\"${RESTORED}\"" > "${TMUX_WINDOWS}"
+run_lane --close restored
+check "a window restored through the hold closes as a lane" "${RC}/$(kills)" "0/kill-window -t @20 "
+check "guarded by exactly the start command it was judged on" "$(grep -cF "#{==:#{@flakelab_session},${SID_L}},#{==:#{pane_start_command},\"${RESTORED}\"}}}} kill-window -t @20" "${TMUX_LOG}")" "1"
+fresh; print -r -- "@21${US}elsewhere${US}${SID_L}${US}1${US}\"exec python3 /tmp/elsewhere/lib/tycsnap-codex.py --restore ${SID_L}\"" > "${TMUX_WINDOWS}"
+run_lane --close elsewhere
+check "a hold run from another place is no window flakelab started" "${RC}/$(kills)" "1/"
+contains "and says so" "${ERR}" "was not started by flakelab on session ${SID_L}"
 
 fresh; windows
 HELPER_BUSY="${SID_L}" run_lane --close lane-a

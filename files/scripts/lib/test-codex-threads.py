@@ -656,10 +656,11 @@ class MessageTest(Case):
         self.assertIn("could not be verified", out["reason"])
 
 
-class HerdrRestoreTest(Case):
-    """tycsnap-codex.py --herdr-restore: a restore Codex would continue by itself waits."""
+class RestoreTest(Case):
+    """tycsnap-codex.py --restore (a Herdr terminal or tmux window) and --hold (a Windows Terminal
+    pane): a restore Codex would continue by itself waits for Enter or --release."""
 
-    def restore(self, stdin):
+    def run_mode(self, *args, stdin=b""):
         stubs = self.root / "bin"
         stubs.mkdir(exist_ok=True)
         log = self.root / "codex.log"
@@ -668,9 +669,12 @@ class HerdrRestoreTest(Case):
         stub.write_text(f'#!/bin/sh\n[ "$1" = features ] && exit 1\nprintf "%s\\n" "$*" >> {log}\n')
         stub.chmod(0o755)
         env = {**os.environ, "CODEX_HOME": str(self.home), "PATH": f"{stubs}:{os.environ['PATH']}"}
-        done = subprocess.run([sys.executable, str(HERE / "tycsnap-codex.py"), "--herdr-restore", T1, "--model", "m1"],
+        done = subprocess.run([sys.executable, str(HERE / "tycsnap-codex.py"), *args],
                               input=stdin, capture_output=True, timeout=30, env=env)
         return done, (log.read_text() if log.exists() else "")
+
+    def restore(self, stdin):
+        return self.run_mode("--restore", T1, "--model", "m1", stdin=stdin)
 
     def test_a_quiet_conversation_resumes_at_once(self):
         self.fake.add_thread(T1, state="unloaded")
@@ -685,11 +689,25 @@ class HerdrRestoreTest(Case):
         done, log = self.restore(b"")
         self.assertEqual((done.returncode, log), (1, ""), "no Enter: nothing resumes")
         self.assertIn(b"\x1b]7501;state=blocked:kind=question:app=flakelab:", done.stdout)
+        # tmux shows the hold as the pane's title, which --release reads.
+        self.assertIn(b"\x1b]2;flakelab: restore held\x1b\\", done.stdout)
         self.assertIn(f"flakelab sessions --release {T1}".encode(), done.stdout)
         done, log = self.restore(b"\n")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(b"\x1b]7501;state=clear", done.stdout)
+        self.assertIn(b"\x1b]2;\x1b\\", done.stdout)
         self.assertIn(f"resume {T1} --model m1", log)
+
+    def test_the_hold_alone_resumes_nothing_itself(self):
+        # A Windows Terminal pane's restore: --hold returns, and the pane's own launch follows.
+        self.fake.add_thread(T1, state="unloaded")
+        self.fake.queues = {T1: ["q1"]}
+        held, _ = self.run_mode("--hold", T1)
+        released, log = self.run_mode("--hold", T1, stdin=b"\n")
+        self.fake.queues = {}
+        quiet, _ = self.run_mode("--hold", T1)
+        self.assertEqual((held.returncode, released.returncode, quiet.returncode, quiet.stdout, log), (1, 0, 0, b"", ""))
+        self.assertIn(b"1 queued message", held.stdout)
 
 
 class CloseTest(Case):

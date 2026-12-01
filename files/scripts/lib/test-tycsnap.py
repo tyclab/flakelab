@@ -164,8 +164,9 @@ class Tabs(unittest.TestCase):
         fd = self.proc / pid / "fd"
         (fd / str(3 + len(list(fd.iterdir())))).symlink_to(transcript)
 
-    def cli(self, *args, pane=A, pid="10", env=None):
-        run = subprocess.run([CMD, *args], cwd=self.cwd, capture_output=True, text=True,
+    def cli(self, *args, pane=A, pid="10", env=None, stdin=""):
+        # stdin is never the terminal running the suite: a restore hold would read it.
+        run = subprocess.run([CMD, *args], cwd=self.cwd, capture_output=True, text=True, input=stdin,
                              env=dict(self.env, WT_SESSION=pane, FLAKELAB_TYCSNAP_OWNER=pid, **(env or {})))
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout
@@ -445,7 +446,8 @@ esac
                 self.cli("--tab-state", "update", self.cwd, pane=pane, pid=pid)
                 self.assertTrue(self.panes()[A]["pending"])
                 self.stub(tool, 'printf "%s\\n" "$@" > "$HOME/claude-args"')
-            self.cli("--restore-tab", pane=pane, pid=pid)
+            # No Codex server here: a quiet resume cannot be checked, so the restore waits for Enter.
+            self.cli("--restore-tab", pane=pane, pid=pid, stdin="\n" if tool == "codex" else "")
             self.assertNotIn("pending", self.panes()[pane])
             self.assertEqual((self.home / f"{tool}-args").read_text().splitlines(), [command, sid])
 
@@ -483,7 +485,14 @@ esac
         self.cli("--open", str(saved))
         token = (self.home / "wt-args").read_text().splitlines()[10].split("=", 1)[1]
         self.state("enter", env={"FLAKELAB_TYCSNAP_SOURCE": token})
-        self.cli("--restore-tab")
+        # q-resume: a restore Codex might continue by itself waits; Enter in the pane releases it.
+        held = subprocess.run([CMD, "--restore-tab"], cwd=self.cwd, capture_output=True, text=True, input="",
+                              env=dict(self.env, WT_SESSION=A, FLAKELAB_TYCSNAP_OWNER="10"))
+        self.assertEqual((held.returncode, "Restored, not resumed" in held.stdout,
+                          "resume" in (self.home / "codex-args").read_text()), (1, True, False))
+        self.state("enter", env={"FLAKELAB_TYCSNAP_SOURCE": token})
+        released = self.cli("--restore-tab", stdin="\n")
+        self.assertIn("Restored, not resumed", released)
         self.assertEqual((self.home / "codex-args").read_text().splitlines(), ["resume", SID])
 
     def test_ambiguous_native_rollouts_clear_a_previously_known_codex_thread(self):

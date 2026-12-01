@@ -219,8 +219,8 @@ Usage: flakelab sessions [--start <tool> [dir] [--detach] [-- args...]]
                     never answers a dialog
   --compact <id>    compact an idle Codex session
   --release <id>    resume a restored Codex session held in its Herdr terminal
-                    (an active goal or queued input would otherwise go on by
-                    itself)
+                    or tmux window (an active goal or queued input would
+                    otherwise go on by itself)
 
 With the herdr backend, windows are kept Herdr terminals: a lead is a tab in
 the Agents space, a worker started by an agent goes under that agent's
@@ -955,7 +955,7 @@ herdr_view() {
     exec python3 "${SCRIPT_DIR}/lib/tycsnap-codex.py" "$(save_dir)" "$BOX" "$boot" "$AUTOSAVE_KEEP" "$@"
   fi
   if [[ "$tool" == codex ]]; then
-    cmd="$(codex_herdr_command "$@")"
+    cmd="$(codex_wrapped_command "$@")"
     [[ -z "${CODEX_HOME:-}" ]] || WINDOW_ENV=(-e "CODEX_HOME=${CODEX_HOME}")
   else
     claude_window_environment || return $?
@@ -1133,10 +1133,11 @@ resume_command() {
     [[ -n "$model" ]] && selection+=(--model "$model")
     [[ -n "$effort" ]] && selection+=(-c "model_reasoning_effort=\"${effort}\"")
     # Restored, it waits for a person or lead when Codex would go on by itself.
-    cmd="$(codex_herdr_command --herdr-restore "$sid" "${selection[@]}")"
+    cmd="$(codex_wrapped_command --restore "$sid" "${selection[@]}")"
     [[ -z "${CODEX_HOME:-}" ]] || WINDOW_ENV=(-e "CODEX_HOME=${CODEX_HOME}")
   else
-    cmd="${(j: :)${(@q)RESUME_ARGS}}"
+    # The same hold in a tmux window (lane_started knows this command).
+    cmd="$(codex_wrapped_command --restore "$sid")"
     [[ -z "${CODEX_HOME:-}" ]] || WINDOW_ENV=(-e "CODEX_HOME=${CODEX_HOME}")
   fi
 }
@@ -1445,11 +1446,13 @@ start_claude_lane() {
   $START_DETACH || [[ ! -t 0 || ! -t 1 ]] || attach_window "$wid"
 }
 
-# Codex in a Herdr terminal: tycsnap-codex.py picks Codex's shared server and
-# its thread-id title, which Herdr keeps as the terminal's title.
-codex_herdr_command() {
+# Codex through tycsnap-codex.py. --herdr: in a Herdr terminal, on Codex's
+# shared server with its thread-id title, which Herdr keeps as the terminal's
+# title. --restore: a restored conversation on either host, held first when
+# Codex would go on by itself.
+codex_wrapped_command() {
   local -a command=(python3 "${SCRIPT_DIR}/lib/tycsnap-codex.py")
-  [[ "${1:-}" == --herdr-restore ]] || command+=(--herdr)
+  [[ "${1:-}" == --restore ]] || command+=(--herdr)
   command+=("$@")
   print -r -- "exec ${(j: :)${(@q)command}}"
 }
@@ -1463,7 +1466,7 @@ lane_command() {
   if [[ "$WINDOW_HOST" != herdr ]]; then tool_command codex resume "$sid"; return; fi
   [[ -n "$model" ]] && args+=(--model "$model")
   [[ -n "$effort" ]] && args+=(-c "model_reasoning_effort=\"${effort}\"")
-  codex_herdr_command "${args[@]}"
+  codex_wrapped_command "${args[@]}"
 }
 
 start_lane() {
@@ -1757,6 +1760,7 @@ session_lifecycle() {
 session_message() {
   local action="$1" sid="$2" tool wid text
   [[ "$sid" =~ '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' ]] || { print -ru2 -- "Error: --${action} needs a native session id"; return 2 }
+  legacy_window "$sid"
   tool="$(session_tool "$sid")"
   if [[ "$action" == (send|steer) ]]; then
     if [[ -n "$LANE_PROMPT_FILE" ]]; then text="$(<"$LANE_PROMPT_FILE")" || return 2; else text="$LANE_PROMPT"; fi
@@ -1772,9 +1776,16 @@ session_message() {
       print -rn -- "$text" | herdr_host send "$wid" ;;
     compact:claude) print -ru2 -- "Error: --compact is for Codex; Claude compacts on its own"; return 1 ;;
     release:*)
-      [[ "$WINDOW_HOST" == herdr && -n "$wid" ]] || { print -ru2 -- "Error: no Herdr terminal holds ${sid}"; return 1 }
-      [[ "$(herdr_host get "$wid" | jq -r '.status.app // empty')" == flakelab ]] || { print -ru2 -- "Error: ${sid} is not held in ${wid}; nothing was sent"; return 1 }
-      herdr_host keys "$wid" enter && print -r -- "released ${sid} in ${wid}" ;;
+      [[ -n "$wid" ]] || { print -ru2 -- "Error: no window holds ${sid}"; return 1 }
+      # The hold reports itself: Herdr's agent status, or the pane title in tmux.
+      if [[ "$WINDOW_HOST" == herdr ]]; then
+        [[ "$(herdr_host get "$wid" | jq -r '.status.app // empty')" == flakelab ]] || { print -ru2 -- "Error: ${sid} is not held in ${wid}; nothing was sent"; return 1 }
+        herdr_host keys "$wid" enter || return 1
+      else
+        [[ "$(tmux display-message -p -t "$wid" '#{pane_title}' 2>/dev/null)" == "flakelab: restore held" ]] || { print -ru2 -- "Error: ${sid} is not held in ${wid}; nothing was sent"; return 1 }
+        tmux send-keys -t "$wid" Enter || return 1
+      fi
+      print -r -- "released ${sid} in ${wid}" ;;
   esac
 }
 
@@ -1823,6 +1834,7 @@ close_targets_known() {
 # Whether a window's start command is the lane command of session sid. A Herdr
 # lane names model and effort after the id, which are free to differ.
 lane_started() {
+  setopt localoptions extendedglob
   local sid="$1" startcmd="$2" want
   if [[ "$WINDOW_HOST" == herdr ]]; then
     # A terminal flakelab started for that Codex session (its labels).
@@ -1830,7 +1842,10 @@ lane_started() {
     return $?
   fi
   want="$(tool_command codex resume "$sid")"
-  [[ "$startcmd" == "$want" || "$startcmd" == "\"${want}\"" ]]
+  [[ "$startcmd" == "$want" || "$startcmd" == "\"${want}\"" ]] && return 0
+  # A window --open or TycSnap restored: its hold, then the same conversation. A
+  # flakelab update gives the script a new store path; older windows keep theirs.
+  [[ "$startcmd" == (\"|)"exec python3 "("${(q)SCRIPT_DIR}"|/nix/store/[0-9a-z](#c32)-scripts)"/lib/tycsnap-codex.py --restore ${sid}"(\"|) ]]
 }
 
 # Remove window wid if it still is the lane of session sid. tmux decides in one step: its
@@ -1849,7 +1864,10 @@ kill_lane() {
     return $?
   fi
   want="$(tool_command codex resume "$sid")"
-  fmt="#{&&:#{==:#{session_name},${TMUX_SESSION}},#{&&:#{==:#{window_panes},1},#{&&:#{==:#{@flakelab_session},${sid}},#{||:#{==:#{pane_start_command},${want}},#{==:#{pane_start_command},\"${want}\"}}}}}"
+  local same="#{||:#{==:#{pane_start_command},${want}},#{==:#{pane_start_command},\"${want}\"}}"
+  # A restored window: exactly the start command judged (lane_started) a moment ago.
+  [[ -n "${3:-}" && "$3" != "$want" && "$3" != "\"${want}\"" ]] && same="#{==:#{pane_start_command},${3}}"
+  fmt="#{&&:#{==:#{session_name},${TMUX_SESSION}},#{&&:#{==:#{window_panes},1},#{&&:#{==:#{@flakelab_session},${sid}},${same}}}}"
   lane_in_time || return 1
   tmux if-shell -F -t "${TMUX_SESSION}:${wid}" "$fmt" "kill-window -t ${wid}" >/dev/null 2>&1 || return 1
   lane_absent "$wid"
@@ -1987,7 +2005,7 @@ close_sessions() {
       elif [[ -n "$fault" ]]; then
         print -ru2 -- "not closed: window ${w} changed since it was judged: it ${fault}"
         kept+=("$w")
-      elif kill_lane "$w" "$sid"; then
+      elif kill_lane "$w" "$sid" "$startcmd"; then
         removed+=("$w")
       else
         print -ru2 -- "not closed: window ${w} could not be removed, or changed at the last moment"
@@ -2034,7 +2052,7 @@ start_session() {
   name="$(window_name "$START_TOOL" "$dir")"
   cmd="$(tool_command "$START_TOOL" "${START_ARGS[@]}")"
   if [[ "$WINDOW_HOST" == herdr ]]; then
-    [[ "$START_TOOL" == codex ]] && cmd="$(codex_herdr_command "${START_ARGS[@]}")"
+    [[ "$START_TOOL" == codex ]] && cmd="$(codex_wrapped_command "${START_ARGS[@]}")"
     HOST_TOOL="$START_TOOL"
     wid="$(new_window "$name" "$dir" "$cmd")" || { print -ru2 -- "Error: Herdr could not start the terminal"; return 1 }
     print -ru2 -- "started ${START_TOOL} in ${dir} in Herdr terminal ${wid}"
@@ -2161,6 +2179,8 @@ restore_tab_foreground() {
     wid="$(resume_window "$tool" "$(window_name "$tool" "$PWD")" "$PWD" "$sid" "$group" "$profile")" || return 1
     attach_window "$wid"
   elif [[ "$tool" == codex ]]; then
+    # A restore here holds as in a window: Enter in this pane releases it.
+    python3 "${SCRIPT_DIR}/lib/tycsnap-codex.py" --hold "$sid" || return 1
     tab_state codex "${RESUME_ARGS[@]:1}"
   else
     local model="" effort=""

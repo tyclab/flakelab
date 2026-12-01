@@ -47,7 +47,9 @@ Read for this topic; paths below are relative to the repository root unless stat
     stay there: `--close` (with `--force`/`--archive`), `--wait`, `--read` and
     `--state` act on tmux when no Herdr terminal holds the target. A restored Codex with an active goal or queued
     input waits for Enter or `--release <id>` (`tycsnap-codex.py
---herdr-restore`, `codex_threads.py admission`). Agents started outside `flakelab sessions` are never
+--restore`, `codex_threads.py admission`), on tmux as well: `--open` and
+    TycSnap restore Codex through the same hold, which shows as the pane title
+    `flakelab: restore held`. Agents started outside `flakelab sessions` are never
     adopted or messaged while they run. `--save` before a
     `wsl --shutdown` or reboot, `--resume` prints each tool's resume command
     after (`claude --resume`, `codex resume`),
