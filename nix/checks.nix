@@ -2285,6 +2285,70 @@ in
       touch $out
     '';
 
+  # The lane cleanup timer exists only with laneCleanupRoot. Its wrapper pins zsh,
+  # coreutils, findutils, git and util-linux and hands the script the root and the
+  # window. A root at or above a folder the box keeps is refused: every folder
+  # directly under it is deleted once old, idle, clean and pushed.
+  lane-cleanup-timer =
+    let
+      inherit (nixpkgs) lib;
+      base = self.nixosConfigurations.default;
+      ext = attrs: base.extendModules { modules = [ { flakelab = attrs; } ]; };
+      hmOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
+      inherit (base.config.flakelab) repoPath;
+      home = (hmOf base).home.homeDirectory;
+      root = "${home}/git/worktrees/lanes";
+      on = ext {
+        laneCleanupRoot = root;
+        laneCleanupPeriodDays = 9;
+      };
+      refused =
+        attrs:
+        lib.any (a: !a.assertion && lib.hasInfix "laneCleanupRoot" a.message) (hmOf (ext attrs)).assertions;
+      timer = (hmOf on).systemd.user.timers.flakelab-lane-cleanup;
+      service = (hmOf on).systemd.user.services.flakelab-lane-cleanup;
+      wrapper = builtins.head service.Service.ExecStart;
+    in
+    assert (hmOf on).systemd.user.timers ? flakelab-lane-cleanup;
+    assert !((hmOf base).systemd.user.timers ? flakelab-lane-cleanup);
+    assert !((hmOf base).systemd.user.services ? flakelab-lane-cleanup);
+    assert timer.Timer.OnCalendar == "daily";
+    assert timer.Timer.Persistent;
+    assert timer.Timer.RandomizedDelaySec == "1h";
+    assert service.Service.Type == "oneshot";
+    assert service.Service.Nice == 19;
+    assert service.Service.IOSchedulingClass == "idle";
+    assert service.Service.TimeoutStartSec == "30min";
+    assert service.Unit."X-RestartIfChanged" == false;
+    assert service.Service."X-RestartIfChanged" == false;
+    assert !(refused { laneCleanupRoot = root; });
+    assert lib.all refused [
+      { laneCleanupRoot = "lanes"; }
+      { laneCleanupRoot = "/"; }
+      { laneCleanupRoot = "//"; }
+      { laneCleanupRoot = home; }
+      { laneCleanupRoot = "${home}/"; }
+      { laneCleanupRoot = "${home}/git"; }
+      { laneCleanupRoot = "${home}/git/worktrees/../.."; }
+      { laneCleanupRoot = repoPath; }
+      { laneCleanupRoot = dirOf repoPath; }
+      {
+        laneCleanupRoot = "/srv";
+        stateRoot = "/srv/state";
+      }
+      {
+        laneCleanupRoot = "/srv/";
+        backupRoot = "/srv/payload";
+      }
+    ];
+    pkgs.runCommandLocal "flakelab-check-lane-cleanup-timer" { } ''
+      for pkg in zsh coreutils findutils git util-linux; do
+        grep -q -- "-$pkg-[^/:]*/bin" ${wrapper} || { echo "the wrapper's PATH lacks $pkg" >&2; exit 1; }
+      done
+      grep -q -- '-scripts/lane-cleanup --root ${root} --days 9 "\$@"$' ${wrapper}
+      touch $out
+    '';
+
   # `gh auth login` and `glab auth login` cannot write their credential helper
   # into a store link, so git-ssh.nix declares it. Read back through git, because
   # the shape is the point: the empty value has to come first or it resets the
