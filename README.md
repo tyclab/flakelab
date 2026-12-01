@@ -328,9 +328,10 @@ subfolders are disposable work areas (lanes), each holding the clones, linked
 worktrees, build output and notes of one piece of agent work. The daily
 `flakelab-lane-cleanup` timer deletes a lane once nothing in it outside its git
 directories changed for `laneCleanupPeriodDays` days (14 by default), no
-process uses it, and its git work is clean and pushed: no uncommitted or
-untracked change, no stash, a remote, every branch and detached HEAD in a
-remote-tracking ref or a tag, and no linked worktree outside the lane. A linked
+process uses it (checked again just before it is moved), and its git work is
+clean and pushed: no uncommitted or untracked change, no stash, a remote, every
+branch and detached HEAD in a remote-tracking ref (a tag goes with the lane, so
+it does not count), and no linked worktree outside the lane. A linked
 worktree of a repository elsewhere goes once it is clean, pushed and unlocked,
 and that repository forgets it. Every doubt keeps the lane.
 `journalctl --user -u flakelab-lane-cleanup` lists each lane kept with its
