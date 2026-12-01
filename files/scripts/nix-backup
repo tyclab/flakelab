@@ -1642,10 +1642,12 @@ if ! RUN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/flakelab-backup.XXXXXX")"; then
   exit 1
 fi
 export TMPDIR="${RUN_TMP}"
+# Each signal trap cleans up itself: under set -e, its `exit` from a call inside
+# a function skips the EXIT trap.
 trap 'rm -rf -- "${RUN_TMP}"' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'rm -rf -- "${RUN_TMP}"; exit 129' HUP
+trap 'rm -rf -- "${RUN_TMP}"; exit 130' INT
+trap 'rm -rf -- "${RUN_TMP}"; exit 143' TERM
 
 acquire_lock
 

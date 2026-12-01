@@ -78,6 +78,19 @@ in
     && !(builtins.any (mount: mount.where == "/tmp") config.systemd.mounts)
   ) [ "tmp-.X11\\x2dunix-X0.mount" ];
 
+  # By name: NixOS then drops systemd's packaged tmp.conf, whose /tmp age counts
+  # access time, so any scan kept old files alive.
+  environment.etc."tmpfiles.d/tmp.conf" = lib.mkIf (config.flakelab.tmpCleanupPeriodDays != null) {
+    text = ''
+      q /tmp 1777 root root cmM:${toString config.flakelab.tmpCleanupPeriodDays}d
+      q /var/tmp 1777 root root 30d
+    '';
+  };
+
+  # fstrim.service's ConditionVirtualization=!container never passes here, and WSL
+  # mounts / with discard, which reports each freed block as it is freed.
+  services.fstrim.enable = false;
+
   # WSL generates this shutdown guard with ExecStart=/bin/true, which NixOS
   # does not provide. Keep the generated ordering, mount condition and ExecStop
   # (including WSL's chosen automount root); only replace the startup command.

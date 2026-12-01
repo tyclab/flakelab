@@ -1086,6 +1086,13 @@ in
         (self.nixosConfigurations.default.extendModules {
           modules = [ { time.timeZone = "Europe/Berlin"; } ];
         }).config;
+      tmpAged =
+        system: (system.extendModules { modules = [ { flakelab.tmpCleanupPeriodDays = 7; } ]; }).config;
+      wslTmpAged = tmpAged self.nixosConfigurations.default;
+      tmpRuleElsewhere =
+        cfg:
+        builtins.any (rule: builtins.match "[^ ]+ +/tmp( .*)?" rule != null) cfg.systemd.tmpfiles.rules
+        || builtins.any (file: file ? "/tmp") (builtins.attrValues cfg.systemd.tmpfiles.settings);
       xSocketMount = "tmp-.X11\\x2dunix-X0.mount";
       wslWithTmp =
         module: (self.nixosConfigurations.default.extendModules { modules = [ module ]; }).config;
@@ -1127,6 +1134,23 @@ in
       && cfg.systemd.units.${xSocketMount}.enable
     ) separateTmp;
     assert !(vm.systemd.units ? ${xSocketMount});
+    # tmpCleanupPeriodDays unset keeps systemd's packaged tmp.conf. Set, the wsl
+    # target replaces that file by name (NixOS then drops the packaged one) and no
+    # other rule names /tmp; proxmox-vm ignores it.
+    assert !(wsl.environment.etc ? "tmpfiles.d/tmp.conf");
+    assert
+      wslTmpAged.environment.etc."tmpfiles.d/tmp.conf".text == ''
+        q /tmp 1777 root root cmM:7d
+        q /var/tmp 1777 root root 30d
+      '';
+    assert builtins.elem "tmpfiles.d/tmp.conf" wslTmpAged.system.build.etc.passthru.targets;
+    assert !(tmpRuleElsewhere wsl) && !(tmpRuleElsewhere wslTmpAged);
+    assert
+      (tmpAged self.nixosConfigurations.proxmox-vm).system.build.toplevel.drvPath
+      == vm.system.build.toplevel.drvPath;
+    # fstrim.service never passes its ConditionVirtualization=!container on wsl.
+    assert !wsl.services.fstrim.enable;
+    assert vm.services.fstrim.enable;
     assert vm.services.cloud-init.enable;
     # default_user must arrive alongside the module's own system_info defaults.
     assert vm.services.cloud-init.settings.system_info.default_user.name == vm.flakelab.username;
@@ -2167,6 +2191,35 @@ in
       echo "with both gone it prunes and succeeds"
       ${prune}
       expect "$(ls "$cache/archive-v0" 2> /dev/null)" "" "the unused entry"
+
+      echo "the build cache loses entries unused for a week and keeps its top level"
+      bc="$HOME/.buildcache"
+      mkdir -p "$bc/0a" "$bc/1b"
+      touch "$bc/0a/used"
+      touch -d '9 days ago' "$bc/0a/stale" "$bc/1b/stale" "$bc/config" "$bc/.sconsign.dblite"
+      ${prune}
+      expect "$(cd "$bc" && find . -type f | sort | tr '\n' ' ')" "./.sconsign.dblite ./0a/used ./config " "the build cache"
+
+      echo "an npx folder goes once nothing in it changed for a week and no process uses it"
+      npx="$HOME/.npm/_npx"
+      for f in old arg cwd; do
+        mkdir -p "$npx/$f/node_modules/.bin"
+        # npm unpacks a package with the mtimes its tarball carries.
+        touch -d '1985-10-26 08:15' "$npx/$f/node_modules/.bin/x" "$npx/$f/node_modules/.bin" "$npx/$f/node_modules" "$npx/$f"
+      done
+      ${prune}
+      expect "$(ls "$npx" | tr '\n' ' ')" "arg cwd old " "folders unpacked this week"
+      # `; :` keeps sh from exec'ing sleep, which would drop the argument.
+      sh -c 'sleep 60; :' "$npx/arg/node_modules/.bin/x" &
+      byArg=$!
+      (cd "$npx/cwd" && exec sleep 60) &
+      byCwd=$!
+      until tr '\0' '\n' < "/proc/$byArg/cmdline" | grep -q -F "$npx/arg/"; do sleep 0.1; done
+      until [ "$(readlink "/proc/$byCwd/cwd")" = "$npx/cwd" ]; do sleep 0.1; done
+      # A ctime cannot be set back, so the clock moves forward instead.
+      FLAKELAB_NOW=$(($(date +%s) + 8 * 86400)) ${prune}
+      kill "$byArg" "$byCwd"
+      expect "$(ls "$npx" | tr '\n' ' ')" "arg cwd " "a week on, the folders a process names or runs in"
       touch "$out"
     '';
 

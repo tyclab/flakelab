@@ -1846,6 +1846,42 @@ wait "${pid}"
 check    "the run ends with TERM's status"        "$?" "143"
 check    "its work directory is gone"             "$(ls -A "${KILL_TMP}")" ""
 
+# The scan above waits inside `if !`, where set -e is off. At a call outside any
+# condition inside a function, zsh's `exit` from the TERM trap skips the EXIT
+# trap, and each start timeout left its work directory behind (2026-11-25).
+print -r -- "a run killed at an unguarded call in a function leaves no work files behind"
+fixture killed-unguarded
+KILL_TMP="${BASE}/killed-unguarded/tmp"
+HANG="${BASE}/killed-unguarded/mkdir.pid"
+mkdir -p "${KILL_TMP}"
+REAL_MKDIR="$(whence -p mkdir)"
+# acquire_lock's `mkdir -p <backup root>` is that call.
+cat > "${BASE}/bin/mkdir" <<STUB
+#!/usr/bin/env zsh
+if [[ "\$*" == "-p \${HANG_MKDIR}" ]]; then
+  print -r -- \$\$ > "\${HANG_PID}"
+  exec sleep 60
+fi
+exec ${REAL_MKDIR} "\$@"
+STUB
+chmod +x "${BASE}/bin/mkdir"
+HANG_MKDIR="${FIX_ROOT}" HANG_PID="${HANG}" \
+  FLAKELAB_BACKUP_ROOT="${FIX_ROOT}" FLAKELAB_HOME_DIR="${FIX_HOME}" \
+  PATH="${BASE}/bin:${PATH}" TMPDIR="${KILL_TMP}" \
+  WSL_DISTRO_NAME="${RUN_WSL_NAME}" XDG_STATE_HOME="${RUN_STATE_HOME}" \
+  "${BACKUP}" --force < /dev/null > /dev/null 2>&1 &
+pid=$!
+for (( i = 0; i < 300; i++ )); do
+  [[ -s "${HANG}" ]] && break
+  sleep 0.1
+done
+rm -f "${BASE}/bin/mkdir"
+is_file  "the unguarded call was reached"         "${HANG}"
+kill -TERM "${pid}" "$(< "${HANG}")" 2> /dev/null
+wait "${pid}"
+check    "the run ends with TERM's status"        "$?" "143"
+check    "its work directory is gone"             "$(ls -A "${KILL_TMP}")" ""
+
 # gitleaks' private-key rule matches `[\s\S-]*` between the BEGIN and END
 # markers, so on a JSON line it runs straight through the `\"` that closes a
 # string and on into the next one. Replacing that span literally tears the
