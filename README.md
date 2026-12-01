@@ -373,7 +373,8 @@ the new name; the old one stays for `--restore --instance <old>`.
 
 Two options bound what a box accumulates on its disk. `pruneSchedule` (daily by
 default) runs Docker's prune and the `flakelab-prune` user timer, which deletes
-unused tool caches: Codex releases no session runs, uv and pre-commit entries,
+unused tool caches: Codex releases other than the current one that no session
+runs, uv and pre-commit entries,
 `~/.platformio` and `~/.cache/huggingface` after 30 days unwritten, PlatformIO
 build cache entries in `~/.buildcache` unused for more than 7 days, and npx
 package folders in `~/.npm/_npx` unchanged for 7 days that no running process
