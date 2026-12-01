@@ -419,23 +419,31 @@ else
 fi
 
 print -r -- "a folder another user owns keeps the lane"
-# A user namespace maps only this user, so a store folder bound into the lane
-# shows the unmapped owner: a second uid without root.
+# A second uid without root: fakeroot fakes the chown (the flake check, whose
+# CI sandbox has no user namespace), or a namespace that maps only this user
+# shows a store folder bound into the lane as the unmapped owner.
 fresh
-mkdir -p "${ROOT}/foreign/mnt"
 STORE_DIR="${$(whence -p zsh):A:h}"
-if unshare -rm true 2> /dev/null; then
+FOREIGN=1
+if whence -p fakeroot > /dev/null; then
+  OUT="$(FLAKELAB_NOW="${AT}" fakeroot -- zsh -fc 'mkdir -p "$1" && chown 65534 "$1" && shift && exec "$@"' \
+    zsh "${ROOT}/foreign/mnt" "${CMD}" --root "${ROOT}" --days 14 2> "${BASE}/err")"
+  RC=$?
+elif mkdir -p "${ROOT}/foreign/mnt" && unshare -rm true 2> /dev/null; then
   OUT="$(FLAKELAB_NOW="${AT}" unshare -rm zsh -fc 'mount --bind "$1" "$2" && shift 2 && exec "$@"' \
     zsh "${STORE_DIR}" "${ROOT}/foreign/mnt" "${CMD}" --root "${ROOT}" --days 14 2> "${BASE}/err")"
   RC=$?
+else
+  FOREIGN=0
+  print -r -- "  skip (neither fakeroot nor a user namespace: the foreign-owned case)"
+fi
+if (( FOREIGN )); then
   SUMMARY="${OUT##*$'\n'}"
   check   "the run exits 0"                     "${RC}" "0"
   present "the lane stays"                      "${ROOT}/foreign/mnt"
   has     "its reason"                          "${OUT}" "lane-cleanup: kept foreign: foreign-owned: 1 folder(s) not owned by root, the first ${ROOT}/foreign/mnt (owner "
   has     "and how to give them back"           "${OUT}" "; sudo chown -R root ${ROOT}/foreign gives them back"
   check   "the counts"                          "${SUMMARY}" "$(counts 1 0 0 0 0 1)"
-else
-  print -r -- "  skip (no user namespace: the foreign-owned case)"
 fi
 
 print -r -- "a run finishes the trash an interrupted run left"
