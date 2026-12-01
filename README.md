@@ -371,6 +371,19 @@ the gate ledger's `host` — so two boxes never overwrite one instance or answer
 for each other. The box's next `flakelab backup` starts a fresh instance under
 the new name; the old one stays for `--restore --instance <old>`.
 
+Two options bound what a box accumulates on its disk. `pruneSchedule` (daily by
+default) runs Docker's prune and the `flakelab-prune` user timer, which deletes
+unused tool caches: Codex releases no session runs, uv and pre-commit entries,
+`~/.platformio` and `~/.cache/huggingface` after 30 days unwritten, PlatformIO
+build cache entries in `~/.buildcache` unused for more than 7 days, and npx
+package folders in `~/.npm/_npx` unchanged for 7 days that no running process
+uses. On the wsl target, `tmpCleanupPeriodDays = 7;` replaces systemd's stock
+`/tmp` rule, which counts access time so that any scan keeps old files alive,
+with one that deletes each file unchanged for that many days, also inside a
+tree still in use; unset, the stock rule stays. A WSL image only grows to the
+highest usage it reached, so these keep that peak low; compacting it is in
+[`known-issues.md`](known-issues.md#the-wsl-disk-image-grows-until-the-operator-compacts-it).
+
 This repo ships **no committed secrets**; the personal values live in the
 private overlay. `profiles/example.nix` and
 `files/config/user_data.example.yaml` are neutral placeholders — replace them

@@ -260,11 +260,12 @@ This bug class has been fixed and re-introduced **14 times**. The pattern is alw
 
 The distro lives in a dynamic `ext4.vhdx` with a 1 TB virtual size. The file
 grows whenever the VM touches a part of that range it never wrote before and
-never shrinks by itself, so builds, Docker layers and scratch files inflate it
-far past the data inside: on 2026-10-25 TycbookElite's image was 165 GB for
-122 GB of files, and its 277 GB `D:` fell from 27 GiB free to 0.4 GiB in a
-week while `df` inside the VM showed 13 % used. A full host drive fails writes
-inside every session on the box.
+never shrinks by itself, so it holds the highest usage the VM ever reached, not
+today's: builds, Docker layers and scratch files inflate it far past the data
+inside. One box's image was 165 GB for 122 GB of files, and its 277 GB host
+drive fell from 27 GiB free to 0.4 GiB in a week while `df` inside the VM showed
+13 % used. A full host drive fails writes inside every session on the box, so
+watch the drive that holds the image.
 
 The image is not sparse, and `wsl --manage <distro> --set-sparse true` is not
 the fix: WSL 2.5.6 put it behind `--allow-unsafe` because sparse images
@@ -273,25 +274,54 @@ still open), WSL 3.0.2 only re-enabled it as experimental without a fix, and a
 sparse image on a drive that ran out of space came back unreadable
 ([microsoft/WSL#41837](https://github.com/microsoft/WSL/issues/41837)).
 
-What runs inside the VM, by an agent or the daily timers:
-`sudo systemctl start nix-gc.service docker-prune.service` and the
-`flakelab-prune` user timer free the Nix store, Docker and the tool caches.
-A `flakelab-prune` that ends failed says why in `journalctl --user -u flakelab-prune`:
-the process that still holds the uv cache (a long-lived `uv run`), or the folders in it
-that a process running as root left and that need `sudo chown` back.
-`docker-prune` keeps whatever is younger than a week (`until=168h`), so images
-built or pulled in the last week survive it (10 GB on 2026-10-25); with no
-container running, `docker image prune -af` takes them too. `sudo fstrim -v /`
-then marks the freed blocks so the compaction can drop them.
+**Cleanup only helps when it keeps the peak low.** Space freed after the image
+has grown stays in the file until the next compaction. WSL mounts `/` with
+`discard`, so each freed block is reported as it is freed: no `fstrim` is needed,
+and the `fstrim` timer is off on the wsl target (its
+`ConditionVirtualization=!container` never passes there). What the box frees by
+itself on its daily timers (`docker-prune` and `flakelab-prune` run on
+`pruneSchedule`, daily by default):
 
-The compaction itself is the operator's, with the distro stopped: `wsl --shutdown`
-ends every session, so `flakelab sessions --save` first and `--open`
-afterwards. `Optimize-VHD` needs the Hyper-V PowerShell module; without it
-`diskpart` does the same (`select vdisk file=<path>`, `attach vdisk readonly`,
-`compact vdisk`, `detach vdisk`). After the trim, that took TycbookElite's
-image from 164 GB to 101 GB for 72 GB of files on 2026-10-26 and gave `D:`
-64 GB back. The Grafana rule "PC Drive Low" (tycpve) pages when a PC drive
-drops under 20 GiB free.
+- `nix-gc` frees the Nix store, and `docker-prune` Docker's unused images,
+  stopped containers and build cache older than a week (`until=168h`). Images
+  built or pulled in the last week survive it; with no container running,
+  `docker image prune -af` takes them too.
+- The `flakelab-prune` user timer frees the tool caches: Codex releases other
+  than the current one that no session runs, unused uv and pre-commit cache
+  entries, `~/.platformio` and
+  `~/.cache/huggingface` unwritten for 30 days, and npx's package folders under
+  `~/.npm/_npx` unchanged for 7 days and used by no running process.
+- **Build cache.** PlatformIO's build cache in `~/.buildcache` (WLED's
+  `platformio.ini` puts it there) is an SCons cache: a hit refreshes an entry's
+  mtime, so `flakelab-prune` deletes entries unused for more than 7 days. The
+  top level (its config) stays, and a build that wanted a deleted entry only
+  misses the cache.
+- **`/tmp`.** systemd's stock rule deletes what is older than 10 days, but
+  counts access time, so any scan that reads `/tmp` (a backup, an indexer, an
+  agent's `grep`) keeps old files there for good. With `tmpCleanupPeriodDays`
+  set, the daily `systemd-tmpfiles-clean` ages files by modification and change
+  time and directories by modification time instead. Files go one by one, so
+  an old file goes even inside a tree still in use: keep nothing in `/tmp`
+  that must outlive the period, or hold a BSD lock (`flock`) on its directory
+  while it is in use.
+
+A `flakelab-prune` that ends failed says why in `journalctl --user -u flakelab-prune`:
+the process that still holds the uv cache (a long-lived `uv run`), the folders in it
+that a process running as root left and that need `sudo chown` back, or a build
+cache entry or npx folder it could not delete.
+
+The compaction itself is the operator's, from Windows. It stops the distro and
+ends every session on it, so run `flakelab sessions --save` first and
+`flakelab sessions --open` afterwards:
+
+```powershell
+wsl --manage <distro> --compact
+```
+
+Check first that `wsl --help` lists `--compact` under `--manage`; a WSL that
+does not is updated with `wsl --update`. On one box a compaction after the
+cleanup took the image from 164 GB to 101 GB for 72 GB of files and gave the
+host drive 64 GB back.
 
 ## Slow session start or dead interop: no memory block for the vsock ring
 

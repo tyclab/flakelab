@@ -23,9 +23,8 @@ let
         pkgs.pre-commit
       ]
     }"
-    # A cache step that fails no longer passes for done: the run goes on with the rest
-    # and the unit ends failed, so `flakelab doctor` and `systemctl --user --failed`
-    # show it.
+    # A failed step no longer passes for done: the rest still runs and the unit ends
+    # failed, so `flakelab doctor` and `systemctl --user --failed` show it.
     failed=0
     # What a live process executes from, holds open, runs in or names as an argument
     # stays, whatever its age: an npx server runs the store's node with its package
@@ -59,21 +58,19 @@ let
       printf '%s\n' "$running" | grep -q -F -- "$cache/" && continue
       rm -rf -- "$cache"
     done
-    # PlatformIO's build cache, where WLED's platformio.ini puts it, is an SCons cache:
-    # a hit refreshes an entry's mtime and an entry lands by rename, so an entry unused
-    # for a week goes and a build at worst misses it. The top level is its config.
+    # PlatformIO's build cache (WLED's platformio.ini puts it here) is an SCons cache: a
+    # hit refreshes an entry's mtime, so an unused one goes. The top level is its config.
     if [ -d "$HOME/.buildcache" ] && ! find "$HOME/.buildcache" -mindepth 2 -type f -mtime +7 -delete; then
       failed=1
       echo "flakelab-prune: some unused entries in ~/.buildcache could not be deleted" >&2
     fi
     # npx installs each package set into ~/.npm/_npx/<hash> and touches that folder at
-    # every launch; npm unpacks files with their tarball's mtimes, so ctime shows the
-    # install. FLAKELAB_NOW is a test seam: a test cannot set a ctime back.
+    # every launch; npm unpacks with the tarball's mtimes, so ctime shows the install. A
+    # find error keeps a folder. FLAKELAB_NOW is a test seam: no test can set a ctime back.
     weekAgo="@$((''${FLAKELAB_NOW:-$(date +%s)} - 7 * 86400))"
     for dir in "$HOME"/.npm/_npx/*/; do
       [ -d "$dir" ] || continue
       dir="''${dir%/}"
-      # A find error keeps the folder: what it could not read may be recent.
       recent="$(find "$dir" \( -newermt "$weekAgo" -o -newerct "$weekAgo" \) -print -quit)" || continue
       [ -n "$recent" ] && continue
       printf '%s\n' "$running" | grep -q -F -- "$dir/" && continue

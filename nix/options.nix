@@ -685,7 +685,7 @@ in
     pruneSchedule = mkOption {
       type = types.nullOr types.str;
       default = "daily";
-      description = "systemd calendar expression (OnCalendar syntax) for pruning what grows without bound: Docker's unused images, stopped containers and build cache older than a week (`virtualisation.docker.autoPrune`; volumes stay), and the `flakelab-prune` user timer's Codex releases other than the current one (skipped while any codex process runs), unused uv and pre-commit cache entries, and `~/.platformio` and `~/.cache/huggingface` once nothing in them was written for 30 days and no running process executes from or holds a file in them. Persistent: a box that was off at the slot catches up at its next start. null schedules none.";
+      description = "systemd calendar expression (OnCalendar syntax) for pruning what grows without bound: Docker's unused images, stopped containers and build cache older than a week (`virtualisation.docker.autoPrune`; volumes stay), and through the `flakelab-prune` user timer unused uv and pre-commit cache entries, Codex releases other than the current one, `~/.platformio` and `~/.cache/huggingface` once nothing in them was written for 30 days, npx's package folders under `~/.npm/_npx` once neither a folder nor anything in it changed (mtime or ctime) for 7 days, and entries of PlatformIO's build cache `~/.buildcache` unused for more than 7 days (an SCons cache: a hit refreshes an entry's mtime; the top level stays). A Codex release, cache folder or npx folder that a running process executes from, holds open, runs in or names as an argument stays. Persistent: a box that was off at the slot catches up at its next start. null schedules none.";
     };
 
     tmpCleanupPeriodDays = mkOption {
