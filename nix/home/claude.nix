@@ -215,19 +215,29 @@ let
   # pinned shell repeats on every reading. The subshell gives up the statusline's stdout, or
   # Claude Code would wait for the tick before it draws the line. `start --check` prints one line
   # first when the session runs on the other store than its model's (tycswap DESIGN A108).
+  # The statusline is also handed the session's current model and effort, at startup and on a
+  # change: lib/claude_selection.py keeps only those two, in the background, so `flakelab
+  # sessions` resumes a restored session on them instead of the defaults. This wrapper runs with
+  # the auto-switch or the Herdr backend; elsewhere the statusline stays the plugin alone.
+  claudeSelection = cfg.sessionsBackend == "herdr";
   claudeStatuslineObserve = pkgs.writeShellScript "flakelab-claude-statusline" ''
     input=$(cat)
-    (
-      events=$(printf '%s' "$input" | ${lib.getExe pkgs.tycswap} auto --observe --json 2>/dev/null |
-        ${pkgs.gnugrep}/bin/grep -v -E '"event":"(poll|no-switch|all-exhausted)"')
-      [ -n "$events" ] && printf '%s\n' "$events" | ${pkgs.systemd}/bin/systemd-cat -t flakelab-tycswap-observe
-    ) >/dev/null 2>&1 &
-    printf '%s' "$input" | ${lib.getExe pkgs.tycswap} start --check 2>/dev/null
+    printf '%s' "$input" | ${lib.getExe pkgs.python3} ${../../files/scripts/lib/claude_selection.py} >/dev/null 2>&1 &
+    ${lib.optionalString tycswapHook ''
+      (
+        events=$(printf '%s' "$input" | ${lib.getExe pkgs.tycswap} auto --observe --json 2>/dev/null |
+          ${pkgs.gnugrep}/bin/grep -v -E '"event":"(poll|no-switch|all-exhausted)"')
+        [ -n "$events" ] && printf '%s\n' "$events" | ${pkgs.systemd}/bin/systemd-cat -t flakelab-tycswap-observe
+      ) >/dev/null 2>&1 &
+      printf '%s' "$input" | ${lib.getExe pkgs.tycswap} start --check 2>/dev/null
+    ''}
     printf '%s' "$input" | ${claudeStatuslinePlugin}
   '';
   claudeStatuslineArg = lib.optionalString (statuslineMarketplace != null) (
     "--arg statusline "
-    + lib.escapeShellArg (if tycswapHook then "${claudeStatuslineObserve}" else claudeStatuslinePlugin)
+    + lib.escapeShellArg (
+      if tycswapHook || claudeSelection then "${claudeStatuslineObserve}" else claudeStatuslinePlugin
+    )
   );
   claudeStatuslineOurs = ''((.statusLine.command // "") | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$|/statusbar/\\*/ \\| sort -V \\| tail -1\\)statusline-command\\.sh\"$"))'';
   claudeStatuslineJq =

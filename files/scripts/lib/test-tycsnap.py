@@ -251,6 +251,17 @@ class Tabs(unittest.TestCase):
         self.assertEqual(key, "FLAKELAB_TYCSNAP_SOURCE")
         return {key: token}
 
+    def test_open_without_tmux_restores_claude_on_its_reported_selection(self):
+        self.stub("tmux", "exit 1")
+        record = self.home / ".local/state/flakelab/claude-selection" / f"{SID}.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"model": "claude-fable-5-2", "effort": "xhigh"}')
+        source = self.open_saved_request()
+        self.state("enter", env=source)
+        self.cli("--restore-tab")
+        self.assertEqual((self.home / "claude-args").read_text().splitlines(),
+                         ["--resume", SID, "--model", "claude-fable-5-2", "--effort", "xhigh"])
+
     def test_open_bootstraps_native_session_then_restores_its_edited_pane(self):
         self.stub("tmux", "exit 1")
         source = self.open_saved_request()

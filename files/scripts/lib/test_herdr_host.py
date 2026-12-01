@@ -601,6 +601,29 @@ class SessionsTest(Case):
         self.sessions("--herdr-recover", HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path)
         self.assertIn(f"claude --resume {SID_A} --model opus --effort high", (self.tmp / "stub.log").read_text())
 
+    def selected(self, sid, model, effort):
+        """What the session's statusline last reported (lib/claude_selection.py)."""
+        record = self.home / ".local/state/flakelab/claude-selection" / f"{sid}.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps({"model": model, "effort": effort}))
+
+    def test_recover_resumes_claude_on_the_selection_it_last_reported(self):
+        # Started on opus/high, switched to Fable at xhigh before the crash: it comes back on Fable.
+        lane = self.core.add(labels={**claude(SID_A), "flakelab.model": "opus", "flakelab.effort": "high"})
+        self.selected(SID_A, "claude-fable-5-2", "xhigh")
+        self.sessions("--herdr-recover", HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path)
+        self.assertIn(f"claude --resume {SID_A} --model claude-fable-5-2 --effort xhigh", (self.tmp / "stub.log").read_text())
+
+    def test_open_resumes_an_interactive_claude_lead_on_its_selection(self):
+        saved = self.tmp / "saved.txt"
+        saved.write_text(f"claude  {self.work}  {SID_A}\n")
+        self.selected(SID_A, "claude-fable-5-2", "xhigh")
+        proc = self.sessions("--open", str(saved))
+        run = self.calls("terminal.run")[0]
+        self.assertEqual((proc.returncode, run["argv"][2].endswith(f"--resume {SID_A} --model claude-fable-5-2 --effort xhigh"),
+                          run["labels"].get("flakelab.model"), run["labels"].get("flakelab.effort")),
+                         (0, True, "claude-fable-5-2", "xhigh"), proc.stderr)
+
     def test_recover_holds_a_codex_session_until_someone_releases_it(self):
         # q-resume: a restore never lets Codex go on by itself before a person or a lead says so.
         # Here the shared server cannot confirm a quiet resume, which holds as well.

@@ -39,7 +39,11 @@ Read for this topic; paths below are relative to the repository root unless stat
     runs `--herdr-recover`, which resumes a labelled terminal's conversation or
     execs the login shell. The core replaces a recovered terminal's argv and
     clears its title, so `--close` judges a Herdr lane by its labels
-    (`flakelab:<tool>:<id>`). Windows a box started in tmux before the switch
+    (`flakelab:<tool>:<id>`). Every restore (`--open`, TycSnap, Herdr recovery)
+    resumes a Claude session on the model and effort its statusline last
+    reported: the `flakelab-claude-statusline` wrapper (with the auto-switch or
+    the herdr backend) hands them to `lib/claude_selection.py`, one private
+    record per session. Windows a box started in tmux before the switch
     stay there: `--close` (with `--force`/`--archive`), `--wait`, `--read` and
     `--state` act on tmux when no Herdr terminal holds the target. A restored Codex with an active goal or queued
     input waits for Enter or `--release <id>` (`tycsnap-codex.py

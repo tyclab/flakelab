@@ -287,7 +287,13 @@ excludes "--open does not report a failure for the first tab" "${ERR}" "wt.exe f
 # With tmux: a window per session in the agents server, a view per tab.
 : > "${WT_LOG}"; : > "${TMUX_LOG}"
 export FAKE_TMUX_HAS=1
+# The Claude session's statusline reported its current model and effort (lib/claude_selection.py).
+SELECTION="${HOME}/.local/state/flakelab/claude-selection/${SID_A}.json"
+mkdir -p "${SELECTION:h}"
+print -r -- '{"model": "claude-fable-5-2", "effort": "xhigh"}' > "$SELECTION"
 FAKE_PGREP_NONE=1 run_tmux --open
+rm -f "$SELECTION"
+contains "a restored Claude window resumes on the model and effort it last reported" "$(<"${TMUX_LOG}")" "claude_lane.py launch -- --resume ${SID_A} --model claude-fable-5-2 --effort xhigh"
 check "--open with tmux exits 0" "${RC}" "0"
 check "--open with tmux opens a window per session" "$(grep -c '^new-window' "${TMUX_LOG}")" "3"
 check "--open records each native session on its restored window" "$(grep -c '^set-option .*@flakelab_session' "${TMUX_LOG}")/$(grep -cE "^set-option -w -t @[0-9]+ @flakelab_session claude:${SID_A}\$" "${TMUX_LOG}")" "3/1"
@@ -1579,6 +1585,7 @@ unset FAKE_TMUX_HAS FLAKELAB_SESSIONS_SETTLE
 rm -rf "${PROC}/8060" "${PROC}/8600" "${PROC}/8700"
 
 if python3 "${SCRIPT_DIR}/lib/test-tycsnap.py"; then ok "Windows Terminal pane registration and recovery"; else bad "TycSnap fixtures"; fi
+if python3 "${SCRIPT_DIR}/lib/test-claude-selection.py"; then ok "each Claude session's current model and effort, for its restore"; else bad "Claude selection fixtures"; fi
 
 run --help
 check "--help exits 0" "${RC}" "0"

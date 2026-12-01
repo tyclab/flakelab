@@ -878,9 +878,10 @@ or sending a continuation prompt; any other terminal gets the login shell.
 Codex resumes an active goal or queued input by itself, so a restored Codex
 conversation that has either waits, shown as blocked ("Restore held"), until
 someone presses Enter in it or a lead runs `flakelab sessions --release <id>`.
-`--open` resumes saved sessions as Herdr leads. A session resumes on the
-client's defaults unless its model and effort are known (Codex's rollout, or a
-flakelab start that recorded them). Changing the option does not move running
+`--open` resumes saved sessions as Herdr leads. A session resumes on its own
+model and effort: Codex's from its rollout, Claude's as its statusline last
+reported them, else those a flakelab start recorded; only a session none of these
+knows gets the client's defaults. Changing the option does not move running
 sessions.
 
 On a wsl box the app runs in the distro and shows through WSLg: the Windows

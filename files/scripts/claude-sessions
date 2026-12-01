@@ -1098,6 +1098,17 @@ resume_cmd() {
   print -r -- "${(j: :)${(@q)RESUME_ARGS}}"
 }
 
+# The model and effort Claude last reported for session sid on its statusline
+# (lib/claude_selection.py), into the caller's model and effort: the ones the
+# conversation ran on win over the ones it was started with, and over a default.
+claude_selection() {
+  local m e
+  IFS="$US" read -r m e <<<"$(python3 "${SCRIPT_DIR}/lib/claude_selection.py" read "$1" 2>/dev/null)"
+  [[ -n "$m" ]] && model="$m"
+  [[ -n "$e" ]] && effort="$e"
+  return 0
+}
+
 # The command that resumes sid in a window, into the caller's cmd, mark, model,
 # effort, WINDOW_ENV, PRIVATE_WINDOW_ENV and provider_keys.
 resume_command() {
@@ -1110,6 +1121,7 @@ resume_command() {
       local -x CLAUDE_CONFIG_DIR="${RESUME_ARGS[2]#*=}"
     fi
     claude_window_environment || return $?
+    claude_selection "$sid"
     [[ -n "$model" ]] && selection+=(--model "$model")
     [[ -n "$effort" ]] && selection+=(--effort "$effort")
     command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- --resume "$sid" "${selection[@]}")
@@ -2151,7 +2163,12 @@ restore_tab_foreground() {
   elif [[ "$tool" == codex ]]; then
     tab_state codex "${RESUME_ARGS[@]:1}"
   else
-    "${RESUME_ARGS[@]}"
+    local model="" effort=""
+    local -a selection=()
+    claude_selection "$sid"
+    [[ -n "$model" ]] && selection+=(--model "$model")
+    [[ -n "$effort" ]] && selection+=(--effort "$effort")
+    "${RESUME_ARGS[@]}" "${selection[@]}"
   fi
   return $?
 }
