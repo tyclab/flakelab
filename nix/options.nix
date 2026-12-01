@@ -688,6 +688,13 @@ in
       description = "systemd calendar expression (OnCalendar syntax) for pruning what grows without bound: Docker's unused images, stopped containers and build cache older than a week (`virtualisation.docker.autoPrune`; volumes stay), and the `flakelab-prune` user timer's Codex releases other than the current one (skipped while any codex process runs), unused uv and pre-commit cache entries, and `~/.platformio` and `~/.cache/huggingface` once nothing in them was written for 30 days and no running process executes from or holds a file in them. Persistent: a box that was off at the slot catches up at its next start. null schedules none.";
     };
 
+    tmpCleanupPeriodDays = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      example = 7;
+      description = "wsl only: days an entry in /tmp may stay unchanged before the daily systemd-tmpfiles-clean deletes it. Set, it replaces systemd's packaged tmpfiles.d/tmp.conf with `q /tmp 1777 root root cmM:<days>d`: a file's age counts its modification and change times, a directory's its modification time, and access time no longer counts, so a scan that only reads /tmp keeps nothing alive. Files are aged one by one, so an old file goes even inside a tree still in use; a process can exempt a tree by holding a BSD lock (flock) on it. /var/tmp keeps the stock 30 days. null keeps the stock rule: 10 days, access time included. Ignored on proxmox-vm.";
+    };
+
     sessionsAutosaveInterval = mkOption {
       type = types.nullOr types.str;
       default = "5min";

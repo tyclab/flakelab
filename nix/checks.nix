@@ -1086,6 +1086,14 @@ in
         (self.nixosConfigurations.default.extendModules {
           modules = [ { time.timeZone = "Europe/Berlin"; } ];
         }).config;
+      tmpAged =
+        system:
+        (system.extendModules { modules = [ { flakelab.tmpCleanupPeriodDays = 7; } ]; }).config;
+      wslTmpAged = tmpAged self.nixosConfigurations.default;
+      tmpRuleElsewhere =
+        cfg:
+        builtins.any (rule: builtins.match "[^ ]+ +/tmp( .*)?" rule != null) cfg.systemd.tmpfiles.rules
+        || builtins.any (file: file ? "/tmp") (builtins.attrValues cfg.systemd.tmpfiles.settings);
       xSocketMount = "tmp-.X11\\x2dunix-X0.mount";
       wslWithTmp =
         module: (self.nixosConfigurations.default.extendModules { modules = [ module ]; }).config;
@@ -1127,6 +1135,20 @@ in
       && cfg.systemd.units.${xSocketMount}.enable
     ) separateTmp;
     assert !(vm.systemd.units ? ${xSocketMount});
+    # tmpCleanupPeriodDays unset keeps systemd's packaged tmp.conf. Set, the wsl
+    # target replaces that file by name (NixOS then drops the packaged one) and no
+    # other rule names /tmp; proxmox-vm ignores it.
+    assert !(wsl.environment.etc ? "tmpfiles.d/tmp.conf");
+    assert
+      wslTmpAged.environment.etc."tmpfiles.d/tmp.conf".text == ''
+        q /tmp 1777 root root cmM:7d
+        q /var/tmp 1777 root root 30d
+      '';
+    assert builtins.elem "tmpfiles.d/tmp.conf" wslTmpAged.system.build.etc.passthru.targets;
+    assert !(tmpRuleElsewhere wsl) && !(tmpRuleElsewhere wslTmpAged);
+    assert
+      (tmpAged self.nixosConfigurations.proxmox-vm).system.build.toplevel.drvPath
+      == vm.system.build.toplevel.drvPath;
     assert vm.services.cloud-init.enable;
     # default_user must arrive alongside the module's own system_info defaults.
     assert vm.services.cloud-init.settings.system_info.default_user.name == vm.flakelab.username;
