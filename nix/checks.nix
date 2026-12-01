@@ -1087,8 +1087,7 @@ in
           modules = [ { time.timeZone = "Europe/Berlin"; } ];
         }).config;
       tmpAged =
-        system:
-        (system.extendModules { modules = [ { flakelab.tmpCleanupPeriodDays = 7; } ]; }).config;
+        system: (system.extendModules { modules = [ { flakelab.tmpCleanupPeriodDays = 7; } ]; }).config;
       wslTmpAged = tmpAged self.nixosConfigurations.default;
       tmpRuleElsewhere =
         cfg:
