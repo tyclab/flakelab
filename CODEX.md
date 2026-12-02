@@ -44,6 +44,17 @@ separately installs native `requirements.toml` constraints for the profile,
 approval mode, reviewer, reviewer policy and command rules. It does not make
 the user file read-only.
 
+Set `codexSettings.model_context_window` for the fleet. To choose a window for
+one interactive chat, use `codex -c model_context_window=640000` or
+`codex resume -c model_context_window=640000`. Flakelab starts the local
+shared server when needed. Other clients can follow the conversation there.
+On resume, close the other views of that chat so Codex can release it. The
+launcher waits for the same conversation ID and history. Ctrl+C cancels the wait.
+For a custom window in a new directory, open it with `codex` once and answer
+its workspace trust prompt. Other config overrides, explicit remote endpoints
+and `--no-daemon` follow the native CLI. Embedded mode hosts the chat in the
+terminal process and saves its history for a later resume.
+
 Activation migrates the earlier Home Manager `codex-config` symlink to an empty,
 mode-600 user file and saves its contents as `config.toml.before-system-defaults.*`.
 Existing regular user files are preserved. Auth, OAuth tokens, sessions and caches

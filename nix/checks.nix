@@ -1947,6 +1947,41 @@ in
         touch "$out"
       '';
 
+  codex-start-launcher =
+    let
+      inherit (nixpkgs) lib;
+      system = self.nixosConfigurations.default;
+      hmOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
+      hm = hmOf system;
+      disabled = hmOf (system.extendModules { modules = [ { flakelab.installCodex = false; } ]; });
+      key = ".local/share/flakelab/codex/bin/codex";
+      dir = "$HOME/.local/share/flakelab/codex/bin";
+      launcher = hm.home.file.${key};
+    in
+    assert launcher.executable;
+    assert !(hm.home.file ? ".local/bin/codex");
+    assert !(disabled.home.file ? ${key});
+    assert !(lib.elem dir disabled.home.sessionPath);
+    assert !(lib.hasInfix dir disabled.programs.zsh.envExtra);
+    pkgs.runCommandLocal "flakelab-check-codex-start-launcher" { nativeBuildInputs = [ pkgs.zsh ]; } ''
+      export HOME="$TMPDIR/home"
+      mkdir -p "$HOME/${builtins.dirOf key}" "$HOME/.local/bin" "$HOME/.npm-global/bin" "$TMPDIR/alias"
+      install -m755 ${launcher.source} "$HOME/${key}"
+      ln -s "$HOME/${key}" "$TMPDIR/alias/codex"
+      for kind in .local .npm-global; do
+        printf '#!%s\nprintf "%%s\\n" %s "$@"\n' '${pkgs.bash}/bin/bash' "$kind" > "$HOME/$kind/bin/codex"
+        chmod +x "$HOME/$kind/bin/codex"
+      done
+      printf '%s' ${lib.escapeShellArg hm.programs.zsh.envExtra} > zshenv
+      got=$(PATH="$HOME/.local/bin:$PATH" zsh -fc '. ./zshenv; command -v codex; codex exec -- "a b"')
+      test "$got" = "$(printf '%s\n' "$HOME/${key}" .npm-global exec -- 'a b')"
+      got=$(PATH="$TMPDIR/alias:$HOME/${builtins.dirOf key}:$HOME/.local/bin:$PATH" codex --version)
+      test "$got" = "$(printf '%s\n' .local --version)"
+      got=$(PATH="$HOME/${builtins.dirOf key}:$HOME/.local/bin:$PATH" codex -c model_context_window=640000 exec -- 'a b')
+      test "$got" = "$(printf '%s\n' .local -c model_context_window=640000 exec -- 'a b')"
+      touch "$out"
+    '';
+
   # The auto-switch timer is tycswap's `tycswap auto --once` on a user timer,
   # present only when an interval is set and the binary is installed; the
   # quota hook follows the same switch. The global compinit stays off

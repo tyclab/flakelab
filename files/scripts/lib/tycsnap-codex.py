@@ -6,18 +6,18 @@ group, controlling tty, stdin and stderr, including raw mode and job control.
 
 import errno
 import fcntl
-import hashlib
 import os
 from pathlib import Path
 import re
 import signal
-import stat
 import subprocess
 import sys
 import termios
 import threading
 
 import codex_threads
+from codex_context_args import classify
+from codex_threads import control_socket, daemon_autostarts, local_socket
 import tycsnap
 
 TITLE = 'tui.terminal_title=["thread-id"]'
@@ -72,11 +72,6 @@ def local_launch(args):
     if native_only:
         return "observe" if transport == "implicit" else False
     return transport
-
-
-def control_socket():
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    return home / "app-server-control/app-server-control.sock"
 
 
 class Titles:
@@ -138,34 +133,6 @@ def launch_directory(args):
             if flag in ("-C", "--cd"):
                 cwd = os.path.abspath(value)
     return cwd
-
-
-def daemon_autostarts(cwd):
-    # Use the native config loader, respecting per-directory config and sign-in modes.
-    try:
-        result = subprocess.run(["codex", "features", "list"], cwd=cwd, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
-        features = {cols[0] for row in result.stdout.splitlines() if (cols := row.split()) and cols[-1] == b"true"}
-        return (result.returncode == 0 and b"daemon_auto_start" in features
-                and not features.intersection({b"gateway_setup_wizard", b"gcp_setup_wizard"}))
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
-def local_socket(alias, directory=None):
-    # Codex 0.171's verified_local_daemon_socket: a socket bound directly at
-    # CODEX_HOME's advertised path could be an SSH forward to another machine.
-    directory = directory or Path("/tmp").resolve() / f"codex-daemon-{os.geteuid()}"
-    try:
-        private = directory.lstat()
-        digest = hashlib.sha256(os.fsencode(alias.parent.resolve() / alias.name)).hexdigest()
-        endpoint = directory / digest
-        if (stat.S_ISDIR(private.st_mode) and private.st_uid == os.geteuid()
-                and stat.S_IMODE(private.st_mode) == 0o700 and alias.readlink() == endpoint and endpoint.is_socket()):
-            return endpoint
-    except OSError:
-        pass
-    return None
 
 
 def daemon_ready():
@@ -321,11 +288,18 @@ def main():
             and os.tcgetpgrp(0) == os.getpgrp()):
         os.execvp("codex", native)
     transport = local_launch(args)
-    if not transport:
-        os.execvp("codex", native)
-    cwd = launch_directory(args)
     passive = transport == "observe"
-    if not passive:
+    if not transport:
+        # The flakelab launcher handles this transport. Include the native UUID
+        # title so TycSnap can recover the conversation after an in-app switch.
+        context = classify(args)
+        if context is None or any("tui.terminal_title" in arg for arg in context.argv):
+            os.execvp("codex", native)
+        cwd = context.cwd
+        native = ["codex", "-c", TITLE, *args]
+    else:
+        cwd = launch_directory(args)
+    if transport and not passive:
         title_args = shared_launch(args, cwd, transport)
         if not title_args:
             os.execvp("codex", native)
