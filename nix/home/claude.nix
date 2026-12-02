@@ -357,12 +357,13 @@ in
       executable = true;
       text =
         builtins.replaceStrings
-          [ "#!/usr/bin/env bash" "@realpath@" "@python@" "@picker@" ]
+          [ "#!/usr/bin/env bash" "@realpath@" "@python@" "@picker@" "@lane@" ]
           [
             "#!${pkgs.bash}/bin/bash"
             "${pkgs.coreutils}/bin/realpath"
             "${pkgs.python3}/bin/python3"
             "${../../files/scripts/lib/claude-model-picker.py}"
+            "${../../files/scripts}/lib/claude_lane.py"
           ]
           (builtins.readFile ../../files/scripts/claude-start-launcher);
     };

@@ -19,6 +19,7 @@ import termios
 import threading
 
 import codex_threads
+import herdr_host
 import tycsnap
 
 TITLE = 'tui.terminal_title=["thread-id"]'
@@ -85,10 +86,12 @@ def control_socket():
 class Titles:
     """Recognize only complete OSC 0/2 titles; discard all other bytes immediately."""
 
-    def __init__(self):
+    def __init__(self, status_updates=False):
         self.state = "text"
         self.body = bytearray()
         self.escaped = False
+        self.command = bytearray()
+        self.status_updates = status_updates
 
     def consume(self, data):
         results = []
@@ -99,18 +102,26 @@ class Titles:
             elif self.state == "escape":
                 if byte == ord("]"):
                     self.state = "osc"
+                    self.command.clear()
                 elif byte in b"PX^_":  # DCS, SOS, PM, APC can themselves contain OSC-like text.
                     self.state = "control"
                 elif byte != 27:
                     self.state = "text"
-            elif self.state == "osc" and byte in b"02":
-                self.state = "semicolon"
-            elif self.state == "semicolon" and byte == ord(";"):
-                self.state = "title"
+            elif self.state == "osc" and byte in b"0123456789" and len(self.command) < 4:
+                self.command.append(byte)
+            elif self.state == "osc" and byte == ord(";"):
+                if self.command in (b"0", b"2"):
+                    self.state = "title"
+                elif self.command == b"7501" and self.status_updates:
+                    self.state = "status"
+                else:
+                    self.state = "other"
             elif (self.escaped and byte == 92) or (byte == 7 and self.state != "control"):
                 if self.state in ("title", "invalid"):
                     match = TITLE_ID.fullmatch(self.body)
                     results.append(match[1].decode().lower() if match else "")
+                elif self.state == "status":
+                    results.append(None)
                 self.body.clear()
                 self.escaped = False
                 self.state = "text"
@@ -123,7 +134,7 @@ class Titles:
                     else:
                         self.body.clear()
                         self.state = "invalid"
-                elif self.state in ("osc", "semicolon"):
+                elif self.state == "osc":
                     self.state = "other"
                 self.escaped = False
         return results
@@ -197,18 +208,25 @@ def loaded(prefix):
 class CurrentTitle:
     """One outstanding title, never terminal output; a slow server cannot block the TUI."""
 
-    def __init__(self, record):
+    def __init__(self, record, *, invalidate=None, resolver=None):
         self.record = record
+        self.invalidate = invalidate or (lambda _prefix: record(""))
+        self.resolver = resolver or loaded
         self.changed = threading.Condition()
         self.generation = 0
         self.prefix = None
+        self.pending = False
         threading.Thread(target=self.resolve, daemon=True).start()
 
     def update(self, prefix):
         with self.changed:
             if prefix != self.prefix:
                 # Never show the new title while the previous thread is still recoverable.
-                self.record("")
+                try:
+                    self.invalidate(prefix)
+                    self.pending = False
+                except (OSError, ValueError, codex_threads.Refusal, herdr_host.Refusal):
+                    self.pending = True
                 self.prefix = prefix
                 self.generation += 1
                 self.changed.notify()
@@ -225,17 +243,33 @@ class CurrentTitle:
             with self.changed:
                 self.changed.wait_for(lambda: previous != self.generation)
                 previous, prefix = self.generation, self.prefix
-            while prefix:
+            while True:
+                with self.changed:
+                    if previous != self.generation:
+                        break
+                    if self.pending:
+                        try:
+                            self.invalidate(prefix)
+                            self.pending = False
+                        except (OSError, ValueError, codex_threads.Refusal, herdr_host.Refusal):
+                            self.changed.wait(timeout=1)
+                            continue
+                    if not prefix:
+                        break
                 try:
-                    sid = loaded(prefix)
-                except (OSError, ValueError, codex_threads.Refusal):
+                    sid = self.resolver(prefix)
+                except (OSError, ValueError, codex_threads.Refusal, herdr_host.Refusal):
                     sid = ""
                 with self.changed:
                     if previous != self.generation:
                         break
                     if sid:
-                        self.record(sid)
-                        break
+                        try:
+                            self.record(sid)
+                        except (OSError, ValueError, codex_threads.Refusal, herdr_host.Refusal):
+                            pass
+                        else:
+                            break
                     # A new title can precede publication in thread/loaded/list.
                     self.changed.wait_for(lambda: previous != self.generation, timeout=1)
                     if previous != self.generation:
@@ -243,11 +277,6 @@ class CurrentTitle:
 
 
 def observe(master, outer, parent, start, snapshot, cwd, passive):
-    # The original executable remains the foreground child that zsh waits on.
-    # Its stdout's termios output processing is disabled on the new tty: the
-    # real terminal performs its own output processing when receiving bytes.
-    parser = Titles()
-
     def record(sid):
         try:
             tycsnap.locked_command(*snapshot, "codex-title", [str(parent), start, sid, cwd])
@@ -260,6 +289,12 @@ def observe(master, outer, parent, start, snapshot, cwd, passive):
         current.prefix = ""
     else:
         current.update("")
+    follow_output(master, outer, parent, current)
+
+
+def follow_output(master, outer, parent, current, *, status_updates=False):
+    # The native executable retains stdin, stderr, its process group and tty.
+    parser = Titles(status_updates)
 
     def resize(*_):
         try:
@@ -283,7 +318,10 @@ def observe(master, outer, parent, start, snapshot, cwd, passive):
             offset = data.find(b"\x1b") if parser.state == "text" else 0
             if offset >= 0:
                 for prefix in parser.consume(data[offset:]):
-                    current.update(prefix)
+                    if prefix is None:
+                        current.refresh()
+                    else:
+                        current.update(prefix)
             view = memoryview(data)
             while view:
                 view = view[os.write(outer, view):]
@@ -314,12 +352,75 @@ def shared_launch(args, cwd, transport):
 
 
 def herdr(args):
-    """In a Herdr terminal: Herdr records the title itself, so no observer is needed."""
+    """Capture the native title before forwarding it to Herdr's transient screen."""
     transport = local_launch(args)
     if not transport:
         os.execvp("codex", ["codex", *args])
     shared = transport != "observe" and shared_launch(args, launch_directory(args), transport)
-    os.execvp("codex", shared or ["codex", "-c", TITLE, *args])
+    native = shared or ["codex", *args]
+    terminal, socket = os.environ.get("HC_TERMINAL_ID"), os.environ.get("HC_TERMINAL_SOCKET")
+    if not terminal or not socket or not os.isatty(1):
+        os.execvp("codex", native)
+    identity = HerdrIdentity(socket, terminal)
+    parent = os.getpid()
+
+    def observe_title(master):
+        current = CurrentTitle(identity.record, invalidate=identity.pending, resolver=identity.resolve)
+        follow_output(master, 1, parent, current, status_updates=True)
+
+    exec_observed(native, observe_title)
+
+
+class HerdrIdentity:
+    """The core labels retain only the native ID and current selection."""
+
+    def __init__(self, socket, terminal):
+        self.socket, self.terminal = socket, terminal
+        self.unavailable = False
+        with herdr_host.Core(socket, timeout=2) as core:
+            self.core_id = core.id
+            self.pid = core.call("terminal.get", {"terminal": terminal}).get("pid")
+
+    def publish(self, session, prefix="", model=None, effort=None):
+        try:
+            with herdr_host.Core(self.socket, expected=self.core_id, timeout=2) as core:
+                herdr_host.record_identity(core, self.terminal, "codex", session, prefix=prefix,
+                                           model=model, effort=effort, expected_pid=self.pid)
+        except (OSError, ValueError, herdr_host.Refusal):
+            if not self.unavailable:
+                print("Herdr cannot save the current Codex conversation identity; retrying while the client runs.",
+                      file=sys.stderr)
+            self.unavailable = True
+            raise
+        self.unavailable = False
+
+    def pending(self, prefix):
+        # A truncated title can precede its publication by the shared server.
+        # Keep the prefix durably so recovery can resolve its saved rollout.
+        self.publish(prefix if tycsnap.uuid(prefix) == prefix else "", prefix=prefix)
+
+    def resolve(self, prefix):
+        endpoint = local_socket(control_socket())
+        if endpoint:
+            server = codex_threads.Server(deadline=codex_threads.Deadline(2), socket_path=endpoint)
+            try:
+                ids = {sid for sid in codex_threads.loaded_ids(server)
+                       if tycsnap.uuid(sid) == sid and sid.startswith(prefix)}
+                if len(ids) != 1:
+                    return None
+                sid = ids.pop()
+                thread = codex_threads.read(server, sid)
+                return {"session": sid, "model": thread.get("model"), "effort": thread.get("reasoningEffort")}
+            finally:
+                server.close()
+        _, sid = herdr_host.codex_rollout(prefix)
+        if sid:
+            model, effort = herdr_host.codex_selection(sid)
+            return {"session": sid, "model": model or None, "effort": effort or None}
+        return None
+
+    def record(self, identity):
+        self.publish(**identity)
 
 
 def status(text):
@@ -364,8 +465,28 @@ def hold(sid, args):
 def restore(sid, extra):
     """Resume a restored conversation once its hold, if any, is released (Herdr and tmux)."""
     args = ["resume", sid, *extra]
-    transport, shared = hold(sid, args)
-    os.execvp("codex", shared or ["codex", "-c", TITLE, *args] if transport else ["codex", *args])
+    _, shared = hold(sid, args)
+    if os.environ.get("HC_TERMINAL_ID") and os.environ.get("HC_TERMINAL_SOCKET"):
+        herdr(args)
+    os.execvp("codex", shared or ["codex", *args])
+
+
+def exec_observed(native, observer):
+    master, slave = os.openpty()
+    settings = termios.tcgetattr(slave)
+    settings[1] = 0
+    termios.tcsetattr(slave, termios.TCSANOW, settings)
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))
+    if not os.fork():
+        os.close(slave)
+        try:
+            observer(master)
+        finally:
+            os._exit(0)
+    os.close(master)
+    os.dup2(slave, 1)
+    os.close(slave)
+    os.execvp("codex", native)
 
 
 def main():
@@ -399,21 +520,7 @@ def main():
         if not title_args:
             os.execvp("codex", native)
         native = title_args
-    master, slave = os.openpty()
-    settings = termios.tcgetattr(slave)
-    settings[1] = 0
-    termios.tcsetattr(slave, termios.TCSANOW, settings)
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))
-    if not os.fork():
-        os.close(slave)
-        try:
-            observe(master, 1, parent, stat[3], snapshot, cwd, passive)
-        finally:
-            os._exit(0)
-    os.close(master)
-    os.dup2(slave, 1)
-    os.close(slave)
-    os.execvp("codex", native)
+    exec_observed(native, lambda master: observe(master, 1, parent, stat[3], snapshot, cwd, passive))
 
 
 if __name__ == "__main__":

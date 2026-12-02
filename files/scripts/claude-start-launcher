@@ -23,6 +23,19 @@ model_choice() {
   fi
 }
 
+native_launch() {
+  local mode="$1"
+  shift
+  if [[ -n ${HC_TERMINAL_ID:-} && -n ${HC_TERMINAL_SOCKET:-} ]]; then
+    exec "@python@" "@lane@" native "$mode" "$@"
+  fi
+  case "$mode" in
+    managed) exec tycswap start -- "$@" ;;
+    mythos) exec tycswap start --mythos ;;
+    direct) exec "$@" ;;
+  esac
+}
+
 # Keep the preexec marker in this shell only, including for the query.
 export -n FLAKELAB_CLAUDE_PROMPT_PID
 if command -v tycswap >/dev/null 2>&1; then
@@ -30,12 +43,12 @@ if command -v tycswap >/dev/null 2>&1; then
         ! -v CI && ! -v CLAUDECODE && ! -v CODEX_THREAD_ID &&
         ! -v TYCSWAP_NO_PROMPT && ! -v FLAKELAB_NO_PROMPT ]]; then
     case "$(model_choice)" in
-      mythos) exec tycswap start --mythos ;;
+      mythos) native_launch mythos "$@" ;;
       fable) set -- "$@" --model fable ;;
       opus) set -- "$@" --model opus ;;
       cancel) exit 130 ;;
     esac
   fi
-  exec tycswap start -- "$@"
+  native_launch managed "$@"
 fi
-exec "$@"
+native_launch direct "$@"

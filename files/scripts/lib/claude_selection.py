@@ -24,7 +24,7 @@ EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 
 
 def folder():
-    return Path.home() / ".local/state/flakelab/claude-selection"
+    return Path(os.environ.get("FLAKELAB_CLAUDE_SELECTION_DIR", Path.home() / ".local/state/flakelab/claude-selection"))
 
 
 def capture(payload):

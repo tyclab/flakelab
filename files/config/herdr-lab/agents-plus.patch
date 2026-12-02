@@ -1,0 +1,18 @@
+--- a/agents-plus/main.js
++++ b/agents-plus/main.js
+@@ -1,3 +1,4 @@
++import { previousParentSession } from "./ownership.js";
+ // agents-plus: a changed copy of the `agents` mod that ships with Herdr 0.1.13
+ // (github.com/herdrdev/herdr-app, defaults/mods/agents/main.js), Apache License 2.0: see
+ // ../../LICENSE. What changed and why: ../../README.md.
+@@ -59,7 +60,9 @@
+   let live = clean(k.title);
+   if (folder && live.endsWith(` | ${folder}`)) live = live.slice(0, -(folder.length + 3)).trim();
+   const telling = live && live !== prog && !/^[~/]|^[A-Za-z]:\\/.test(live) && !live.includes("@") && live.toLowerCase() !== k.program?.key;
+-  return (telling ? live : null) || k.name || k.labels?.name || k.template || prog || k.address;
++  const label = (telling ? live : null) || k.name || k.labels?.name || k.template || prog || k.address;
++  const owner = previousParentSession(k, terminals());
++  return owner ? `${label} · conversation ${owner.slice(0, 8)}` : label;
+ }
+ 
+ function title(tab, l) {

@@ -1,4 +1,33 @@
-# flakelab
+# Herdr Lab
+
+An independent flakelab copy for developing and evaluating the Herdr agent
+workspace. The lab runs its own Herdr core, desktop profile and saved-session
+directory. It uses the installed Claude and Codex clients and their existing
+logins.
+
+```bash
+nix run .                         # open the lab desktop
+nix run . -- shell                # interactive shell with lab agent launches
+nix run . -- sessions --json      # list the lab's sessions
+nix run . -- terminal SESSION     # attach here, or open a Windows Terminal tab
+```
+
+In the lab shell, `codex` and `claude` start a Herdr-hosted conversation and
+attach the calling terminal. `flakelab sessions` manages those conversations.
+The desktop's Agent Columns layout includes the lead list and helper panel.
+The graph button opens the selected lead's conversation graph.
+
+The default instance lives in `~/.local/state/herdr-lab`. Pass
+`--root /path/to/instance` before the command to use another instance. The core
+keeps sessions alive when a view closes. Restoring a conversation with queued
+Codex work waits for Enter or `flakelab sessions --release SESSION` in a lab
+shell. `nix run . -- open SESSION` focuses its desktop view.
+
+The source retains flakelab's environment modules and upstream history. The
+environment documentation below describes those inherited modules. The lab
+entrypoint is `nix run .`.
+
+## Inherited flakelab environment
 
 A complete developer environment, not a distro image: zsh/Oh My Zsh,
 Kubernetes tooling, native Docker, cloud CLIs, language runtimes, AI CLIs and
@@ -866,10 +895,13 @@ that terminal as a flakelab session.
 `--state`, `--wait` and `--read` take a Claude or Codex id: Claude is judged by
 its native records as on tmux (plus Herdr's own report of a dialog), Codex by
 its shared app-server, which also carries `--send`, `--steer` and `--compact`.
-On Herdr hosts `--send` and `--steer` reach Claude through Herdr's own send,
-which waits for a person's draft and never types into a dialog; a message with
-control characters other than newline and tab is refused, so it cannot end the
-paste and type keys. Claude `--compact` is refused. Agents started outside
+On Herdr hosts `--send` queues a Claude message through its native inbox and
+`--steer` uses immediate delivery. Claude compaction and close inspect the
+styled input so a suggested prompt is distinct from an unsent draft. Native
+hooks and the statusline record the current conversation, model and effort,
+including after a clear or resume. Codex records its native identity as the
+displayed conversation changes. Workers retain their originating conversation
+when its viewer switches to another thread. Agents started outside
 `flakelab sessions` (a raw `claude` or `codex`, a script, nested tmux) are
 listed and saved but never adopted, messaged or interrupted while they run.
 Windows the box started in tmux before the switch stay in tmux: `--close`

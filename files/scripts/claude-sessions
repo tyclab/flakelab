@@ -381,6 +381,7 @@ legacy_tmux() {
 }
 # Session sid's window on that host: Herdr when a terminal there holds it.
 legacy_window() {
+  [[ "${FLAKELAB_SESSION_SCOPE:-}" == host ]] && return 0
   legacy_tmux || return 0
   load_panes
   { bound_window claude "$1" || bound_window codex "$1" } >/dev/null && return 0
@@ -490,6 +491,16 @@ new_window() {
   local -a env_args=(-e "PATH=${PATH}")
   if [[ "$WINDOW_HOST" == herdr ]]; then
     local -a run=(run --tool "$HOST_TOOL" --cwd "$dir" --title "$name" --set "PATH=${PATH}")
+    [[ "$HOST_TOOL" == codex ]] && run+=(--set "CODEX_HOME=${CODEX_HOME:-$HOME/.codex}")
+    if [[ -n "${HERDR_LAB_ROOT:-}" ]]; then
+      run+=(--set "XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}" --set "XDG_STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}")
+      local setting
+      for setting in HERDR_LAB_ROOT HERDR_LAB_RUNNER HERDR_LAB_SCRIPTS HERDR_LAB_WORKSPACE \
+          HERDR_APP_HOME HERDR_APP_ID FLAKELAB_CLAUDE_LAUNCHER FLAKELAB_CLAUDE_SELECTION_DIR \
+          FLAKELAB_SESSION_SCOPE FLAKELAB_STATE_ROOT ZDOTDIR HERDR_LAB_USER_ZDOTDIR; do
+        (( ${+parameters[$setting]} )) && run+=(--env "$setting")
+      done
+    fi
     local pair
     [[ -n "$HOST_NAME" ]] && run+=(--name "$HOST_NAME")
     [[ -n "$HOST_SESSION" ]] && run+=(--session "$HOST_SESSION")
@@ -614,6 +625,13 @@ codex_threads() {
 load_states() {
   local out sid st model effort
   local -i unanswered=0
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    while IFS="$US" read -r sid model effort _; do
+      [[ -n "$sid" ]] || continue
+      STATE_OF[$sid]=held; MODEL_OF[$sid]="$model"; EFFORT_OF[$sid]="$effort"
+      unset "ASK[$sid]"
+    done < <(herdr_host held 2>/dev/null)
+  fi
   (( ${#ASK} > 0 )) || return 0
   for sid in "${(@k)ASK}"; do STATE_OF[$sid]="?"; done
   out="$(codex_threads state --deadline 5 "${(@k)ASK}" 2>/dev/null)" || {
@@ -711,7 +729,7 @@ process_profile() {
 
 # Records are unit-separator delimited: a tab is IFS whitespace to `read`, so an empty id would shift the cwd.
 gather() {
-  local tool p cwd sid age reg started now host wid wname record group profile prefix suffix foreground_sid
+  local tool p cwd sid age reg started now host wid wname record group profile prefix suffix foreground_sid model effort
   local -a pids args sessions
   now="$(date +%s)"
   load_panes
@@ -763,6 +781,11 @@ gather() {
       [[ -n "$age" ]] || age="$(ps -o etimes= -p "$p" 2>/dev/null | tr -d ' ')"
       host="$(host_of "$p")"
       IFS="$US" read -r wid wname <<<"$host"
+      # A private lab saves and lists its own hosted clients. Recovery still
+      # scans every native process to avoid resuming an existing client twice.
+      if [[ "${FLAKELAB_SESSION_SCOPE:-}" == host && "$MODE" == (list|json|save|autosave) && -z "$wid" ]]; then
+        continue
+      fi
       for record in "${sessions[@]}"; do
         IFS="$US" read -r sid cwd <<<"$record"
         prefix="${tool}${US}${p}${US}${age:-0}${US}"
@@ -772,6 +795,12 @@ gather() {
         if [[ "$MODE" == (autosave|restore-tab|open) && ( "$tool" != codex || ${args[(Ie)app-server]} == 0 ) ]]; then
           foreground_sid="$sid"
           [[ "$tool" == codex && ${#sessions} -ne 1 ]] && foreground_sid=""
+          # A managed Claude client can still be on its startup screen before
+          # it creates a registry entry. Its live host already owns the resume.
+          if [[ "$tool" == claude && -z "$foreground_sid" && "$MODE" == open &&
+                "${WINDOW_SESSION[${wid:-none}]:-}" == claude:* ]]; then
+            foreground_sid="${WINDOW_SESSION[$wid]#claude:}"
+          fi
           # A managed client can be reused by its mark; autosave still needs
           # observed native identity because a client can switch threads.
           if [[ "$tool" == codex && ${#sessions} == 1 && -z "$foreground_sid" && "$MODE" != autosave ]]; then
@@ -789,6 +818,15 @@ gather() {
       done
     done
   done
+  if [[ "$WINDOW_HOST" == herdr && "$MODE" == (list|json|save|autosave) ]]; then
+    # A held restore has no native client yet. Include its terminal so it stays
+    # visible and saved while it waits for an explicit release.
+    while IFS="$US" read -r sid model effort p wid cwd; do
+      [[ -n "$sid" ]] || continue
+      age="$(ps -o etimes= -p "$p" 2>/dev/null | tr -d ' ')"
+      ROWS+=("codex${US}${p}${US}${age:-0}${US}${sid}${US}${cwd}${US}${wid}${US}Restore held${US}${US}")
+    done < <(herdr_host held 2>/dev/null)
+  fi
 }
 
 typeset -a SESSION_ROWS=()
@@ -1572,15 +1610,7 @@ lane_rows() {
 # restart cannot make a read or close target someone else's conversation.
 claude_pane() {
   local rows owner mark count in_mode dead startcmd
-  if [[ "$WINDOW_HOST" == herdr ]]; then
-    # A live terminal: one pane, no copy mode; its root process is the native PID.
-    rows="$(herdr_host panes 2>/dev/null)" || return 1
-    rows="$(while IFS="$US" read -r pid pane _ mark _ _ startcmd _; do
-      print -r -- "${TMUX_SESSION}${US}${mark}${US}1${US}${pane}${US}${pid}${US}0${US}0${US}${startcmd}"
-    done <<<"$rows")"
-  else
-    rows="$(tmux list-panes -a -F "#{session_name}${US}#{@flakelab_session}${US}#{window_panes}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_in_mode}${US}#{pane_dead}${US}#{pane_start_command}" 2>/dev/null)" || return 1
-  fi
+  rows="$(tmux list-panes -a -F "#{session_name}${US}#{@flakelab_session}${US}#{window_panes}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_in_mode}${US}#{pane_dead}${US}#{pane_start_command}" 2>/dev/null)" || return 1
   while IFS="$US" read -r owner mark count pane pid in_mode dead startcmd; do
     [[ "$owner" == "$TMUX_SESSION" && "$mark" == "claude:$sid" ]] || continue
     [[ "$count" == 1 ]] || { pane=""; state=blocked; return 0 }
@@ -1588,12 +1618,7 @@ claude_pane() {
     startcmd="${startcmd#\"}"
     # A flakelab update gives this script a new Nix store path while an older
     # lane stays on the generation in which it started.
-    if [[ "$WINDOW_HOST" == herdr ]]; then
-      # Herdr's labels name it: the core replaces argv after a recovery.
-      [[ "$startcmd" == "flakelab:claude:${sid}" ]] || { pane=""; state=unknown; return 0 }
-    else
-      [[ "$startcmd" == "exec python3 "("${(q)SCRIPT_DIR}"|/nix/store/[0-9a-z](#c32)-scripts)"/lib/claude_lane.py launch "([A-Za-z0-9_]##" ")#"-- --"(session-id|resume)" ${sid}"(|" "*|\") ]] || { pane=""; state=unknown; return 0 }
-    fi
+    [[ "$startcmd" == "exec python3 "("${(q)SCRIPT_DIR}"|/nix/store/[0-9a-z](#c32)-scripts)"/lib/claude_lane.py launch "([A-Za-z0-9_]##" ")#"-- --"(session-id|resume)" ${sid}"(|" "*|\") ]] || { pane=""; state=unknown; return 0 }
     [[ "$in_mode" == 0 ]] || { state=blocked; return 0 }
     if [[ "$dead" == 1 ]]; then state=exited; else state=starting; fi
     return 0
@@ -1651,11 +1676,7 @@ claude_observe() {
       local -a logs=("${profile:-${HOME}/.claude}"/projects/*/${sid}.jsonl(N))
       (( ${#logs} == 1 )) || { state=starting; return; }
       state="$(python3 "${SCRIPT_DIR}/lib/claude_lane.py" turn "${logs[1]}")" || { state=unknown; return; }
-      if [[ "$state" == idle && "$WINDOW_HOST" == herdr ]]; then
-        # Herdr reports a dialog itself; its plain text cannot tell a dim
-        # placeholder from typed input, so --close checks the box again.
-        [[ "$(herdr_host get "$pane" 2>/dev/null | jq -r '.status.state // empty')" == blocked ]] && state=blocked
-      elif [[ "$state" == idle ]]; then
+      if [[ "$state" == idle ]]; then
         # A command picker, confirmation or unsent input retains its terminal.
         if (( ${#at} < 2 || at[-1] - at[-2] != 2 )); then state=blocked; return; fi
         line="$(visible "${screen[at[-2]+1]}")"
@@ -1672,14 +1693,19 @@ claude_lifecycle() {
   local -i start=$SECONDS
   local -a screen plain at
   [[ "$sid" =~ '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' ]] || { print -ru2 -- "Error: $action needs the native Claude session id printed by --start"; return 2 }
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    load_panes
+    pane="$(bound_window claude "$sid")"
+    [[ -n "$pane" ]] || { print -ru2 -- "Error: no managed Claude terminal for ${sid}"; return 1 }
+    local -a control_args=("$action" "$sid" --terminal "$pane")
+    [[ -z "$WAIT_SECONDS" ]] || control_args+=(--timeout "$WAIT_SECONDS")
+    python3 "${SCRIPT_DIR}/lib/claude_control.py" "${control_args[@]}"
+    return $?
+  fi
   source "${SCRIPT_DIR}/lib/claude_input.zsh" || return 1
-  # Herdr gives the screen as plain text: no dim runs, so the box check below
-  # takes Herdr's own agent status for a dialog instead (claude_observe).
-  [[ "$WINDOW_HOST" == herdr ]] && claude_capture() { herdr_host read "$1" 2>/dev/null }
   if [[ "$action" == read ]]; then
     claude_pane || { print -ru2 -- "Error: no managed Claude pane for ${sid}"; return 1 }
     [[ -n "$pane" ]] || return 1
-    if [[ "$WINDOW_HOST" == herdr ]]; then herdr_host read "$pane" --lines 100000; return $?; fi
     tmux capture-pane -p -J -S - -t "$pane"
     return $?
   fi
@@ -1699,11 +1725,6 @@ claude_lifecycle() {
   local resume
   resume="$(python3 "${SCRIPT_DIR}/lib/claude_lane.py" resume "${PROC_ROOT}/${pid}/environ" "$cwd" "$sid")" || return 1
   closed_pane="$pane"
-  if [[ "$WINDOW_HOST" == herdr ]] && ! { look "$pane" && (( ${#at} >= 2 && at[-1] - at[-2] == 2 )) &&
-    [[ "$(visible "${screen[at[-2]+1]}")" == [[:space:]]#❯[[:space:]]# ]] }; then
-    print -ru2 -- "not closed: the input box of ${sid} is not empty (or shows a placeholder); inspect it with --read"
-    return 1
-  fi
   host_type "$pane" / e x i t || return 1
   # Submit only if the same live pane shows exactly the command we typed.
   local -i tries=0
@@ -1754,13 +1775,20 @@ session_lifecycle() {
   if [[ "$tool" == claude ]]; then claude_lifecycle "$action" "$sid"; return $?; fi
   load_panes
   wid="$(bound_window codex "$sid")"
+  [[ "${FLAKELAB_SESSION_SCOPE:-}" != host || -n "$wid" ]] || {
+    print -ru2 -- "Error: no lab terminal holds ${sid}"; return 1
+  }
   if [[ "$action" == read ]]; then
     [[ -n "$wid" ]] || { print -ru2 -- "Error: no window shows Codex session ${sid}"; return 1 }
     if [[ "$WINDOW_HOST" == herdr ]]; then herdr_host read "$wid" --lines 100000; else tmux capture-pane -p -J -S - -t "$wid"; fi
     return $?
   fi
   while true; do
-    st="$(codex_threads state "$sid" 2>/dev/null | jq -r '.[0].state // "error"')" || st=error
+    if [[ "$WINDOW_HOST" == herdr ]] && herdr_host held | cut -d "$US" -f 1 | grep -Fx "$sid" >/dev/null; then
+      st=held
+    else
+      st="$(codex_threads state "$sid" 2>/dev/null | jq -r '.[0].state // "error"')" || st=error
+    fi
     [[ "$action" == wait && "$st" == working ]] || break
     if [[ -n "$WAIT_SECONDS" ]] && (( SECONDS - start >= WAIT_SECONDS )); then st=timeout; break; fi
     sleep 1
@@ -1770,8 +1798,8 @@ session_lifecycle() {
 }
 
 # --send/--steer (text from --prompt or --prompt-file), --compact, --release.
-# Codex goes through its shared server. Claude needs a Herdr terminal: Herdr's
-# own send waits for a person's draft and does not type into a dialog.
+# Codex goes through its shared server. Claude messages use the native inbox;
+# lifecycle commands inspect styled terminal cells before submitting a command.
 session_message() {
   local action="$1" sid="$2" tool wid text
   [[ "$sid" =~ '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' ]] || { print -ru2 -- "Error: --${action} needs a native session id"; return 2 }
@@ -1783,13 +1811,19 @@ session_message() {
   fi
   load_panes
   wid="$(bound_window "$tool" "$sid")"
+  if [[ "${FLAKELAB_SESSION_SCOPE:-}" == host && -z "$wid" ]]; then
+    print -ru2 -- "Error: no terminal on this host owns ${sid}"
+    return 1
+  fi
   case "$action:$tool" in
     (send|steer):codex) print -rn -- "$text" | codex_threads send ${${(M)action:#steer}:+--steer} "$sid" ;;
     compact:codex) codex_threads compact "$sid" ;;
     (send|steer):claude)
       [[ "$WINDOW_HOST" == herdr && -n "$wid" ]] || { print -ru2 -- "Error: messages to Claude need its Herdr terminal (herdr backend); nothing was sent"; return 1 }
-      print -rn -- "$text" | herdr_host send "$wid" ;;
-    compact:claude) print -ru2 -- "Error: --compact is for Codex; Claude compacts on its own"; return 1 ;;
+      print -rn -- "$text" | python3 "${SCRIPT_DIR}/lib/claude_control.py" "$action" "$sid" --terminal "$wid" ;;
+    compact:claude)
+      [[ "$WINDOW_HOST" == herdr && -n "$wid" ]] || { print -ru2 -- "Error: compaction needs Claude's Herdr terminal"; return 1 }
+      python3 "${SCRIPT_DIR}/lib/claude_control.py" compact "$sid" --terminal "$wid" ;;
     release:claude)
       # A restored Claude waits for nothing itself; claude-wake-parked leaves it alone while
       # its terminal carries the restore's time. Released, the wake policy applies again.
@@ -2079,7 +2113,15 @@ start_session() {
   name="$(window_name "$START_TOOL" "$dir")"
   cmd="$(tool_command "$START_TOOL" "${START_ARGS[@]}")"
   if [[ "$WINDOW_HOST" == herdr ]]; then
-    [[ "$START_TOOL" == codex ]] && cmd="$(codex_wrapped_command "${START_ARGS[@]}")"
+    if [[ "$START_TOOL" == claude ]]; then
+      local -a provider_keys=() command=()
+      claude_window_environment || return $?
+      command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- "${START_ARGS[@]}")
+      cmd="exec ${(j: :)${(@q)command}}"
+      (( ${#START_ARGS} == 0 )) && cmd='export FLAKELAB_CLAUDE_PROMPT_PID=$PPID; '"$cmd"
+    else
+      cmd="$(codex_wrapped_command "${START_ARGS[@]}")"
+    fi
     HOST_TOOL="$START_TOOL"
     wid="$(new_window "$name" "$dir" "$cmd")" || { print -ru2 -- "Error: Herdr could not start the terminal"; return 1 }
     print -ru2 -- "started ${START_TOOL} in ${dir} in Herdr terminal ${wid}"

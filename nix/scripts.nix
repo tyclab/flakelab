@@ -192,7 +192,7 @@ rec {
         pkgs.gawk
         pkgs.jq
         pkgs.tmux
-        pkgs.python3
+        (pkgs.python3.withPackages (ps: [ ps.pyte ]))
         pkgs.git
       ]
     }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}${
@@ -216,7 +216,7 @@ rec {
         pkgs.gawk
         pkgs.jq
         pkgs.tmux
-        pkgs.python3
+        (pkgs.python3.withPackages (ps: [ ps.pyte ]))
       ]
     }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}:$PATH
     exec ${zsh} ${s}/claude-wake-parked "$@"

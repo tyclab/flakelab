@@ -13,6 +13,8 @@ from typing anything into the lead. Nothing here starts a core.
 """
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -53,6 +55,9 @@ def binding(info):
     labels = info.get("labels") or {}
     tool = labels.get("flakelab.tool", "")
     sid = labels.get("flakelab.session", "")
+    pending = labels.get("flakelab.session-prefix", "")
+    if tool == "codex" and pending:
+        sid = codex_rollout(pending)[1] or ""
     if codex_like(info):
         title = title_id(info)
         if title.endswith("..."):
@@ -84,9 +89,18 @@ def caller(core, explicit=None):
 
     def by_session(sid):
         hits = [item["address"] for item in lives if hosts(item, sid)]
-        return hits[0] if len(hits) == 1 else None
+        if hits:
+            return hits[0] if len(hits) == 1 else None
+        # A shared-server conversation can keep working after its viewer switches.
+        addresses = {item["address"] for item in lives}
+        parents = {item["parent"] for item in lives
+                   if (item.get("labels") or {}).get("flakelab.parent-session") == sid
+                   and item.get("parent") in addresses}
+        return parents.pop() if len(parents) == 1 else None
 
     if explicit:
+        if UUID.fullmatch(explicit):
+            return by_session(explicit)
         hit = by_session(explicit) or next((item["address"] for item in lives if explicit in (item["address"], item.get("name"))), None)
         if not hit:
             raise Refusal(f"no live Herdr terminal hosts parent {explicit}; nothing was started")
@@ -146,12 +160,20 @@ def run(args):
             env[key] = os.environ[key]
     with Core() as core:
         parent = None if args.lead else caller(core, args.parent)
+        owner = None if args.lead else (args.parent or os.environ.get("CODEX_THREAD_ID")
+                                       or os.environ.get("CLAUDE_CODE_SESSION_ID"))
+        if owner and UUID.fullmatch(owner):
+            labels["flakelab.parent-session"] = owner
         params = {"argv": args.argv, "cwd": args.cwd, "keep": True, "no_notify": True, "env": env}
         taken = {item.get("name") for item in live_terminals(core)}
         if args.name and NAME.fullmatch(args.name) and args.name not in taken:
             params["name"] = args.name
         if parent:
             params.update(parent=parent, outlive_parent=True)
+            parent_info = core.call("terminal.get", {"terminal": parent})
+            parent_session = binding(parent_info)[1]
+            if parent_session and "flakelab.parent-session" not in labels:
+                labels["flakelab.parent-session"] = parent_session
         else:
             tab = "tab-" + uuid.uuid4().hex
             labels.update({"herdr.space": SPACE, "herdr.tab": tab})
@@ -234,6 +256,20 @@ def get(args):
         print(json.dumps(core.call("terminal.get", {"terminal": args.terminal})))
 
 
+def held(_args):
+    """Saved Codex conversations awaiting deliberate release in this core."""
+    with Core() as core:
+        for info in live_terminals(core):
+            if info.get("title") != "flakelab: restore held":
+                continue
+            tool, session = binding(info)
+            if tool != "codex" or not session:
+                continue
+            labels = info.get("labels") or {}
+            print(US.join((session, labels.get("flakelab.model", ""), labels.get("flakelab.effort", ""),
+                           str(info.get("pid") or ""), info["address"], info.get("cwd") or "")))
+
+
 def state(args):
     """The terminal's state, or "absent" once the core no longer knows it. An
     unreachable core is an error: it proves neither."""
@@ -272,12 +308,94 @@ def send(args):
 
 def label(args):
     """Set labels; with --owned TOOL only on a terminal flakelab started for that tool."""
+    labels = dict(pair.split("=", 1) for pair in args.pairs)
     with Core() as core:
         if args.owned:
             info = core.call("terminal.get", {"terminal": args.terminal})
-            if info.get("state") != "live" or (info.get("labels") or {}).get("flakelab.tool") != args.owned:
+            previous = info.get("labels") or {}
+            if info.get("state") != "live" or previous.get("flakelab.tool") != args.owned:
                 return 1
-        core.call("terminal.label", {"terminal": args.terminal, "labels": dict(pair.split("=", 1) for pair in args.pairs)})
+            if ("flakelab.session" in labels and previous.get("flakelab.identity-source") == "native"
+                    and labels["flakelab.session"] != previous.get("flakelab.session")):
+                return 1  # Native resume hooks can precede the registry read by autosave.
+        core.call("terminal.label", {"terminal": args.terminal, "labels": labels})
+
+
+def record_identity(core, terminal, tool, session, *, prefix="", model=None, effort=None, expected_pid=None):
+    """Record native identity on the terminal before a new title is displayed."""
+    if session and not UUID.fullmatch(session):
+        raise Refusal("invalid native conversation id")
+    if prefix and not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{5,12}", prefix):
+        raise Refusal("invalid native conversation prefix")
+    info = core.call("terminal.get", {"terminal": terminal})
+    previous = info.get("labels") or {}
+    if (info.get("state") != "live" or previous.get("flakelab.tool") != tool
+            or (expected_pid is not None and info.get("pid") != expected_pid)):
+        raise Refusal("native terminal changed while recording its conversation")
+    labels = {"flakelab.session": session, "flakelab.session-prefix": prefix,
+              "flakelab.identity-pending": "true" if not session else "", "flakelab.identity-source": "native"}
+    if previous.get("flakelab.session") != session:
+        labels.update({"flakelab.model": "", "flakelab.effort": ""})
+    if model is not None:
+        labels["flakelab.model"] = model
+    if effort is not None:
+        labels["flakelab.effort"] = effort
+    if any(previous.get(key, "") != value for key, value in labels.items()):
+        core.call("terminal.label", {"terminal": terminal, "labels": labels})
+
+
+def capture(_args):
+    capture_payload(json.load(sys.stdin))
+
+
+def capture_payload(payload):
+    """Record verified native SessionStart/statusline metadata; preserve callback order."""
+    terminal, socket = os.environ.get("HC_TERMINAL_ID"), os.environ.get("HC_TERMINAL_SOCKET")
+    if not terminal or not socket:
+        return False
+    if not isinstance(payload, dict):
+        raise Refusal("Claude supplied no native conversation metadata")
+    session = payload.get("session_id")
+    if not isinstance(session, str) or not UUID.fullmatch(session):
+        raise Refusal("Claude supplied no native conversation id")
+    from claude_control import current, hook_emitter
+    from claude_selection import read as saved_selection
+    with Core(socket, timeout=2) as core:
+        directory = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "flakelab/herdr-identity"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        key = hashlib.sha256((core.id + "\0" + terminal).encode()).hexdigest()
+        with (directory / (key + ".lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            info = core.call("terminal.get", {"terminal": terminal})
+            previous = info.get("labels") or {}
+            session_start = (payload.get("hook_event_name") == "SessionStart"
+                             and payload.get("source") in ("startup", "resume", "clear", "compact"))
+            if session_start:
+                hook_emitter(info)
+            elif current(info)["session"] != session:
+                raise Refusal("Claude changed conversation before its identity was recorded")
+            elif previous.get("flakelab.session") not in (None, "", session):
+                raise Refusal("Claude statusline belongs to a previous conversation")
+            model, effort = payload.get("model"), payload.get("effort")
+            if isinstance(model, dict):
+                model = model.get("id")
+            if isinstance(effort, dict):
+                effort = effort.get("level")
+            if "effort" in payload and effort is None and not session_start:
+                effort = ""
+            if session_start:
+                if payload.get("source") == "clear" or previous.get("flakelab.session") == session:
+                    # Native /clear keeps the current selection and omits it here.
+                    known_model, known_effort = previous.get("flakelab.model"), previous.get("flakelab.effort")
+                else:
+                    known_model, known_effort = saved_selection(session)
+                model = model if isinstance(model, str) else known_model
+                effort = effort if isinstance(effort, str) else known_effort
+            record_identity(core, terminal, "claude", session,
+                            model=model if isinstance(model, str) else None,
+                            effort=effort if isinstance(effort, str) else None,
+                            expected_pid=info.get("pid"))
+    return True
 
 
 def kill(args):
@@ -346,13 +464,19 @@ def recover(_args):
     with Core(socket) as core:
         info = core.call("terminal.get", {"terminal": tid})
     tool, sid = binding(info)
+    labels = info.get("labels") or {}
+    if tool == "codex" and (labels.get("flakelab.session-prefix") or labels.get("flakelab.identity-pending")) and not sid:
+        raise Refusal("the last Codex title does not resolve to one saved conversation")
     if tool not in ("claude", "codex") or not UUID.fullmatch(sid):
         return NO_BINDING
-    labels = info.get("labels") or {}
     model, effort = labels.get("flakelab.model", ""), labels.get("flakelab.effort", "")
     if tool == "codex":
         native = codex_selection(sid)
         model, effort = native[0] or model, native[1] or effort
+    if labels.get("flakelab.session-prefix"):
+        # A restore can hold before the native client publishes another title.
+        with Core(socket) as core:
+            record_identity(core, tid, tool, sid, model=model, effort=effort, expected_pid=info.get("pid"))
     print(US.join([tool, sid, model, effort]))
     return 0
 
@@ -376,6 +500,7 @@ def main(argv=None):
     sub.add_parser("panes")
     sub.add_parser("claude-panes")
     sub.add_parser("windows")
+    sub.add_parser("held")
     for name in ("get", "state", "attach"):
         sub.add_parser(name).add_argument("terminal")
     p = sub.add_parser("read")
@@ -398,6 +523,7 @@ def main(argv=None):
     p = sub.add_parser("where")
     p.add_argument("--parent")
     sub.add_parser("recover")
+    sub.add_parser("capture")
     sub.add_parser("selection").add_argument("session")
     args = parser.parse_args(argv)
     return globals()[args.action.replace("-", "_")](args) or 0

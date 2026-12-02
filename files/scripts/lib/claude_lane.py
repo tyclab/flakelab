@@ -5,8 +5,10 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -152,8 +154,174 @@ def launch(keys, args):
     # An explicit profile or authentication mode belongs to the caller. The
     # managed PATH launcher handles ordinary starts; a custom identity runs
     # against the installer's native executable exactly as configured.
-    program = str(Path.home() / ".local/bin/claude") if explicit_identity(keys) else "claude"
+    if explicit_identity(keys):
+        program = str(Path.home() / ".local/bin/claude")
+        args = session_settings(args)
+    else:
+        program = os.environ.get("FLAKELAB_CLAUDE_LAUNCHER", "claude")
     os.execvpe(program, [program, *args], env)
+
+
+def session_settings(args):
+    """Add the owned terminal's native identity hook to this launch's settings."""
+    options = args[:args.index("--")] if "--" in args else args
+    if "--bare" in options:
+        return args
+    address, socket = os.environ.get("HC_TERMINAL_ID"), os.environ.get("HC_TERMINAL_SOCKET")
+    if not address or not socket:
+        return args
+    from herdr_core import Core, Refusal
+    with Core(socket) as core:
+        terminal = core.call("terminal.get", {"terminal": address})
+    if (terminal.get("labels") or {}).get("flakelab.tool") != "claude":
+        return args
+    result, settings_arg = [], None
+    position = 0
+    while position < len(args):
+        arg = args[position]
+        if arg == "--":
+            result.extend(args[position:])
+            break
+        if arg == "--settings":
+            position += 1
+            if position == len(args):
+                raise Refusal("--settings needs a JSON file or object")
+            settings_arg = args[position]
+        elif arg.startswith("--settings="):
+            settings_arg = arg.partition("=")[2]
+        else:
+            result.append(arg)
+        position += 1
+    settings = {}
+    if settings_arg is not None:
+        source = settings_arg if settings_arg.lstrip().startswith("{") else Path(settings_arg).expanduser().read_text()
+        settings = json.loads(source)
+    if not isinstance(settings, dict):
+        raise Refusal("Claude settings must be a JSON object")
+    hooks = settings.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise Refusal("Claude hooks must be an object")
+    starts = hooks.setdefault("SessionStart", [])
+    if not isinstance(starts, list):
+        raise Refusal("Claude SessionStart hooks must be a list")
+    capture = shlex.join([sys.executable, str(Path(__file__).with_name("herdr_host.py")), "capture"])
+    entry = {"hooks": [{"type": "command", "command": capture + " >/dev/null"}]}
+    if entry not in starts:
+        starts.append(entry)
+    statusline = settings.get("statusLine")
+    statusline = dict(statusline) if isinstance(statusline, dict) else {}
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "herdr-lab-claude"
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = runtime.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise Refusal("Claude runtime settings directory must belong to this user")
+    runtime.chmod(0o700)
+    with tempfile.NamedTemporaryFile("w", dir=runtime, suffix=".status.json", delete=False) as stream:
+        # Resolve file-sourced commands on every callback, so native /cd and
+        # edits to the user's statusline keep their usual effect.
+        json.dump({"sources": sorted(setting_sources(result)),
+                   "settings": {"statusLine": settings["statusLine"]} if "statusLine" in settings else {}}, stream)
+        statusfile = stream.name
+    settings["statusLine"] = {
+        **statusline,
+        "type": "command",
+        "command": shlex.join([sys.executable, str(Path(__file__).with_name("claude_statusline.py")), statusfile]),
+    }
+    with tempfile.NamedTemporaryFile("w", dir=runtime, suffix=".settings.json", delete=False) as stream:
+        json.dump(settings, stream)
+        settingsfile = stream.name
+    # Native '--settings FILE' stays a private file rather than becoming argv
+    # JSON. This also keeps inline caller settings out of descendant commands.
+    return ["--settings", settingsfile, *result]
+
+
+def local_settings_paths(cwd):
+    """Native local-file lookup, including the main checkout for linked worktrees."""
+    paths = [cwd / ".claude/settings.local.json"]
+    try:
+        git = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+                             text=True, capture_output=True)
+    except OSError:
+        return paths
+    if git.returncode:
+        return paths
+    root = Path(git.stdout.strip())
+    if root == Path.home() or sys.platform == "win32":
+        return paths
+    try:
+        if any(path.lstat().st_uid != os.getuid() for path in (root, root / ".git", root / ".claude") if path.exists()):
+            return paths
+        worktrees = subprocess.run(["git", "-C", str(root), "worktree", "list", "--porcelain"],
+                                  text=True, capture_output=True)
+        first = worktrees.stdout.splitlines()[0] if not worktrees.returncode and worktrees.stdout else ""
+        if first.startswith("worktree "):
+            root = Path(first.removeprefix("worktree "))
+        candidate = root / ".claude/settings.local.json"
+        if candidate not in paths:
+            paths.append(candidate)
+    except OSError:
+        pass
+    return paths
+
+
+def setting_sources(args):
+    sources = {"user", "project", "local"}
+    for index, value in enumerate(args):
+        if value == "--":
+            break
+        if value == "--setting-sources" and index + 1 < len(args):
+            sources = set(args[index + 1].split(","))
+        elif value.startswith("--setting-sources="):
+            sources = set(value.partition("=")[2].split(","))
+    options = args[:args.index("--")] if "--" in args else args
+    if "--restricted" in options:
+        sources = set()
+    return sources
+
+
+def effective_statusline(args, settings):
+    """Resolve only statusLine under native user/project/local/CLI precedence.
+
+    The native client still reads its settings and managed policy normally.
+    https://code.claude.com/docs/en/settings#settings-precedence
+    """
+    sources = setting_sources(args)
+    cwd = Path.cwd()
+    paths = []
+    if "user" in sources:
+        paths.append(Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude"))) / "settings.json")
+    if "project" in sources:
+        paths.append(cwd / ".claude/settings.json")
+    if "local" in sources:
+        paths.extend(local_settings_paths(cwd))
+    selected = {}
+    for path in paths:
+        try:
+            value = json.loads(path.read_text())
+            if isinstance(value, dict) and "statusLine" in value:
+                if isinstance(value["statusLine"], dict):
+                    selected.update(value["statusLine"])
+                else:
+                    selected = {}
+        except (OSError, ValueError):
+            continue
+    if "statusLine" in settings:
+        if isinstance(settings["statusLine"], dict):
+            selected.update(settings["statusLine"])
+        else:
+            selected = {}
+    return selected
+
+
+def native(mode, program, args):
+    """The model picker has run. Add the hook before native account placement."""
+    args = session_settings(args)
+    if mode == "direct":
+        os.execv(program, [program, *args])
+    command = ["tycswap", "start"]
+    if mode == "mythos":
+        command.append("--mythos")
+    os.execvp("tycswap", [*command, "--", program, *args])
 
 
 def resume(environ, cwd, sid):
@@ -215,6 +383,12 @@ if __name__ == "__main__":
         for key in sorted(os.environ):
             if provider_key(key):
                 print(key)
+    elif sys.argv[1] == "native":
+        from herdr_core import Refusal
+        try:
+            native(sys.argv[2], sys.argv[3], sys.argv[4:])
+        except (Refusal, OSError, ValueError) as error:
+            sys.exit(f"Claude startup settings could not be prepared: {error}")
     else:
         boundary = sys.argv.index("--")
         keys, args = sys.argv[2:boundary], sys.argv[boundary + 1 :]

@@ -30,6 +30,26 @@ module.loader.exec_module(relay)
 
 
 class CodexTitle(unittest.TestCase):
+    def test_herdr_keeps_native_arguments_when_the_shared_launch_is_not_used(self):
+        class ExecCalled(Exception):
+            pass
+
+        with (patch.dict(os.environ, {}, clear=True),
+              patch.object(relay, "shared_launch", return_value=None),
+              patch.object(relay.os, "execvp", side_effect=ExecCalled) as execute):
+            for args in (["--worktree"], ["--add-dir", "another dir"], ["-p", "custom"],
+                         ["--remote", "ws://example.invalid"], []):
+                with self.assertRaises(ExecCalled):
+                    relay.herdr(args)
+                self.assertEqual(execute.call_args.args, ("codex", ["codex", *args]))
+
+    def test_herdr_observes_native_only_modes_without_a_configuration_override(self):
+        with (patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/fixture"}, clear=True),
+              patch.object(relay.os, "isatty", return_value=True),
+              patch.object(relay, "HerdrIdentity"), patch.object(relay, "exec_observed") as execute):
+            relay.herdr(["--worktree"])
+            self.assertEqual(execute.call_args.args[0], ["codex", "--worktree"])
+
     def test_fragmented_native_titles_only(self):
         parser = relay.Titles()
         prefix = SID[:29]
@@ -40,6 +60,15 @@ class CodexTitle(unittest.TestCase):
                     for title in parser.consume(output[start:start + size])]
             self.assertEqual(seen, [prefix, C, "", "", ""])
             self.assertEqual(parser.body, b"")
+
+    def test_native_status_reports_refresh_metadata_without_becoming_a_title(self):
+        data = (f"\x1b]2;{SID}\x07\x1b]7501;state=idle:app=codex\x1b\\").encode()
+        for size in (1, 7, len(data)):
+            parser = relay.Titles(status_updates=True)
+            results = [event for start in range(0, len(data), size)
+                       for event in parser.consume(data[start:start + size])]
+            self.assertEqual(results, [SID, None])
+        self.assertEqual(relay.Titles().consume(data), [SID])
 
     def test_other_control_strings_cannot_supply_a_title(self):
         parser = relay.Titles()

@@ -186,9 +186,23 @@ in
   claude-start = suiteCheckWith [ pkgs.python3 ] "claude-start";
   # One block of cases runs lib/codex_threads.py against its stand-in server.
   claude-sessions = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "claude-sessions";
-  claude-wake-parked = suiteCheckWith [ pkgs.jq pkgs.gawk pkgs.python3 ] "claude-wake-parked";
+  claude-wake-parked = suiteCheckWith [
+    pkgs.jq
+    pkgs.gawk
+    (pkgs.python3.withPackages (ps: [ ps.pyte ]))
+  ] "claude-wake-parked";
   codex-threads = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "codex-threads";
-  herdr-host = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "herdr-host";
+  herdr-host = suiteCheckWith [
+    (pkgs.python3.withPackages (ps: [ ps.pyte ]))
+    pkgs.tmux
+  ] "herdr-host";
+  herdr-lab = suiteCheckWith [ pkgs.python3 ] "herdr-lab";
+  herdr-lab-package = pkgs.runCommand "herdr-lab-package-check" { } ''
+    ${self.packages.${system}.herdr-lab}/bin/herdr-lab --help > $out
+  '';
+  claude-control = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.pyte ])) ] "claude-control";
+  herdr-workspace = suiteCheckWith [ pkgs.nodejs ] "herdr-workspace";
+  herdr-workspace-package = (import ./herdr-workspace.nix { inherit pkgs; }).workspace;
   herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";
   notify = suiteCheck "notify";
   questions = suiteCheckWith [ pkgs.python3 ] "questions";

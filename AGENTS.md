@@ -1,4 +1,8 @@
-# AGENTS.md — flakelab
+# AGENTS.md — Herdr Lab
+
+This repository is an independent copy of flakelab for completing and evaluating
+the Herdr session integration. Develop and validate it with a named private Herdr
+core and a separate desktop configuration. Publication targets `tyclab/herdr-lab`.
 
 Shareable NixOS environment for WSL and Proxmox guests. `lib.mkSystem` is the
 overlay interface; personal values belong in a private overlay, while
@@ -22,7 +26,7 @@ overlay interface; personal values belong in a private overlay, while
   `docs/agents/`; human setup/architecture stays in the root docs. Follow
   [maintenance](docs/agents/maintenance.md), preserving real rules when trimming.
 - Preserve repository merge defaults and hooks. This is GitHub: publish with
-  `git push` and `gh`, specifying `--repo tyclab/flakelab`. gitpublisher is
+  `git push` and `gh`, specifying `--repo tyclab/herdr-lab`. gitpublisher is
   GitLab-only. Never force-rewrite a shared branch.
 - A tycswap release is pinned by `.github/workflows/tycswap-pin.yml`, which
   tycswap's Release workflow starts after publishing, in a pull request that

@@ -1,0 +1,4 @@
+#!/usr/bin/env zsh
+set -uo pipefail
+node "${0:A:h}/../config/herdr-lab/agent-helpers/parse.test.mjs" || exit $?
+exec node "${0:A:h}/../config/herdr-lab/ownership.test.mjs"

@@ -11,12 +11,17 @@ can reach the live core, the Codex server, tmux or the real process list.
 import argparse
 import contextlib
 import copy
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import pty
 import re
+import select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -134,6 +139,30 @@ class FakeCore:
                 reply.update(jsonrpc="2.0", id=request["id"])
                 stream.write(json.dumps(reply).encode() + b"\n")
                 stream.flush()
+                if request["method"] == "hello" and params.get("framed"):
+                    self.first_paint(stream)
+                    return
+
+    def first_paint(self, stream):
+        """The released observer handshake with a recorded native first paint."""
+        channel, kind, size = struct.unpack("<IBI", stream.read(9))
+        request = json.loads(stream.read(size))
+        assert (channel, kind, request["method"]) == (0, 0, "terminal.attach")
+        info = copy.deepcopy(self.terminal(request["params"]))
+        self.calls.append((request["method"], request["params"]))
+
+        def frame(channel, kind, data):
+            stream.write(struct.pack("<IBI", channel, kind, len(data)) + data)
+
+        frame(0, 0, json.dumps({"id": request["id"], "result": {"channel": 7, "terminal": info}}).encode())
+        frame(7, 3, struct.pack("<HH", info["cols"], info["rows"]))
+        frame(7, 0, info["paint"].encode())
+        stream.flush()
+        header = stream.read(9)
+        if header:
+            channel, kind, size = struct.unpack("<IBI", header)
+            assert (channel, kind) == (7, 1)
+            stream.read(size)
 
     def terminal(self, params):
         if params.get("terminal") not in self.terminals:
@@ -278,6 +307,145 @@ class BindingTest(Case):
         self.assertEqual((herdr_host.hosts(info, SID_A), herdr_host.hosts(info, SID_B)), (False, True))
 
 
+class IdentityTest(Case):
+    def relay(self):
+        spec = importlib.util.spec_from_file_location("herdr_codex_relay", LIB / "tycsnap-codex.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_title_capture_recovers_the_new_conversation_before_autosave(self):
+        relay = self.relay()
+        lane = self.core.add(labels=codex(SID_A))
+        self.rollout(SID_B, ("model-b", "high"))
+        with self.environ():
+            capture = relay.HerdrIdentity(self.core.path, lane)
+            capture.pending(SID_B[:29])
+        # A holder loss removes the title. Only the durable prefix remains.
+        self.core.terminals[lane]["title"] = ""
+        result = self.host("recover", HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().split(US), ["codex", SID_B, "model-b", "high"])
+        self.assertEqual(self.core.terminals[lane]["labels"]["flakelab.session"], SID_B)
+        self.assertEqual(self.core.terminals[lane]["labels"]["flakelab.session-prefix"], "")
+
+    def test_native_title_is_saved_before_it_reaches_the_terminal_view(self):
+        lane = self.core.add(labels=codex(SID_A))
+        self.rollout(SID_B, ("model-b", "high"))
+        client = self.bin / "codex"
+        client.write_text(f"#!{sys.executable}\nimport sys\n"
+                          "if sys.argv[1:3] != ['features', 'list']:\n"
+                          f"    print('\\x1b]2;{SID_B}\\x07', end='', flush=True)\n")
+        master, slave = pty.openpty()
+        try:
+            process = subprocess.Popen([sys.executable, str(LIB / "tycsnap-codex.py"), "--herdr", "--worktree"],
+                                       env={**self.env, "HC_TERMINAL_ID": lane, "HC_TERMINAL_SOCKET": self.core.path},
+                                       stdin=subprocess.DEVNULL, stdout=slave, stderr=subprocess.PIPE)
+            os.close(slave)
+            slave = None
+            data = b""
+            while b"\x07" not in data:
+                self.assertTrue(select.select([master], [], [], 5)[0], "native title did not reach the view")
+                data += os.read(master, 4096)
+            labels = self.core.terminals[lane]["labels"]
+            self.assertEqual(labels["flakelab.session"], SID_B)
+            self.assertIn(SID_B.encode(), data)
+            self.assertEqual(process.wait(timeout=5), 0)
+            process.stderr.close()
+        finally:
+            os.close(master)
+            if slave is not None:
+                os.close(slave)
+
+    def test_first_native_title_persists_identity_and_selection(self):
+        relay = self.relay()
+        lane = self.core.add(labels=codex(""))
+        self.rollout(SID_A, ("model-a", "ultra"))
+        with self.environ():
+            capture = relay.HerdrIdentity(self.core.path, lane)
+            capture.pending(SID_A)
+            capture.record(capture.resolve(SID_A))
+        result = self.host("recover", HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path)
+        self.assertEqual(result.stdout.strip().split(US), ["codex", SID_A, "model-a", "ultra"])
+        self.assertEqual(self.core.terminals[lane]["labels"]["flakelab.session-prefix"], "")
+
+    def test_ambiguous_pending_title_never_recovers_the_previous_conversation(self):
+        lane = self.core.add(labels={**codex(SID_A), "flakelab.session-prefix": SID_B[:29]})
+        self.rollout(SID_B)
+        self.rollout(SID_B[:-1] + "f")
+        result = self.host("recover", HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("does not resolve to one", result.stderr)
+
+    def test_an_unknown_replacement_title_reports_identity_loss(self):
+        relay = self.relay()
+        lane = self.core.add(labels=codex(SID_A))
+        with self.environ():
+            capture = relay.HerdrIdentity(self.core.path, lane)
+            capture.pending("")
+        result = self.host("recover", HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("does not resolve to one", result.stderr)
+
+    def test_a_replaced_terminal_process_cannot_receive_an_old_observers_update(self):
+        relay = self.relay()
+        lane = self.core.add(labels=codex(SID_A))
+        with self.environ():
+            capture = relay.HerdrIdentity(self.core.path, lane)
+            self.core.terminals[lane]["pid"] += 1
+            with self.assertRaisesRegex(Refusal, "terminal changed"):
+                capture.record({"session": SID_B})
+        self.assertEqual(self.core.terminals[lane]["labels"]["flakelab.session"], SID_A)
+
+    def test_claude_hook_records_a_native_switch_before_autosave(self):
+        lane = self.core.add(labels=claude(SID_A))
+        # Claude 2.1.334 emits SessionStart:resume before registry.sessionId changes.
+        payload = {"session_id": SID_B, "hook_event_name": "SessionStart", "source": "resume",
+                   "model": {"id": "claude-fable"}, "effort": {"level": "xhigh"}}
+        with (self.environ(HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path),
+              mock.patch("claude_control.hook_emitter", return_value={"sessionId": SID_A}),
+              mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload)))):
+            herdr_host.capture(None)
+        result = self.host("recover", HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path)
+        self.assertEqual(result.stdout.strip().split(US), ["claude", SID_B, "claude-fable", "xhigh"])
+
+    def test_claude_clear_keeps_the_native_selection_omitted_from_its_hook(self):
+        lane = self.core.add(labels={**claude(SID_A), "flakelab.model": "claude-opus-5-5", "flakelab.effort": "xhigh"})
+        payload = {"session_id": SID_B, "hook_event_name": "SessionStart", "source": "clear"}
+        with (self.environ(HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path),
+              mock.patch("claude_control.hook_emitter", return_value={"sessionId": SID_B}),
+              mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload)))):
+            herdr_host.capture(None)
+        labels = self.core.terminals[lane]["labels"]
+        self.assertEqual((labels["flakelab.session"], labels["flakelab.model"], labels["flakelab.effort"]),
+                         (SID_B, "claude-opus-5-5", "xhigh"))
+
+    def test_stale_statusline_cannot_undo_a_resume_hook_while_registry_catches_up(self):
+        lane = self.core.add(labels=claude(SID_B))
+        with (self.environ(HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path),
+              mock.patch("claude_control.current", return_value={"session": SID_A}),
+              mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"session_id": SID_A})))):
+            with self.assertRaisesRegex(Refusal, "previous conversation"):
+                herdr_host.capture(None)
+        self.assertEqual(self.core.terminals[lane]["labels"]["flakelab.session"], SID_B)
+
+    def test_autosave_cannot_replace_the_native_hook_with_the_previous_registry_id(self):
+        lane = self.core.add(labels={**claude(SID_B), "flakelab.identity-source": "native"})
+        result = self.host("label", lane, "flakelab.session=" + SID_A, "--owned", "claude")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.core.terminals[lane]["labels"]["flakelab.session"], SID_B)
+        self.assertEqual(self.host("label", lane, "flakelab.restored=123", "--owned", "claude").returncode, 0)
+
+    def test_a_nested_claude_hook_cannot_replace_the_foreground_conversation(self):
+        lane = self.core.add(labels=claude(SID_A))
+        with (self.environ(HC_TERMINAL_ID=lane, HC_TERMINAL_SOCKET=self.core.path),
+              mock.patch("claude_control.current", return_value={"session": SID_A}),
+              mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"session_id": SID_B})))):
+            with self.assertRaisesRegex(Refusal, "changed conversation"):
+                herdr_host.capture(None)
+        self.assertEqual(self.core.terminals[lane]["labels"]["flakelab.session"], SID_A)
+
+
 class CallerTest(Case):
     def caller(self, explicit=None, **env):
         with self.environ(**env), Core() as core:
@@ -329,7 +497,7 @@ class CallerTest(Case):
         self.assertIsNone(self.caller())
 
     def test_unknown_explicit_parent_starts_nothing(self):
-        proc = self.host("run", "--tool", "codex", "--cwd", str(self.work), "--title", "x", "--parent", SID_B, "--", "zsh")
+        proc = self.host("run", "--tool", "codex", "--cwd", str(self.work), "--title", "x", "--parent", "missing-terminal", "--", "zsh")
         self.assertEqual((proc.returncode, self.calls("terminal.run")), (1, []))
 
 
@@ -377,6 +545,45 @@ class RunTest(Case):
         lead = self.core.add(labels=claude(SID_A))
         _, params = self.run_host("--parent", lead)
         self.assertEqual((params.get("parent"), params.get("outlive_parent"), "no_parent" in params), (lead, True, False))
+
+    def test_worker_keeps_its_original_parent_conversation_after_the_lead_switches(self):
+        lead = self.core.add(labels=codex(SID_A), title=SID_A)
+        old_worker, _ = self.run_host("--parent", lead)
+        self.core.terminals[lead]["title"] = SID_B
+        new_worker, _ = self.run_host("--parent", lead)
+        self.assertEqual(
+            [self.core.terminals[worker]["labels"]["flakelab.parent-session"] for worker in (old_worker, new_worker)],
+            [SID_A, SID_B])
+
+    def test_old_native_caller_finds_its_parent_through_existing_workers_after_a_switch(self):
+        lead = self.core.add(labels=codex(SID_A), title=SID_A)
+        self.run_host(CODEX_THREAD_ID=SID_A)
+        self.core.terminals[lead]["title"] = SID_B
+        _, later = self.run_host(CODEX_THREAD_ID=SID_A)
+        self.assertEqual((later.get("parent"), later["labels"]["flakelab.parent-session"]), (lead, SID_A))
+        _, explicit = self.run_host("--parent", SID_A, CODEX_THREAD_ID=SID_C)
+        self.assertEqual((explicit.get("parent"), explicit["labels"]["flakelab.parent-session"]), (lead, SID_A))
+
+    def test_a_native_owner_is_retained_when_it_has_no_physical_view(self):
+        self.core.add(labels=codex(SID_B), title=SID_B)
+        for hints, env in (([], {"CODEX_THREAD_ID": SID_A}), ([], {"CLAUDE_CODE_SESSION_ID": SID_A}),
+                           (["--parent", SID_A], {"CODEX_THREAD_ID": SID_C})):
+            with self.subTest(hints=hints, env=env):
+                _, params = self.run_host(*hints, **env)
+                self.assertEqual((params.get("parent"), params.get("no_parent"),
+                                  params["labels"].get("flakelab.parent-session")), (None, True, SID_A))
+
+    def test_ambiguous_historical_parent_keeps_logical_ownership_without_guessing_a_view(self):
+        for current in (SID_B, SID_C):
+            lead = self.core.add(labels=codex(current), title=current)
+            self.core.add(parent=lead, labels={**codex(SID_D), "flakelab.parent-session": SID_A})
+        _, params = self.run_host("--parent", SID_A)
+        self.assertEqual((params.get("parent"), params["labels"]["flakelab.parent-session"]), (None, SID_A))
+
+    def test_an_explicit_lead_keeps_no_inherited_native_parent(self):
+        _, params = self.run_host("--lead", CODEX_THREAD_ID=SID_A)
+        self.assertTrue(params["no_parent"])
+        self.assertNotIn("flakelab.parent-session", params["labels"])
 
     def test_worker_has_no_tab_and_writes_no_document(self):
         lead = self.core.add(labels=claude(SID_A))
@@ -541,6 +748,33 @@ class LabelTest(Case):
 
 
 class SessionsTest(Case):
+    def test_state_reports_a_held_restore_without_querying_the_model_server(self):
+        self.core.add(labels=codex(SID_C), title="flakelab: restore held",
+                      status={"app": "flakelab", "state": "blocked", "kind": "question"})
+        proc = self.sessions("--state", SID_C)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["state"], "held")
+        log = (self.tmp / "stub.log").read_text() if (self.tmp / "stub.log").exists() else ""
+        self.assertNotIn("codex-threads state", log)
+
+    def test_lab_lists_a_held_conversation_before_its_client_starts(self):
+        lane = self.core.add(labels={**codex(SID_C), "flakelab.model": "selected-model", "flakelab.effort": "high"},
+                             title="flakelab: restore held", status={"app": "flakelab", "state": "blocked"})
+        proc = self.sessions("--json", FLAKELAB_SESSION_SCOPE="host")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = json.loads(proc.stdout)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["session"], rows[0]["state"], rows[0]["model"]),
+                         (SID_C, "held", "selected-model"))
+        self.assertIn(lane, proc.stdout)
+
+    def test_lab_controls_refuse_a_session_outside_its_core(self):
+        proc = self.sessions("--steer", SID_C, "--prompt", "hello", FLAKELAB_SESSION_SCOPE="host")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        log = (self.tmp / "stub.log").read_text() if (self.tmp / "stub.log").exists() else ""
+        self.assertNotIn("codex-threads send", log)
+        self.assertEqual(self.calls("terminal.keys") + self.calls("terminal.send"), [])
+
     """claude-sessions with FLAKELAB_SESSIONS_BACKEND=herdr against the fake core."""
 
     def start_lane(self):
@@ -586,6 +820,21 @@ class SessionsTest(Case):
         self.assertEqual(json.loads(proc.stdout).get("window"), lane, proc.stderr)
         proc = self.sessions("--read", SID_A)
         self.assertEqual((proc.returncode, proc.stdout), (0, "the lane's screen\n"), proc.stderr)
+
+    def test_interactive_claude_start_uses_the_native_hook_launcher(self):
+        proc = self.sessions("--start", "claude", str(self.work), "--detach")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        command = self.calls("terminal.run")[0]["argv"][2]
+        self.assertIn("FLAKELAB_CLAUDE_PROMPT_PID=$PPID", command)
+        self.assertIn("/lib/claude_lane.py launch --", command)
+
+    def test_interactive_claude_arguments_and_provider_reach_the_hook_launcher(self):
+        proc = self.sessions("--start", "claude", str(self.work), "--detach", "--", "--model", "fable",
+                             ANTHROPIC_API_KEY="fixture-only")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        started = self.calls("terminal.run")[0]
+        self.assertIn("/lib/claude_lane.py launch ANTHROPIC_API_KEY -- --model fable", started["argv"][2])
+        self.assertEqual(started["env"]["ANTHROPIC_API_KEY"], "fixture-only")
 
     def test_recover_without_a_binding_opens_the_login_shell_on_the_saved_path(self):
         saved = f"{self.tmp}/herdr-path{os.pathsep}{SYSTEM_PATH}"
@@ -685,22 +934,56 @@ class SessionsTest(Case):
         (project / f"{SID_A}.jsonl").write_text('{"type":"user","message":{"content":"hello"}}\n')
         return self.core.add(labels=claude(SID_A), status={"app": "claude-code", "state": "idle"})
 
-    def test_send_to_claude_uses_herdrs_send_on_its_terminal(self):
-        lead = self.claude_transcript()
-        proc = self.sessions("--send", SID_A, "--prompt", "hi")
-        self.assertEqual((proc.returncode, self.calls("terminal.send")), (0, [{"terminal": lead, "text": "hi"}]), proc.stderr)
+    def claude_inbox(self):
+        # SO_PEERCRED reports this test process. Its recorded /proc fixture
+        # supplies the native executable and start time checked by the client.
+        pid = os.getpid()
+        self.claude_process(pid, SID_A)
+        inbox = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 
-    def test_send_to_claude_refuses_control_characters(self):
-        # An escape would end Herdr's bracketed paste: "\r1" would then submit and answer a dialog.
-        self.claude_transcript()
-        proc = self.sessions("--send", SID_A, "--prompt", "hi\x1b[201~\r1")
-        self.assertEqual((proc.returncode, self.calls("terminal.send"), "control characters" in proc.stderr), (1, [], True), proc.stderr)
+        def stop_inbox():
+            with contextlib.suppress(OSError):
+                inbox.shutdown(socket.SHUT_RDWR)
+            inbox.close()
 
-    def test_send_to_claude_keeps_lines_and_tabs(self):
-        lead = self.claude_transcript()
-        proc = self.sessions("--send", SID_A, "--prompt", "first line\r\n\tsecond line")
-        self.assertEqual((proc.returncode, self.calls("terminal.send")),
-                         (0, [{"terminal": lead, "text": "first line\n\tsecond line"}]), proc.stderr)
+        self.addCleanup(stop_inbox)
+        endpoint = str(Path(self.core.path).with_name("claude.sock"))
+        inbox.bind(endpoint)
+        inbox.listen(4)
+        frames = []
+
+        def receive():
+            while True:
+                try:
+                    conn, _ = inbox.accept()
+                except (OSError, socket.timeout):
+                    return
+                with conn, conn.makefile("rb") as stream:
+                    frames.append(json.loads(stream.readline()))
+
+        threading.Thread(target=receive, daemon=True).start()
+        entry = self.home / f".claude/sessions/{pid}.json"
+        native = json.loads(entry.read_text())
+        native["messagingSocketPath"] = endpoint
+        entry.write_text(json.dumps(native))
+        self.core.add(labels=claude(SID_A), pid=pid, status={"app": "claude-code", "state": "idle"})
+        return frames
+
+    def test_send_and_steer_deliver_distinct_native_priorities(self):
+        frames = self.claude_inbox()
+        for action in ("send", "steer"):
+            proc = self.sessions("--" + action, SID_A, "--prompt", "hi")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([frame["priority"] for frame in frames], ["next", "now"])
+        self.assertEqual(self.calls("terminal.send") + self.calls("terminal.keys"), [])
+
+    def test_native_message_keeps_literal_text_without_terminal_input(self):
+        frames = self.claude_inbox()
+        text = "first\r\n\tline\x1b[201~\r1"
+        proc = self.sessions("--send", SID_A, "--prompt", text)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(frames[0]["message"]["content"], text)
+        self.assertEqual(self.calls("terminal.send") + self.calls("terminal.keys"), [])
 
     def test_close_does_not_take_an_unanswered_lookup_for_a_closed_lane(self):
         # The lane leaves the second listing and the core stops answering: its end is unproven.
@@ -718,11 +1001,11 @@ class SessionsTest(Case):
         log = (self.tmp / "stub.log").read_text()
         self.assertEqual((proc.returncode, "nothing was archived" in proc.stderr, f"archive {SID_C}" in log), (1, True, False), proc.stderr)
 
-    def test_compact_of_claude_is_refused(self):
-        self.claude_transcript()
+    def test_compact_of_claude_uses_native_command_after_styled_input_guards(self):
+        self.echo_keys(self.claude_at_rest())
         proc = self.sessions("--compact", SID_A)
-        self.assertEqual((proc.returncode, "--compact is for Codex" in proc.stderr,
-                          self.calls("terminal.send") + self.calls("terminal.keys")), (1, True, []))
+        self.assertEqual((proc.returncode, [p["keys"] for p in self.calls("terminal.keys")]),
+                         (0, [list("/compact"), ["enter"]]), proc.stderr)
     def test_close_removes_a_finished_herdr_lane(self):
         self.start_lane()
         lane = next(iter(self.core.terminals))
@@ -733,8 +1016,8 @@ class SessionsTest(Case):
         """A Claude Code process in the suite's /proc, idle, with its registry entry."""
         proc = self.tmp / "proc" / str(pid)
         (proc / "fd").mkdir(parents=True)
-        exe = self.tmp / "versions" / "claude"
-        exe.parent.mkdir(exist_ok=True)
+        exe = self.home / ".local/share/claude/versions/2.1.332"
+        exe.parent.mkdir(parents=True, exist_ok=True)
         exe.touch()
         (proc / "exe").symlink_to(exe)
         (proc / "cwd").symlink_to(self.work)
@@ -744,7 +1027,7 @@ class SessionsTest(Case):
         registry = self.home / ".claude/sessions"
         registry.mkdir(parents=True, exist_ok=True)
         (registry / f"{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": sid, "startedAt": 1, "procStart": "1000",
-                                                         "status": "idle", "cwd": str(self.work)}))
+                                                         "status": "idle", "cwd": str(self.work), "version": "2.1.332"}))
 
     def claude_started(self, pid, ticks, parent=1):
         """/proc/<pid>/stat with its start time (field 22); new ticks mean another process."""
@@ -758,8 +1041,11 @@ class SessionsTest(Case):
         project.mkdir(parents=True, exist_ok=True)
         (project / f"{SID_A}.jsonl").write_text(json.dumps({"type": "assistant", "message": {"stop_reason": "end_turn"}}) + "\n")
         rule = "─" * 20
+        fixture = json.loads((LIB / "testdata/herdr/claude-input-paints.json").read_text())
+        paint = fixture["plain_with_dim_suggestion"].replace("\x1b[2msuggested next input", typed or "\x1b[2msuggested next input")
         return self.core.add(labels=claude(SID_A), pid=4101, status={"app": "claude-code", "state": "idle"},
-                             screen=f"done\n{rule}\n❯ {typed}\n{rule}\n  ? for shortcuts\n")
+                             screen=f"done\n{rule}\n❯ {typed}\n{rule}\n  ? for shortcuts\n",
+                             paint=paint, rows=fixture["rows"], cols=fixture["cols"], title="pilot-ansi-source")
 
     def echo_keys(self, lane):
         """The terminal shows typed characters in its box; Enter after /exit ends Claude."""
@@ -771,9 +1057,10 @@ class SessionsTest(Case):
             else:
                 info = self.core.terminals[lane]
                 info["screen"] = info["screen"].replace("❯ ", "❯ " + "".join(params["keys"]), 1)
+                info["paint"] = info["paint"].replace("\x1b[2msuggested next input", "".join(params["keys"]), 1)
         self.core.hook = hook
 
-    def test_close_types_exit_into_an_empty_box_and_submits_it_once_shown(self):
+    def test_close_ignores_a_dim_suggestion_and_submits_exit_once_shown(self):
         self.echo_keys(self.claude_at_rest())
         proc = self.sessions("--close", SID_A)
         keys = [params["keys"] for params in self.calls("terminal.keys")]
@@ -781,10 +1068,9 @@ class SessionsTest(Case):
                          (0, [["/", "e", "x", "i", "t"], ["enter"]], True), proc.stderr)
 
     def test_close_types_nothing_into_a_box_holding_text(self):
-        # Plain text cannot tell a person's draft from a dim placeholder: both keep the terminal.
         self.echo_keys(self.claude_at_rest(typed="my draft"))
         proc = self.sessions("--close", SID_A)
-        self.assertEqual((proc.returncode, self.calls("terminal.keys"), "is not empty" in proc.stderr), (1, [], True), proc.stderr)
+        self.assertEqual((proc.returncode, self.calls("terminal.keys"), "unsent draft" in proc.stderr), (1, [], True), proc.stderr)
 
     def test_close_presses_no_enter_unless_the_box_shows_exactly_exit(self):
         # Keys that never showed up, or a person typing meanwhile, are never submitted.

@@ -6,8 +6,8 @@
 # Once per pane, store, account and window; never into a pane that
 # works, shows a dialog, is in copy mode or holds typed text, nor into one a restore
 # brought back before a person or a lead said to go on. The tmux transport
-# sends Enter only after its pane shows the line; in a Herdr terminal, Herdr's
-# own send delivers it only while the agent is idle and nobody is typing.
+# sends Enter only after its pane shows the line; a Herdr terminal is observed
+# with its input styling before the native Claude inbox receives the message.
 emulate -L zsh
 setopt pipefail extended_glob
 
@@ -114,7 +114,7 @@ restore_held() { # restore time, native Claude pid
 
 source "${0:A:h}/lib/claude_input.zsh" || exit 1
 claude_capture() {
-  if [[ "$1" == h* ]]; then herdr read "${1#h}" 2>/dev/null
+  if [[ "$1" == h* ]]; then python3 "${SCRIPT_DIR}/lib/claude_control.py" wake-screen --terminal "${1#h}" 2>/dev/null
   else tmux capture-pane -e -p -t "$1" 2>/dev/null
   fi
 }
@@ -150,7 +150,7 @@ panes | while read -r pane mode cmd top restored; do
   [[ "$store" == fable ]] && login="Fable login" || login="shared login"
   msg="flakelab: the ${login} is on an account with room now (account ${acct}); go on where you stopped."
   if [[ "$pane" == h* ]]; then
-    print -rn -- "$msg" | herdr send "${pane#h}" --if idle >/dev/null || continue
+    print -rn -- "$msg" | python3 "${SCRIPT_DIR}/lib/claude_control.py" wake-send --terminal "${pane#h}" >/dev/null || continue
   else
     tmux send-keys -t "$pane" -l "$msg" || continue
     sleep "${FLAKELAB_WAKE_SETTLE:-0.5}"
