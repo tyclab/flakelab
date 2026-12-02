@@ -1,0 +1,68 @@
+--- a/agent-columns/main.js
++++ b/agent-columns/main.js
+@@ -1,4 +1,5 @@
+ import { View, div, svg, image } from "gpui-kit";
++import { parentKey, previousParentSession } from "./ownership.js";
+ import { h_flex, v_flex, InputState, Input } from "gpui-base";
+ import { theme, window, terminals, agents, spaces, panes, props, run, setAgentOrder, layout, shared, setShared } from "herdr";
+ 
+@@ -10,7 +11,8 @@
+ const STATES = [
+   { key: "blocked", label: "Needs you", get color() { return theme().blocked; } },
+   { key: "working", label: "Working", get color() { return theme().working; } },
+-  { key: "done", also: "idle", label: "Done", get color() { return theme().done; } },
++  { key: "idle", label: "Idle", get color() { return theme().idle; } },
++  { key: "done", label: "Finished", get color() { return theme().done; } },
+   { key: "error", label: "Failed", color: "#ef4444" },
+   { key: "archived", label: "Archived", get color() { return theme().dim; } },
+ ].map((s) => Object.defineProperty(s, "wash", { get() { return s.color + "26"; } }));
+@@ -33,7 +35,7 @@
+   if (v === "terminal") { run("layout.show", { id: "workspace" }); run("layout.hide", { id: "cols-cards" }); return; }
+   run("layout.show", { id: "cols-cards" });
+   if (v === "board") { run("layout.hide", { id: "workspace" }); run("layout.resize", { id: "cols-cards", weight: 1 }); }
+-  else { run("layout.show", { id: "workspace" }); run("layout.resize", { id: "cols-cards", px: 355 }); }
++  else { run("layout.show", { id: "workspace" }); run("layout.resize", { id: "cols-cards", weight: 2 }); }
+ };
+ const matches = (a) => {
+   const q = (shared("agent-columns.filter") ?? "").trim().toLowerCase();
+@@ -61,7 +63,8 @@
+     const all = terminals();
+     const me = all.find((x) => x.address === a.address);
+     const parent = me?.parent && agents().find((x) => x.address === me.parent);
+-    const kids = all.filter((x) => x.parent === a.address && x.state === "live").length;
++    const previousOwner = previousParentSession(me, all);
++    const kids = all.filter((x) => parentKey(x, all) === a.address && x.state === "live").length;
+     const mins = Math.floor((Date.now() - this.observed[a.address].at) / 60000);
+     const elapsed = mins ? `${mins}m observed` : "<1m observed";
+     return h_flex().id(`agent-${a.address}`).w_full().h(86).flex_none().rounded(7).overflow_hidden()
+@@ -71,8 +74,9 @@
+       .child(v_flex().flex_1().min_w(0).px(12).py(10).gap(7)
+         .child(h_flex().gap(7).items_center().text_size(10).text_color(C.muted)
+           .child(icon(a.program, 15)).child(div().truncate().child(a.program.name)).child(div().flex_1())
+-          .when(Boolean(me?.parent) && !grouped, (el) => el.child(div().max_w(120).truncate().px(5).rounded(4).bg(theme().selected).text_color(C.violet)
+-            .child(`↳ sub-agent of ${parent?.tab_name ?? me.parent}`)))
++          .when(Boolean(me?.parent || previousOwner) && (!grouped || previousOwner), (el) => el.child(div().max_w(120).truncate().px(5).rounded(4).bg(theme().selected).text_color(C.violet)
++            .tooltip(previousOwner ? `Worker of conversation ${previousOwner}` : `Worker of ${parent?.tab_name ?? me.parent}`)
++            .child(previousOwner ? `↳ conversation ${previousOwner.slice(0, 8)}` : `↳ sub-agent of ${parent?.tab_name ?? me.parent}`)))
+           .when(kids > 0, (el) => el.child(div().flex_none().px(5).rounded(4).bg(theme().selected).text_color(C.violet)
+             .child(`${kids} sub-agent${kids > 1 ? "s" : ""}`))).child(div().child(a.address)))
+         .child(h_flex().items_center().gap(6)
+@@ -93,7 +97,8 @@
+   // A parent with sub-agents in the same column becomes one framed group: the parent
+   // full width, its children indented. Anything else stays a plain card.
+   groups(cards, state) {
+-    const parentOf = Object.fromEntries(terminals().filter((x) => x.parent).map((x) => [x.address, x.parent]));
++    const all = terminals();
++    const parentOf = Object.fromEntries(all.map((x) => [x.address, parentKey(x, all)]));
+     const here = new Set(cards.map((a) => a.address));
+     const kidsOf = (addr) => cards.filter((c) => parentOf[c.address] === addr);
+     const nest = (a, depth) => [
+@@ -109,7 +114,7 @@
+       // Sub-agent whose parent is in another column: one group per parent, headed by its name.
+       if (seen.has(p)) return [];
+       seen.add(p);
+-      const name = agents().find((x) => x.address === p)?.tab_name ?? p;
++      const name = p.startsWith("conversation:") ? `Conversation ${p.slice(13, 21)}` : agents().find((x) => x.address === p)?.tab_name ?? p;
+       return [frame([
+         div().px(4).text_size(10).text_color(C.violet).truncate().child(`↳ ${name}`),
+         ...cards.filter((c) => parentOf[c.address] === p).flatMap((k) => nest(k, 1)),

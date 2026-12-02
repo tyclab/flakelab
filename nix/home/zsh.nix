@@ -129,6 +129,9 @@ in
       fi
 
       ${homeJump}
+      ${lib.optionalString (
+        isWsl && cfg.sessionsBackend == "herdr"
+      ) "typeset -g FLAKELAB_TYCSNAP_HOST=herdr"}
       ${lib.optionalString isWsl "source ${../../files/scripts/lib/tycsnap.zsh}"}
 
       # `bwu` unlocks on the TTY and parks the per-unlock token in a mode-600 file

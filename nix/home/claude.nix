@@ -215,14 +215,14 @@ let
   # pinned shell repeats on every reading. The subshell gives up the statusline's stdout, or
   # Claude Code would wait for the tick before it draws the line. `start --check` prints one line
   # first when the session runs on the other store than its model's (tycswap DESIGN A108).
-  # Native statusline callbacks carry current model/effort even before the first
-  # prompt and after a session-only selection change. Keep only that small record
-  # for Herdr recovery; last assistant metadata may already be out of date.
+  # The statusline is also handed the session's current model and effort, at startup and on a
+  # change: lib/claude_selection.py keeps only those two, in the background, so `flakelab
+  # sessions` resumes a restored session on them instead of the defaults. This wrapper runs with
+  # the auto-switch or the Herdr backend; elsewhere the statusline stays the plugin alone.
+  claudeSelection = cfg.sessionsBackend == "herdr";
   claudeStatuslineObserve = pkgs.writeShellScript "flakelab-claude-statusline" ''
     input=$(cat)
-    ${lib.optionalString (cfg.sessionsBackend == "herdr") ''
-      printf '%s' "$input" | ${lib.getExe pkgs.python3} ${../../files/scripts/lib/claude_selection.py}
-    ''}
+    printf '%s' "$input" | ${lib.getExe pkgs.python3} ${../../files/scripts/lib/claude_selection.py} >/dev/null 2>&1 &
     ${lib.optionalString tycswapHook ''
       (
         events=$(printf '%s' "$input" | ${lib.getExe pkgs.tycswap} auto --observe --json 2>/dev/null |
@@ -236,10 +236,7 @@ let
   claudeStatuslineArg = lib.optionalString (statuslineMarketplace != null) (
     "--arg statusline "
     + lib.escapeShellArg (
-      if tycswapHook || cfg.sessionsBackend == "herdr" then
-        "${claudeStatuslineObserve}"
-      else
-        claudeStatuslinePlugin
+      if tycswapHook || claudeSelection then "${claudeStatuslineObserve}" else claudeStatuslinePlugin
     )
   );
   claudeStatuslineOurs = ''((.statusLine.command // "") | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$|/statusbar/\\*/ \\| sort -V \\| tail -1\\)statusline-command\\.sh\"$"))'';
@@ -360,12 +357,13 @@ in
       executable = true;
       text =
         builtins.replaceStrings
-          [ "#!/usr/bin/env bash" "@realpath@" "@python@" "@picker@" ]
+          [ "#!/usr/bin/env bash" "@realpath@" "@python@" "@picker@" "@lane@" ]
           [
             "#!${pkgs.bash}/bin/bash"
             "${pkgs.coreutils}/bin/realpath"
             "${pkgs.python3}/bin/python3"
             "${../../files/scripts/lib/claude-model-picker.py}"
+            "${../../files/scripts}/lib/claude_lane.py"
           ]
           (builtins.readFile ../../files/scripts/claude-start-launcher);
     };

@@ -30,6 +30,26 @@ module.loader.exec_module(relay)
 
 
 class CodexTitle(unittest.TestCase):
+    def test_herdr_keeps_native_arguments_when_the_shared_launch_is_not_used(self):
+        class ExecCalled(Exception):
+            pass
+
+        with (patch.dict(os.environ, {}, clear=True),
+              patch.object(relay, "shared_launch", return_value=None),
+              patch.object(relay.os, "execvp", side_effect=ExecCalled) as execute):
+            for args in (["--worktree"], ["--add-dir", "another dir"], ["-p", "custom"],
+                         ["--remote", "ws://example.invalid"], []):
+                with self.assertRaises(ExecCalled):
+                    relay.herdr(args)
+                self.assertEqual(execute.call_args.args, ("codex", ["codex", *args]))
+
+    def test_herdr_observes_native_only_modes_without_a_configuration_override(self):
+        with (patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/fixture"}, clear=True),
+              patch.object(relay.os, "isatty", return_value=True),
+              patch.object(relay, "HerdrIdentity"), patch.object(relay, "exec_observed") as execute):
+            relay.herdr(["--worktree"])
+            self.assertEqual(execute.call_args.args[0], ["codex", "--worktree"])
+
     def test_fragmented_native_titles_only(self):
         parser = relay.Titles()
         prefix = SID[:29]
@@ -40,6 +60,15 @@ class CodexTitle(unittest.TestCase):
                     for title in parser.consume(output[start:start + size])]
             self.assertEqual(seen, [prefix, C, "", "", ""])
             self.assertEqual(parser.body, b"")
+
+    def test_native_status_reports_refresh_metadata_without_becoming_a_title(self):
+        data = (f"\x1b]2;{SID}\x07\x1b]7501;state=idle:app=codex\x1b\\").encode()
+        for size in (1, 7, len(data)):
+            parser = relay.Titles(status_updates=True)
+            results = [event for start in range(0, len(data), size)
+                       for event in parser.consume(data[start:start + size])]
+            self.assertEqual(results, [SID, None])
+        self.assertEqual(relay.Titles().consume(data), [SID])
 
     def test_other_control_strings_cannot_supply_a_title(self):
         parser = relay.Titles()
@@ -122,7 +151,10 @@ class Tabs(unittest.TestCase):
         self.proc = self.base / "proc"
         self.boot = self.base / "boot"
         self.boot.write_text("aaaaaaaaaaaa")
-        self.env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.base / "state"),
+        # An agent's shell on a Herdr box must not reach its live core from here.
+        inherited = {k: v for k, v in os.environ.items() if not k.startswith("HC_") and k != "FLAKELAB_SESSIONS_BACKEND"}
+        self.env = dict(inherited, HC_SOCKET="/nonexistent/flakelab-test-no-core.sock",
+                        HOME=str(self.home), XDG_STATE_HOME=str(self.base / "state"),
                         PATH=f"{self.bin}:{SCRIPTS}:{os.environ['PATH']}", WSL_DISTRO_NAME="test",
                         FLAKELAB_BOOT_ID_FILE=str(self.boot), FLAKELAB_MACHINE_ID_FILE=str(self.base / "missing"),
                         FLAKELAB_STATE_ROOT=str(self.base), FLAKELAB_PROC_ROOT=str(self.proc))
@@ -161,8 +193,9 @@ class Tabs(unittest.TestCase):
         fd = self.proc / pid / "fd"
         (fd / str(3 + len(list(fd.iterdir())))).symlink_to(transcript)
 
-    def cli(self, *args, pane=A, pid="10", env=None):
-        run = subprocess.run([CMD, *args], cwd=self.cwd, capture_output=True, text=True,
+    def cli(self, *args, pane=A, pid="10", env=None, stdin=""):
+        # stdin is never the terminal running the suite: a restore hold would read it.
+        run = subprocess.run([CMD, *args], cwd=self.cwd, capture_output=True, text=True, input=stdin,
                              env=dict(self.env, WT_SESSION=pane, FLAKELAB_TYCSNAP_OWNER=pid, **(env or {})))
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout
@@ -248,6 +281,17 @@ class Tabs(unittest.TestCase):
         self.assertEqual(key, "FLAKELAB_TYCSNAP_SOURCE")
         return {key: token}
 
+    def test_open_without_tmux_restores_claude_on_its_reported_selection(self):
+        self.stub("tmux", "exit 1")
+        record = self.home / ".local/state/flakelab/claude-selection" / f"{SID}.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"model": "claude-fable-5-2", "effort": "xhigh"}')
+        source = self.open_saved_request()
+        self.state("enter", env=source)
+        self.cli("--restore-tab")
+        self.assertEqual((self.home / "claude-args").read_text().splitlines(),
+                         ["--resume", SID, "--model", "claude-fable-5-2", "--effort", "xhigh"])
+
     def test_open_bootstraps_native_session_then_restores_its_edited_pane(self):
         self.stub("tmux", "exit 1")
         source = self.open_saved_request()
@@ -267,7 +311,7 @@ case "$1" in
   -V|has-session|set-hook|select-window|list-panes|list-sessions) exit 0;;
   new-window) echo '@7';;
   new-session) exit 0;;
-  set-option) printf '%s\\n' "$6" > "$HOME/window-mark";;
+  set-option) if [ "$5" = @flakelab_session ]; then printf '%s\\n' "$6" > "$HOME/window-mark"; fi;;
   show-options) cat "$HOME/window-mark";;
   attach-session) printf '%s\\n' "$3" > "$HOME/attached";;
   display-message)
@@ -294,6 +338,8 @@ esac
         self.assertEqual(sum(line.startswith("attach-session ") for line in log), 2)
         self.assertFalse((self.home / "claude-args").exists())
         self.assertEqual((self.home / "window-mark").read_text().strip(), "claude:" + SID)
+        # q-resume: the restored Claude window records when it came back, for claude-wake-parked.
+        self.assertRegex((self.home / "tmux-log").read_text(), r"set-option -w -t @7 @flakelab_restored [0-9]+\n")
         self.boot.write_text("bbbbbbbbbbbb")
         self.state("enter", pid="20")
         self.cli("--restore-tab", pid="20")
@@ -431,7 +477,8 @@ esac
                 self.cli("--tab-state", "update", self.cwd, pane=pane, pid=pid)
                 self.assertTrue(self.panes()[A]["pending"])
                 self.stub(tool, 'printf "%s\\n" "$@" > "$HOME/claude-args"')
-            self.cli("--restore-tab", pane=pane, pid=pid)
+            # No Codex server here: a quiet resume cannot be checked, so the restore waits for Enter.
+            self.cli("--restore-tab", pane=pane, pid=pid, stdin="\n" if tool == "codex" else "")
             self.assertNotIn("pending", self.panes()[pane])
             self.assertEqual((self.home / f"{tool}-args").read_text().splitlines(), [command, sid])
 
@@ -469,7 +516,14 @@ esac
         self.cli("--open", str(saved))
         token = (self.home / "wt-args").read_text().splitlines()[10].split("=", 1)[1]
         self.state("enter", env={"FLAKELAB_TYCSNAP_SOURCE": token})
-        self.cli("--restore-tab")
+        # q-resume: a restore Codex might continue by itself waits; Enter in the pane releases it.
+        held = subprocess.run([CMD, "--restore-tab"], cwd=self.cwd, capture_output=True, text=True, input="",
+                              env=dict(self.env, WT_SESSION=A, FLAKELAB_TYCSNAP_OWNER="10"))
+        self.assertEqual((held.returncode, "Restored, not resumed" in held.stdout,
+                          "resume" in (self.home / "codex-args").read_text()), (1, True, False))
+        self.state("enter", env={"FLAKELAB_TYCSNAP_SOURCE": token})
+        released = self.cli("--restore-tab", stdin="\n")
+        self.assertIn("Restored, not resumed", released)
         self.assertEqual((self.home / "codex-args").read_text().splitlines(), ["resume", SID])
 
     def test_ambiguous_native_rollouts_clear_a_previously_known_codex_thread(self):

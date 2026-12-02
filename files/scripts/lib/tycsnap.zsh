@@ -24,6 +24,12 @@ tycsnap-name() {
 if (( ! ${+aliases[codex]} && ! ${+functions[codex]} )); then
   alias codex='command flakelab sessions --tab-state codex'
 fi
+# With the herdr sessions backend both agents start in Herdr and this pane
+# attaches to them; the launcher's bare-claude model prompt still asks there.
+if [[ ${FLAKELAB_TYCSNAP_HOST:-} == herdr ]] && (( ! ${+aliases[claude]} && ! ${+functions[claude]} )); then
+  alias claude='command flakelab sessions --tab-state claude'
+fi
+unset FLAKELAB_TYCSNAP_HOST
 
 _tycsnap_preexec() {
   _tycsnap_dirty=1

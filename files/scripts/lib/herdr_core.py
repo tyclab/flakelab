@@ -38,11 +38,11 @@ def socket_path():
 
 
 class Core:
-    def __init__(self, path=None, expected=None):
+    def __init__(self, path=None, expected=None, timeout=40):
         self.socket = os.fspath(path or socket_path())
         self.sequence = 0
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(40)
+        self.sock.settimeout(timeout)
         try:
             self.sock.connect(self.socket)
         except OSError as error:

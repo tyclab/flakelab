@@ -1,5 +1,5 @@
 {
-  description = "flakelab — declarative NixOS-WSL developer environment";
+  description = "Herdr Lab — isolated development of flakelab's agent workspace";
 
   inputs = {
     # nixpkgs, nixos-wsl and home-manager must stay on the same release line: a
@@ -533,27 +533,38 @@
         '';
       };
 
-      packages.${system} = {
-        # The importable distro tarball; `sudo nix run .#wslImage` writes nixos.wsl.
-        wslImage = self.nixosConfigurations.default.config.system.build.tarballBuilder;
+      packages.${system} =
+        let
+          workspace = import ./nix/herdr-workspace.nix { inherit pkgs; };
+          lab = import ./nix/herdr-lab.nix {
+            inherit pkgs herdrCore herdrApp;
+            inherit (workspace) workspace;
+          };
+        in
+        {
+          default = lab;
+          herdr-lab = lab;
+          herdr-workspace = workspace.workspace;
+          # The importable distro tarball; `sudo nix run .#wslImage` writes nixos.wsl.
+          wslImage = self.nixosConfigurations.default.config.system.build.tarballBuilder;
 
-        # The Proxmox seed qcow2 release.yml publishes per tag: a variant of the same
-        # system, so it carries no home-manager closure.
-        proxmoxImage = self.nixosConfigurations.proxmox-vm.config.system.build.images.proxmox-vm-seed;
+          # The Proxmox seed qcow2 release.yml publishes per tag: a variant of the same
+          # system, so it carries no home-manager closure.
+          proxmoxImage = self.nixosConfigurations.proxmox-vm.config.system.build.images.proxmox-vm-seed;
 
-        # The history scan CI runs, from the pinned revision so a new upstream rule
-        # arrives with a reviewed lock bump.
-        inherit (pkgs) gitleaks;
+          # The history scan CI runs, from the pinned revision so a new upstream rule
+          # arrives with a reviewed lock bump.
+          inherit (pkgs) gitleaks;
 
-        # `nix run .#tycswap -- --version` builds the switcher the distro installs.
-        inherit tycswap;
+          # `nix run .#tycswap -- --version` builds the switcher the distro installs.
+          inherit tycswap;
 
-        # `nix run .#herdr-core -- --version`: the hc `installHerdrCore` puts on PATH.
-        herdr-core = herdrCore;
+          # `nix run .#herdr-core -- --version`: the hc `installHerdrCore` puts on PATH.
+          herdr-core = herdrCore;
 
-        # `nix run .#herdr-app`: the desktop app `installHerdrApp` puts on PATH.
-        herdr-app = herdrApp;
-      };
+          # `nix run .#herdr-app`: the desktop app `installHerdrApp` puts on PATH.
+          herdr-app = herdrApp;
+        };
 
       # The fork-and-edit path; the overlay template below is the recommended one.
       templates.default = {

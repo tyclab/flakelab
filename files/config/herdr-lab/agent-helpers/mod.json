@@ -1,0 +1,18 @@
+{
+  "place": "none",
+  "title": "Agent helpers",
+  "palette": [
+    {
+      "title": "Agent helpers",
+      "command": "mod.open",
+      "args": { "name": "agent-helpers" },
+      "words": "subagents workers leads"
+    },
+    {
+      "title": "Agent helpers beside this pane",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "agent-helpers" },
+      "words": "subagents workers leads"
+    }
+  ]
+}

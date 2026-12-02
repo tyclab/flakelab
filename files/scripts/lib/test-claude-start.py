@@ -14,9 +14,28 @@ import tempfile
 import termios
 import time
 import unittest
+from unittest import mock
 
 
 SCRIPTS = Path(__file__).resolve().parent.parent
+HOOK_WRAPPER = """
+import json
+import os
+from pathlib import Path
+import sys
+
+args = json.loads(sys.argv[1])
+native_pid = int(sys.argv[2])
+current = os.getpid()
+while current != native_pid and current > 1:
+    source = Path('/proc') / str(current) / 'stat'
+    data = source.read_text()
+    target = Path(os.environ['FLAKELAB_PROC_ROOT']) / str(current)
+    target.mkdir(parents=True, exist_ok=True)
+    (target / 'stat').write_text(data)
+    current = int(data.rsplit(') ', 1)[1].split()[1])
+os.execv(args[0], args)
+"""
 RECORDER = """
 import json
 import os
@@ -31,16 +50,48 @@ if TOOL == "tycswap":
             print("fixture query diagnostic", file=sys.stderr)
             sys.exit(int(os.environ["NEXT_ERROR"]))
         sys.exit(0)
-    if sys.argv[1:] == ["start", "--mythos"]:
+    if sys.argv[1:3] == ["start", "--mythos"]:
         if "MYTHOS_REFUSED" in os.environ:
             print("fixture: no Mythos login", file=sys.stderr)
             sys.exit(73)
         native = os.path.join(os.environ["HOME"], ".local/bin/claude")
-        os.execv(native, [native])
+        command = sys.argv[4:] if sys.argv[3:4] == ["--"] else [native]
+        os.execv(command[0], command)
     if "TYCSWAP_EXIT" in os.environ:
         sys.exit(int(os.environ["TYCSWAP_EXIT"]))
     assert sys.argv[1:3] == ["start", "--"], sys.argv
     os.execv(sys.argv[3], sys.argv[3:])
+if TOOL == "claude" and "HOOK_EVENTS" in os.environ:
+    import re
+    import shlex
+    import subprocess
+    from pathlib import Path
+    settings = json.loads(Path(sys.argv[sys.argv.index("--settings") + 1]).read_text())
+    pid = os.getpid()
+    proc = Path(os.environ["FLAKELAB_PROC_ROOT"]) / str(pid)
+    proc.mkdir(parents=True, exist_ok=True)
+    (proc / "exe").symlink_to(sys.argv[0])
+    (proc / "environ").write_bytes(("HOME=" + os.environ["HOME"] + "\\0").encode())
+    (proc / "stat").write_text(f"{pid} (claude) S 1 " + "0 " * 17 + "123 0\\n")
+    registry = Path(os.environ["HOME"]) / ".claude/sessions"
+    registry.mkdir(parents=True, exist_ok=True)
+    Path(os.environ["HOOK_PID_FILE"]).write_text(str(pid))
+    for source, sid in json.loads(os.environ["HOOK_EVENTS"]):
+        (registry / f"{pid}.json").write_text(json.dumps({
+            "pid": pid, "sessionId": sid, "procStart": "123", "status": "idle"}))
+        payload = json.dumps({"session_id": sid, "source": source, "hook_event_name": "SessionStart",
+                              "model": "claude-fable-5-1", "effort": "xhigh"})
+        for entry in settings.get("hooks", {}).get("SessionStart", []):
+            if not re.search(entry.get("matcher", ""), source):
+                continue
+            for hook in entry["hooks"]:
+                capture = shlex.split(hook["command"])
+                if len(capture) == 4 and capture[1].endswith('/herdr_host.py') and capture[2:] == ['capture', '>/dev/null']:
+                    subprocess.run([sys.executable, '-c', HOOK_WRAPPER, json.dumps(capture[:-1]), str(pid)],
+                                   input=payload, text=True, check=True, stdout=subprocess.DEVNULL)
+                else:
+                    subprocess.run([os.environ["HOOK_SHELL"], "-c", hook["command"]],
+                                   input=payload, text=True, check=True)
 if "RECEIVE_LINE" in os.environ:
     print("fixture client ready", flush=True)
     with open(os.environ["RECEIVE_LINE"], "w") as receiver:
@@ -70,13 +121,14 @@ class LauncherFixture(unittest.TestCase):
         self.write_recorder(self.native, "claude")
         self.write_recorder(self.bin / "tycswap", "tycswap")
         self.calls_file = self.root / "calls.jsonl"
+        self.cwd = self.home
         self.env = {
             "HOME": str(self.home),
             "PATH": os.pathsep.join(map(str, (self.launcher.parent, self.bin, self.native.parent))),
             "CALLS": str(self.calls_file),
             "LC_ALL": "C.UTF-8",
             "SHLVL": "3",
-            "PWD": str(Path.cwd()),
+            "PWD": str(self.cwd),
         }
 
     def render_launcher(self, picker):
@@ -84,14 +136,15 @@ class LauncherFixture(unittest.TestCase):
         source = source.replace("#!/usr/bin/env bash", f"#!{shutil.which('bash')}")
         source = source.replace("@realpath@", shutil.which("realpath"))
         source = source.replace("@python@", sys.executable)
+        source = source.replace("@lane@", str(SCRIPTS / "lib/claude_lane.py"))
         self.launcher.write_text(source.replace("@picker@", str(picker)))
 
     def write_recorder(self, target, tool):
-        target.write_text(f"#!{sys.executable}\nTOOL = {tool!r}\n" + RECORDER)
+        target.write_text(f"#!{sys.executable}\nTOOL = {tool!r}\nHOOK_WRAPPER = {HOOK_WRAPPER!r}\n" + RECORDER)
         target.chmod(0o755)
 
     def run_launcher(self, *args):
-        return subprocess.run(["claude", *args], env=self.env, capture_output=True, text=True)
+        return subprocess.run(["claude", *args], env=self.env, cwd=self.cwd, capture_output=True, text=True)
 
     def calls(self):
         if not self.calls_file.exists():
@@ -106,10 +159,127 @@ class LauncherFixture(unittest.TestCase):
     def direct_environment(self):
         # The Nix Python interpreter can itself add runtime variables; compare
         # the same native executable launched directly with the shell launcher.
-        subprocess.run([str(self.native)], env=self.env, capture_output=True, check=False)
+        subprocess.run([str(self.native)], env=self.env, cwd=self.cwd, capture_output=True, check=False)
         environment = self.calls()[0]["env"]
         self.calls_file.unlink()
         return environment
+
+    def herdr_terminal(self):
+        from test_herdr_host import FakeCore
+        self.core = FakeCore(str(self.root / "core.sock"))
+        self.addCleanup(self.core.close)
+        self.terminal = self.core.add(labels={"flakelab.tool": "claude", "flakelab.session": ""})
+        pid_file = self.root / "native-pid"
+
+        def native_pid(method, _params):
+            if method == "terminal.get" and pid_file.exists():
+                self.core.terminals[self.terminal]["pid"] = int(pid_file.read_text())
+
+        self.core.hook = native_pid
+        runtime = self.root / "runtime"
+        runtime.mkdir(mode=0o700)
+        self.events = [
+            ["startup", "11111111-2222-4333-8444-555555555555"],
+            ["clear", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"],
+            ["resume", "11111111-2222-4333-8444-555555555555"],
+        ]
+        self.env.update({
+            "HC_TERMINAL_ID": self.terminal, "HC_TERMINAL_SOCKET": self.core.path,
+            "HC_SOCKET": self.core.path, "FLAKELAB_PROC_ROOT": str(self.root / "proc"),
+            "HOOK_PID_FILE": str(pid_file), "HOOK_SHELL": shutil.which("bash"),
+            "HOOK_EVENTS": json.dumps(self.events), "XDG_RUNTIME_DIR": str(runtime),
+        })
+        (self.bin / "git").symlink_to(shutil.which("git"))
+
+    def assert_captured_identities(self):
+        captures = [params["labels"]["flakelab.session"] for method, params in self.core.calls
+                    if method == "terminal.label" and "flakelab.session" in params["labels"]]
+        self.assertEqual(captures, [sid for _, sid in self.events])
+
+
+class HerdrHookTests(LauncherFixture):
+    def statusline_files(self):
+        self.herdr_terminal()
+        self.cwd = self.root / "project/sub"
+        self.cwd.mkdir(parents=True)
+        subprocess.run([shutil.which("git"), "init", "-q", str(self.root / "project")], check=True)
+        settings = {
+            self.home / ".claude/settings.json": {"command": "printf user", "padding": 1},
+            self.cwd / ".claude/settings.json": {"padding": 2},
+            self.cwd / ".claude/settings.local.json": {"command": "printf legacy"},
+            self.root / "project/.claude/settings.local.json": {"command": "printf root", "refreshInterval": 3},
+        }
+        for path, statusline in settings.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"statusLine": {"type": "command", **statusline}}))
+
+    def launch_statusline(self, *args):
+        proc = self.run_launcher(*args)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        _, native = self.assert_tools(["tycswap", "claude"])
+        settings = json.loads(Path(native["argv"][1]).read_text())
+        statusfile = Path(shlex.split(settings["statusLine"]["command"])[-1])
+        self.assertEqual(statusfile.stat().st_mode & 0o777, 0o600)
+        descriptor = json.loads(statusfile.read_text())
+        import claude_lane
+        with mock.patch.object(Path, "cwd", return_value=self.cwd), mock.patch.object(Path, "home", return_value=self.home), \
+                mock.patch.dict(os.environ, self.env, clear=True):
+            original = claude_lane.effective_statusline(["--setting-sources=" + ",".join(descriptor["sources"])], descriptor["settings"])
+        return settings["statusLine"], original
+
+    def test_statusline_preserves_command_and_fields_from_each_settings_scope(self):
+        self.statusline_files()
+        effective, original = self.launch_statusline('--settings={"statusLine":{"hideVimModeIndicator":true}}')
+        self.assertEqual(original, {"type": "command", "command": "printf root", "padding": 2,
+                                    "refreshInterval": 3, "hideVimModeIndicator": True})
+        self.assertEqual(effective["hideVimModeIndicator"], True)
+        self.assertNotIn("padding", effective)
+        self.assertNotIn("refreshInterval", effective)
+
+    def test_statusline_honors_selected_setting_sources_and_cli_override(self):
+        self.statusline_files()
+        _, original = self.launch_statusline('--setting-sources=user', '--settings={"statusLine":{"command":"printf cli"}}')
+        self.assertEqual(original, {"type": "command", "command": "printf cli", "padding": 1})
+
+    def test_restricted_launch_keeps_only_explicit_statusline_settings(self):
+        self.statusline_files()
+        _, original = self.launch_statusline('--restricted', '--setting-sources=user',
+                                             '--settings={"statusLine":{"command":"printf explicit"}}')
+        self.assertEqual(original, {"command": "printf explicit"})
+
+    def test_existing_settings_and_hooks_survive_native_session_capture(self):
+        self.herdr_terminal()
+        marker = self.root / "user-hook"
+        command = shlex.join([sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()"])
+        settings = {"permissions": {"defaultMode": "plan"}, "env": {"FIXTURE_SECRET": "private-test-value"},
+                    "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": command}]}]}}
+        path = self.root / "settings with spaces.json"
+        path.write_text(json.dumps(settings))
+        proc = self.run_launcher("--model", "fable", "--settings", str(path), "hello")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assert_captured_identities()
+        tycswap, native = self.assert_tools(["tycswap", "claude"])
+        private_file = Path(native["argv"][1])
+        value = json.loads(private_file.read_text())
+        self.assertEqual(value["permissions"], settings["permissions"])
+        self.assertEqual(value["hooks"]["SessionStart"][0], settings["hooks"]["SessionStart"][0])
+        self.assertEqual(value["env"], settings["env"])
+        self.assertEqual(private_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(private_file.parent.stat().st_mode & 0o777, 0o700)
+        self.assertNotIn("private-test-value", str(native["argv"]))
+        self.assertTrue(marker.exists())
+        self.assertEqual(native["argv"][2:], ["--model", "fable", "hello"])
+        self.assertEqual(tycswap["argv"][3:], native["argv"])
+        self.assertEqual(json.loads(path.read_text()), settings)
+
+    def test_inline_settings_and_native_argument_boundary_survive(self):
+        self.herdr_terminal()
+        proc = self.run_launcher('--settings={"model":"opus"}', "--", "--settings", "a literal prompt")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assert_captured_identities()
+        _, native = self.assert_tools(["tycswap", "claude"])
+        self.assertEqual(json.loads(Path(native["argv"][1]).read_text())["model"], "opus")
+        self.assertEqual(native["argv"][2:], ["--", "--settings", "a literal prompt"])
 
 
 class ClaudeStartTests(LauncherFixture):
@@ -453,6 +623,18 @@ class PickerTests(LauncherFixture):
         (self.bin / "tycswap").unlink()
         self.assertEqual(self.command("claude"), b"claude\r\n" + SHELL_PROMPT)
         self.assert_calls([], [])
+
+    def test_herdr_bare_picker_runs_before_settings_and_keeps_mythos_selection(self):
+        self.herdr_terminal()
+        for key in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "FLAKELAB_PROC_ROOT",
+                    "HOOK_PID_FILE", "HOOK_SHELL", "HOOK_EVENTS", "XDG_RUNTIME_DIR"):
+            self.command(f"export {key}={shlex.quote(self.env[key])}")
+        self.choose("opus", b"m")
+        self.assert_captured_identities()
+        calls = self.calls()
+        self.assertEqual(calls[0]["argv"], QUERY)
+        self.assertEqual(calls[1]["argv"][:3], ["start", "--mythos", "--"])
+        self.assertEqual(calls[2]["argv"][:1], ["--settings"])
 
 
 if __name__ == "__main__":

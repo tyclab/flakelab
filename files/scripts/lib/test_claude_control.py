@@ -10,13 +10,18 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
-import herdr_claude as claude
+import claude_control as claude
+import claude_statusline
 
 
 SID = "a9bf94d0-5e28-4f53-9de3-12ea67da2c84"
@@ -40,7 +45,6 @@ class IdentityTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.object(claude, "HOME", self.home).start()
         patch.object(claude, "PROC", self.proc).start()
-        self.selection = patch.object(claude.claude_selection, "read", return_value={}).start()
 
     def process(self, pid, ppid):
         root = self.proc / str(pid)
@@ -80,36 +84,7 @@ class IdentityTests(unittest.TestCase):
         with self.assertRaises(claude.Refusal):
             claude.registry(SID)
 
-    def test_actual_model_effort_ignores_compact_stdout_and_sidechain(self):
-        path = self.home / f".claude/projects/test/{SID}.jsonl"
-        path.parent.mkdir(parents=True)
-        rows = [
-            {"type": "assistant", "message": {"model": "claude-fable-5-2"}, "effort": "high", "perTurnEffort": "xhigh"},
-            {"type": "assistant", "isSidechain": True, "message": {"model": "other"}},
-            {"type": "user", "rowSource": "local", "message": {"content": "<local-command-stdout>Compacted</local-command-stdout>"}},
-        ]
-        path.write_text("\n".join(map(json.dumps, rows)))
-        result = claude.metadata(SID)
-        self.assertEqual((result["last_model"], result["last_effort"]), ("claude-fable-5-2", "xhigh"))
-        self.assertEqual(result["selection_state"], "unobserved")
-        self.assertNotIn("model", result)
-        self.assertNotIn("effort", result)
-        # The same old assistant remains after a native session-only /model or
-        # effort change. Only the statusline callback observes the new setting.
-        self.selection.return_value = {"model": "claude-opus-5-5", "effort": "high",
-                                       "version": "2.1.332", "observed_at": "now", "native": {}}
-        selected = claude.metadata(SID)
-        self.assertEqual((selected["model"], selected["effort"]), ("claude-opus-5-5", "high"))
-        self.assertEqual(selected["last_model"], "claude-fable-5-2")
 
-    def test_blank_session_has_no_invented_model_or_effort(self):
-        self.assertEqual(claude.metadata(SID), {"selection_state": "unobserved"})
-        self.selection.return_value = {"model": "claude-fable-5-2", "effort": None,
-                                       "version": "2.1.332", "observed_at": "now", "native": {}}
-        result = claude.metadata(SID)
-        self.assertEqual(result["selection_state"], "captured")
-        self.assertIn("effort", result)
-        self.assertIsNone(result["effort"])
 
     def test_current_follows_same_pid_native_conversation_switch(self):
         new = "b9bf94d0-5e28-4f53-9de3-12ea67da2c84"
@@ -117,36 +92,39 @@ class IdentityTests(unittest.TestCase):
         self.write()
         result = claude.current({"pid": 100, "state": "live"})
         self.assertEqual(result["session"], new)
-        self.selection.assert_called_with(new, self.native)
         self.write("duplicate.json")
         with self.assertRaises(claude.Refusal):
             claude.current({"pid": 100, "state": "live"})
 
-    def test_input_marker_ignores_restore_compact_and_tool_bookkeeping(self):
-        path = self.home / f".claude/projects/test/{SID}.jsonl"
-        path.parent.mkdir(parents=True)
-        human = {"type": "user", "uuid": SID, "origin": {"kind": "human"},
-                 "promptSource": "typed", "message": {"content": "human task"}}
-        rows = [human]
-        later = "b9bf94d0-5e28-4f53-9de3-12ea67da2c84"
-        for change in ({"rowSource": "local"}, {"rowSource": "harness"},
-                       {"isCompactSummary": True}, {"isVisibleInTranscriptOnly": True},
-                       {"isReplay": True}, {"isMeta": True},
-                       {"message": {"content": [{"type": "tool_result", "content": "done"}]}},
-                       {"origin": {"kind": "system"}}):
-            rows.append({**human, "uuid": later, **change})
-        path.write_text("\n".join(map(json.dumps, rows)))
-        self.assertEqual(claude.input_marker(SID), SID)
-        # Native 2.1.332 records accepted peer inputs as meta/system prompts,
-        # but origin.kind=peer distinguishes them from harness messages.
-        rows.append({**human, "uuid": later, "isMeta": True, "origin": {"kind": "peer"},
-                     "promptSource": "system", "turnOrigin": "peer"})
-        path.write_text("\n".join(map(json.dumps, rows)))
-        self.assertEqual(claude.input_marker(SID), later)
-        with path.open("a") as stream:
-            stream.write('\n{"type":"user","uuid":')
-        self.assertEqual(claude.input_marker(SID), later)
+    def test_session_start_emitter_is_verified_even_while_registry_names_the_previous_session(self):
+        self.process(124, 123)
+        observed = claude.hook_emitter({"pid": 100, "state": "live"}, callback_pid=124)
+        self.assertEqual((observed["pid"], observed["procStart"], observed["sessionId"]), (123, "456", SID))
 
+    def test_nested_session_start_cannot_claim_its_outer_terminal(self):
+        self.process(124, 123)
+        self.process(125, 124)
+        (self.registry / "124.json").write_text(json.dumps({**self.native, "pid": 124,
+                "sessionId": "b9bf94d0-5e28-4f53-9de3-12ea67da2c84"}))
+        with self.assertRaisesRegex(claude.Refusal, "owning native"):
+            claude.hook_emitter({"pid": 100, "state": "live"}, callback_pid=125)
+        self.process(126, 123)
+        self.assertEqual(claude.hook_emitter({"pid": 100, "state": "live"}, callback_pid=126)["pid"], 123)
+
+    def test_session_start_outside_the_native_process_tree_is_refused(self):
+        self.process(124, 1)
+        with self.assertRaisesRegex(claude.Refusal, "owning native"):
+            claude.hook_emitter({"pid": 100, "state": "live"}, callback_pid=124)
+
+    def test_explicit_config_directory_resolves_the_terminal_native_registry(self):
+        profile = self.home / "profile"
+        (profile / "sessions").mkdir(parents=True)
+        (self.registry / "123.json").rename(profile / "sessions/123.json")
+        (self.proc / "100/environ").write_bytes(f"CLAUDE_CONFIG_DIR={profile}\0".encode())
+        (self.proc / "100/task/100").mkdir(parents=True)
+        (self.proc / "100/task/100/children").write_text("123")
+        self.assertEqual(claude.current({"pid": 100, "state": "live"})["session"], SID)
+        self.assertEqual(claude.registry({"session": SID, "terminal_pid": 100}), self.native)
 
 class MessageTests(unittest.TestCase):
     def test_native_waiting_never_connects(self):
@@ -239,20 +217,15 @@ class PaintTests(unittest.TestCase):
 
 
 class LifecycleTests(unittest.TestCase):
-    def test_durable_callback_runs_after_guards_before_enter_and_can_abort(self):
+    def test_native_command_is_submitted_only_after_both_input_guards(self):
         session = {"session": SID, "terminal": "t7"}
         state = {"native": {"pid": 123, "procStart": "456"}}
         core = MagicMock()
         events = []
         core.call.side_effect = lambda method, params: events.append(params["keys"])
         with patch.object(claude, "input_guard", return_value=state):
-            claude.lifecycle(session, core, "/exit", before_submit=lambda: events.append("durable intent"))
-        self.assertEqual(events, [list("/exit"), "durable intent", ["enter"]])
-        events.clear()
-        with patch.object(claude, "input_guard", return_value=state):
-            with self.assertRaises(OSError):
-                claude.lifecycle(session, core, "/exit", before_submit=MagicMock(side_effect=OSError("save failed")))
-        self.assertEqual(events, [list("/exit")])
+            claude.lifecycle(session, core, "/exit")
+        self.assertEqual(events, [list("/exit"), ["enter"]])
 
     def test_second_guard_failure_never_sends_enter(self):
         core = MagicMock()
@@ -307,6 +280,55 @@ class WakeTests(unittest.TestCase):
                 with self.assertRaises(claude.Refusal):
                     claude.wake(self.row, self.core, "account has room")
                 snapshot.assert_not_called()
+
+
+class StatuslineTests(unittest.TestCase):
+    def test_native_callback_forwards_exact_stdout_and_exit_status(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            descriptor = root / "status.json"
+            command = shlex.join([sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.exit(7)"])
+            descriptor.write_text(json.dumps({"sources": [], "settings": {"statusLine": {"command": command}}}))
+            payload = b'{"model":{"id":"fixture"}}\n'
+            proc = subprocess.run([sys.executable, str(Path(claude_statusline.__file__)), str(descriptor)],
+                                  cwd=root, env={"HOME": str(root), "PATH": os.environ["PATH"]},
+                                  input=payload, capture_output=True)
+            self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (7, payload, b""))
+
+    def test_file_statusline_edits_are_read_on_each_callback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / ".claude").mkdir()
+            settings = root / ".claude/settings.json"
+            descriptor = root / "status.json"
+            descriptor.write_text(json.dumps({"sources": ["user"], "settings": {}}))
+            for value in ("first", "second"):
+                command = shlex.join([shutil.which("printf"), value])
+                settings.write_text(json.dumps({"statusLine": {"command": command}}))
+                proc = subprocess.run([sys.executable, str(Path(claude_statusline.__file__)), str(descriptor)],
+                                      cwd=root, env={"HOME": str(root), "PATH": os.environ["PATH"]},
+                                      input=b'{}', capture_output=True)
+                self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, value.encode(), b""))
+
+    def test_verified_capture_keeps_original_command_input_and_exit_status(self):
+        payload = {"session_id": SID, "model": {"id": "claude-opus-5-5"}, "effort": {"level": "xhigh"}}
+        data = (json.dumps(payload) + "\n").encode()
+        with patch.object(claude_statusline, "capture_payload", return_value=True) as identity, \
+                patch.object(claude_statusline.claude_selection, "capture") as selection, \
+                patch.object(claude_statusline.subprocess, "run", return_value=SimpleNamespace(returncode=7)) as command:
+            self.assertEqual(claude_statusline.run({"command": "printf original"}, data), 7)
+        identity.assert_called_once_with(payload)
+        selection.assert_called_once_with(payload)
+        self.assertEqual(command.call_args.args[0][-2:], ["-c", "printf original"])
+        self.assertEqual(command.call_args.kwargs, {"input": data})
+
+    def test_stale_capture_still_runs_the_original_statusline(self):
+        with patch.object(claude_statusline, "capture_payload", side_effect=claude.Refusal("stale")), \
+                patch.object(claude_statusline.claude_selection, "capture") as selection, \
+                patch.object(claude_statusline.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as command:
+            self.assertEqual(claude_statusline.run({"command": "printf original"}, b'{}'), 0)
+        selection.assert_not_called()
+        command.assert_called_once()
 
 
 if __name__ == "__main__":

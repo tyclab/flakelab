@@ -1,6 +1,9 @@
 """Native Claude identity, peer messages and guarded Herdr lifecycle commands."""
 
 from collections import namedtuple
+import argparse
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,20 +13,24 @@ import stat
 import struct
 import subprocess
 import time
+import sys
 import uuid
 
-import claude_selection
-from herdr_core import Refusal
+from herdr_core import Core, Refusal
 
 
 HOME = Path.home()
-PROC = Path("/proc")
+PROC = Path(os.environ.get("FLAKELAB_PROC_ROOT", "/proc"))
 FRAME_LIMIT = 16 << 20  # The released core's wire::MAX_PAYLOAD.
 
 
 def session_id(session):
     value = session["session"] if isinstance(session, dict) else session
-    if not isinstance(value, str) or str(uuid.UUID(value)) != value:
+    try:
+        valid = isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        valid = False
+    if not valid:
         raise Refusal("An exact native Claude UUID is required")
     return value
 
@@ -45,11 +52,36 @@ def _process(row):
         return False
 
 
+def registry_paths(terminal_pid=None):
+    """Native registry directories for this terminal, including explicit profiles."""
+    folders = {HOME / ".claude"}
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        folders.add(Path(os.environ["CLAUDE_CONFIG_DIR"]))
+    pending = [terminal_pid] if terminal_pid else []
+    seen = set()
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        process = PROC / str(pid)
+        try:
+            for entry in (process / "environ").read_bytes().split(b"\0"):
+                if entry.startswith(b"CLAUDE_CONFIG_DIR="):
+                    folders.add(Path(os.fsdecode(entry.split(b"=", 1)[1])))
+            for children in process.glob("task/*/children"):
+                pending.extend(int(value) for value in children.read_text().split())
+        except (OSError, ValueError):
+            continue
+    return {path.resolve() for folder in folders for path in (folder / "sessions").glob("*.json")}
+
+
 def registry(session):
     """Resolve one exact live native process; stale registry rows are not agents."""
     sid = session_id(session)
     found = []
-    for path in (HOME / ".claude/sessions").glob("*.json"):
+    terminal_pid = session.get("terminal_pid") if isinstance(session, dict) else None
+    for path in registry_paths(terminal_pid):
         try:
             if path.stat().st_uid != os.getuid():
                 continue
@@ -66,7 +98,7 @@ def registry(session):
 def current(terminal_info):
     """The registry follows /resume and /clear in the same native process."""
     found = []
-    for path in (HOME / ".claude/sessions").glob("*.json"):
+    for path in registry_paths(terminal_info.get("pid")):
         try:
             row = json.loads(path.read_text())
             if (path.stat().st_uid == os.getuid() and isinstance(row, dict)
@@ -78,8 +110,29 @@ def current(terminal_info):
     if terminal_info.get("state") != "live" or len(found) != 1:
         raise Refusal(f"Expected one live native Claude in the Herdr terminal; found {len(found)}")
     native = found[0]
-    return {"session": native["sessionId"], "native": native,
-            **metadata(native["sessionId"], native=native)}
+    return {"session": native["sessionId"], "native": native}
+
+
+def hook_emitter(terminal_info, callback_pid=None):
+    """The owning native client above a synchronous SessionStart callback.
+
+    Claude 2.1.334 emits the resume hook before updating registry.sessionId.
+    A nested print-mode client must not rename its outer terminal.
+    """
+    callback_pid = os.getpid() if callback_pid is None else callback_pid
+    found = []
+    for path in registry_paths(terminal_info.get("pid")):
+        try:
+            row = json.loads(path.read_text())
+            if (path.stat().st_uid == os.getuid() and isinstance(row, dict) and _process(row)
+                    and _descendant(row["pid"], terminal_info.get("pid"))
+                    and _descendant(callback_pid, row["pid"])):
+                found.append(row)
+        except (OSError, ValueError, TypeError):
+            continue
+    if terminal_info.get("state") != "live" or len(found) != 1:
+        raise Refusal("SessionStart must come from the terminal's owning native Claude client")
+    return found[0]
 
 
 def _descendant(pid, ancestor):
@@ -96,94 +149,12 @@ def _descendant(pid, ancestor):
     return False
 
 
-def _events(path):
-    """Read recent records backwards without loading a long conversation."""
-    with path.open("rb") as stream:
-        offset = stream.seek(0, 2)
-        partial = b""
-        while offset:
-            size = min(offset, 65536)
-            offset -= size
-            stream.seek(offset)
-            lines = (stream.read(size) + partial).split(b"\n")
-            partial = lines.pop(0) if offset else b""
-            for line in reversed(lines):
-                if line.strip():
-                    try:
-                        yield json.loads(line)
-                    except (UnicodeDecodeError, ValueError):
-                        # A native append can still be in flight or interrupted.
-                        continue
-
-
-def _transcript(session):
-    sid = session_id(session)
-    paths = {p.resolve() for p in (HOME / ".claude/projects").glob(f"*/{sid}.jsonl")}
-    return paths.pop() if len(paths) == 1 else None
-
-
-def input_marker(session):
-    """Last explicit human/peer input; restoration bookkeeping cannot unlock wake."""
-    path = _transcript(session)
-    if path is None:
-        return None
-    for event in _events(path):
-        if (not isinstance(event, dict) or event.get("type") != "user"
-                or event.get("rowSource") not in (None, "user")
-                or any(event.get(flag) for flag in (
-                    "isSidechain", "isCompactSummary", "isVisibleInTranscriptOnly", "isReplay"))):
-            continue
-        origin = event.get("origin") or {}
-        kind = origin.get("kind") if isinstance(origin, dict) else None
-        if kind not in (None, "human", "peer") or event.get("turnOrigin") not in (None, "human", "peer"):
-            continue
-        if kind != "peer" and (event.get("isMeta") or event.get("promptSource") not in (None, "typed")):
-            continue
-        message = event.get("message")
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if isinstance(content, list):
-            if not any(isinstance(block, dict) and block.get("type") in ("text", "image", "document") for block in content):
-                continue
-        elif not isinstance(content, str) or not content.strip():
-            continue
-        marker = event.get("uuid")
-        try:
-            if isinstance(marker, str) and str(uuid.UUID(marker)) == marker:
-                return marker
-        except ValueError:
-            pass
-    return None
-
-
-def metadata(session, *, native=None):
-    """Current native selection; the last response is only historical evidence."""
-    selection = claude_selection.read(session_id(session), native)
-    result = {"selection_state": "captured" if selection else "unobserved"}
-    if selection:
-        result.update({key: selection[key] for key in ("model", "effort", "version", "observed_at")})
-        result["selection_native"] = selection["native"]
-    path = _transcript(session)
-    if path is None:
-        return result
-    result["transcript"] = str(path)
-    for event in _events(path):
-        if (isinstance(event, dict) and event.get("type") == "assistant"
-                and not event.get("isSidechain") and not event.get("isApiErrorMessage")):
-            model = (event.get("message") or {}).get("model")
-            if model and model != "<synthetic>":
-                result.update(last_model=model, last_effort=event.get("perTurnEffort", event.get("effort")))
-                break
-    return result
-
-
 def observe(session, terminal_info):
     sid = session_id(session)
     if terminal_info.get("labels", {}).get("flakelab.session") != sid:
         raise Refusal("Herdr terminal does not belong to this native Claude conversation")
     if terminal_info.get("state") != "live":
-        return {"state": "exited", **metadata(session)}
+        return {"state": "exited"}
     native = registry(session)
     # A durable launcher may supervise native Claude. Its terminal process must
     # be our native process or an actual ancestor, never a name/cwd guess.
@@ -198,7 +169,7 @@ def observe(session, terminal_info):
         state = "working"
     return {"state": state, "native": {key: native.get(key) for key in (
         "sessionId", "pid", "procStart", "status", "statusUpdatedAt", "version",
-        "messagingSocketPath")}, **metadata(session, native=native)}
+        "messagingSocketPath")}}
 
 
 def _messagable(row, idle_only=False):
@@ -495,7 +466,7 @@ def input_guard(session, core, expected=""):
     return after
 
 
-def lifecycle(session, core, command, *, before_submit=None):
+def lifecycle(session, core, command):
     if command not in ("/compact", "/exit"):
         raise Refusal("Only native compact or exit is a lifecycle command")
     before = input_guard(session, core)
@@ -504,7 +475,97 @@ def lifecycle(session, core, command, *, before_submit=None):
     if (before["native"]["pid"], before["native"]["procStart"]) != (
             after["native"]["pid"], after["native"]["procStart"]):
         raise Refusal("Claude changed before submission; Enter was not sent")
-    if before_submit:
-        before_submit()
     core.call("terminal.keys", {"terminal": session["terminal"], "keys": ["enter"]})
     return {"session": session_id(session), "submitted": command}
+
+
+def terminal_session(core, address, sid=None):
+    info = core.call("terminal.get", {"terminal": address})
+    labels = info.get("labels") or {}
+    if labels.get("flakelab.tool") != "claude":
+        raise Refusal("This terminal is not a managed Claude session")
+    sid = session_id(sid or labels.get("flakelab.session"))
+    if labels.get("flakelab.session") != sid:
+        raise Refusal("Herdr terminal belongs to a different Claude conversation")
+    return {"session": sid, "terminal": address, "terminal_pid": info.get("pid")}, info
+
+
+def state(session, info):
+    if info.get("state") != "live":
+        return {"state": "exited"}
+    try:
+        return observe(session, info)
+    except Refusal:
+        # Onboarding can precede the native registry. Reading or opening that
+        # terminal remains possible, while lifecycle controls require identity.
+        native_status = info.get("status") or {}
+        if native_status.get("state") == "blocked":
+            return {"state": "blocked"}
+        return {"state": "starting"}
+
+
+def run(args):
+    with Core() as core:
+        session, info = terminal_session(core, args.terminal, args.session)
+        if args.action == "read":
+            print(core.call("terminal.read", {"terminal": args.terminal, "lines": 100000})["text"], end="")
+            return 0
+        if args.action in ("state", "wait"):
+            started = time.monotonic()
+            observed = state(session, info)
+            while args.action == "wait" and observed["state"] in ("starting", "working"):
+                if args.timeout is not None and time.monotonic() - started >= args.timeout:
+                    observed = {"state": "timeout"}
+                    break
+                time.sleep(0.1)
+                session, info = terminal_session(core, args.terminal, args.session)
+                observed = state(session, info)
+            print(json.dumps({"session": session["session"], "tool": "claude", "window": args.terminal,
+                              "state": observed["state"]}))
+            return 0 if args.action == "state" or observed["state"] == "idle" else 1
+        if args.action == "wake-screen":
+            print(wake_screen(session, core), end="")
+            return 0
+        if args.action == "wake-send":
+            print(json.dumps(wake(session, core, sys.stdin.read())))
+            return 0
+        if args.action in ("send", "steer"):
+            observe(session, info)
+            print(json.dumps(message(session, sys.stdin.read(), "now" if args.action == "steer" else "next")))
+            return 0
+        if args.action == "compact":
+            print(json.dumps(lifecycle(session, core, "/compact")))
+            return 0
+        native = observe(session, info)["native"]
+        from claude_lane import resume
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            resume(PROC / str(native["pid"]) / "environ", registry(session).get("cwd"), session["session"])
+        lifecycle(session, core, "/exit")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if not _process(native):
+                print(output.getvalue(), end="")
+                return 0
+            time.sleep(0.1)
+        raise Refusal("Claude has not confirmed exit; inspect the session with --read")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("state", "wait", "read", "send", "steer", "compact", "close", "wake-screen", "wake-send"))
+    parser.add_argument("session", nargs="?")
+    parser.add_argument("--terminal", required=True)
+    parser.add_argument("--timeout", type=float)
+    args = parser.parse_args()
+    if args.timeout is not None and args.timeout < 0:
+        parser.error("--timeout must be nonnegative")
+    return run(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Refusal, OSError, ValueError, KeyError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        sys.exit(1)

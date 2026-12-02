@@ -65,6 +65,10 @@ class FakeCodex:
         self.threads = {}  # id -> {"state", "model", "effort", "name", "cwd", "parent", "turns": [[id, status]]}
         self.terminals = {}  # thread id -> [command]
         self.archived = []
+        self.goals = {}  # thread id -> goal status (absent: no goal)
+        self.queues = {}  # thread id -> [queued input id]
+        self.steered = []  # (thread id, expected turn id, text)
+        self.compacted = []
         self.counter = 0
         # Behaviour a case can set.
         self.page_size = 0  # model/list and terminal lists in pages of this many (0: one page)
@@ -337,7 +341,10 @@ class FakeCodex:
             count = self.reads_of[tid] = self.reads_of.get(tid, 0) + 1
             if tid in self.flip and count > self.flip[tid][0]:
                 t["state"] = self.flip[tid][1]
-            return {"thread": self._thread_object(tid)}
+            obj = self._thread_object(tid)
+            if params.get("includeTurns"):
+                obj["turns"] = [{"id": i, "status": status} for i, status in t["turns"]]
+            return {"thread": obj}
         if method == "thread/turns/list":
             t = self._need(params["threadId"])
             # Oldest first unless asked otherwise, and every turn unless a limit is given:
@@ -381,6 +388,25 @@ class FakeCodex:
             if not self.stubborn:
                 active[1] = "interrupted"
                 t["state"] = "idle"
+            return {}
+        if method == "thread/goal/get":
+            self._need(params["threadId"])
+            status = self.goals.get(params["threadId"])
+            return {"goal": {"status": status, "objective": "x"} if status else None}
+        if method == "thread/queue/list":
+            self._need(params["threadId"])
+            data, cursor = self._page([{"id": q} for q in self.queues.get(params["threadId"], [])], params)
+            return {"data": data, "nextCursor": cursor}
+        if method == "turn/steer":
+            t = self._need(params["threadId"], loaded=True)
+            active = t["turns"][-1] if t["turns"] and t["turns"][-1][1] == "inProgress" else None
+            if not active or active[0] != params.get("expectedTurnId"):
+                raise LookupError("no matching active turn to steer")
+            self.steered.append((params["threadId"], active[0], params["input"][0]["text"]))
+            return {"turnId": active[0]}
+        if method == "thread/compact/start":
+            self._need(params["threadId"], loaded=True)
+            self.compacted.append(params["threadId"])
             return {}
         if method == "thread/archive":
             self._need(params["threadId"])

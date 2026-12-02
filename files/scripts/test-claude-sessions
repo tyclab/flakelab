@@ -7,6 +7,10 @@ set -uo pipefail
 unset CLAUDECODE CODEX_THREAD_ID ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
 unset CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR
 unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR
+unset FLAKELAB_SESSIONS_BACKEND CLAUDE_CODE_SESSION_ID
+unset -m 'HC_*'
+# Fail closed: nothing here may reach a live Herdr core.
+export HC_SOCKET=/nonexistent/flakelab-test-no-core.sock
 unset -m 'ANTHROPIC_*' 'CLAUDE_CODE_USE_*' 'AWS_*' 'GOOGLE_*' 'GCLOUD_*' 'CLOUDSDK_*' 'AZURE_*' 'FOUNDRY_*' 'VERTEX_*'
 
 # Offline suite for claude-sessions (files/scripts/claude-sessions): a fake
@@ -283,11 +287,23 @@ excludes "--open does not report a failure for the first tab" "${ERR}" "wt.exe f
 # With tmux: a window per session in the agents server, a view per tab.
 : > "${WT_LOG}"; : > "${TMUX_LOG}"
 export FAKE_TMUX_HAS=1
+# The Claude session's statusline reported its current model and effort (lib/claude_selection.py).
+SELECTION="${HOME}/.local/state/flakelab/claude-selection/${SID_A}.json"
+mkdir -p "${SELECTION:h}"
+print -r -- '{"model": "claude-fable-5-2", "effort": "xhigh"}' > "$SELECTION"
 FAKE_PGREP_NONE=1 run_tmux --open
+rm -f "$SELECTION"
+contains "a restored Claude window resumes on the model and effort it last reported" "$(<"${TMUX_LOG}")" "claude_lane.py launch -- --resume ${SID_A} --model claude-fable-5-2 --effort xhigh"
+CLAUDE_WID="$(awk -F"$US" '$2 ~ /claude_lane.py launch -- --resume / {print $1}' "${TMUX_CREATED}" | tail -1)"
+check "and records when it came back, for claude-wake-parked to wait (q-resume)" "$(grep -cE "^set-option -w -t ${CLAUDE_WID} @flakelab_restored [0-9]+\$" "${TMUX_LOG}")" "1"
 check "--open with tmux exits 0" "${RC}" "0"
 check "--open with tmux opens a window per session" "$(grep -c '^new-window' "${TMUX_LOG}")" "3"
 check "--open records each native session on its restored window" "$(grep -c '^set-option .*@flakelab_session' "${TMUX_LOG}")/$(grep -cE "^set-option -w -t @[0-9]+ @flakelab_session claude:${SID_A}\$" "${TMUX_LOG}")" "3/1"
-OPEN_WID="$(awk -F"$US" -v sid="$SID_X" '$2 == "codex resume " sid {print $1}' "${TMUX_CREATED}")"
+# q-resume: a restored Codex runs through the hold that waits when Codex would go on by itself.
+OPEN_WID="$(awk -F"$US" -v cmd="exec python3 ${(q)SCRIPT_DIR}/lib/tycsnap-codex.py --restore ${SID_X}" '$2 == cmd {print $1}' "${TMUX_CREATED}")"
+[[ -n "$OPEN_WID" ]] && check "a restored Codex window needs no such time: its hold waits itself" "$(grep -c "^set-option -w -t ${OPEN_WID} @flakelab_restored" "${TMUX_LOG}")" "0"
+contains "a restored Codex window resumes through the restore hold, as on Herdr" "$(<"${TMUX_LOG}")" "-c ${BASE}/codex proj exec python3 ${(q)SCRIPT_DIR}/lib/tycsnap-codex.py --restore ${SID_X}"
+excludes "and never with a bare codex resume" "$(<"${TMUX_LOG}")" "codex resume ${SID_X}"
 check "--open marks the actual created Codex window" "$(PATH="${TMUXBIN}:${PATH}" tmux show-options -w -v -t "$OPEN_WID" @flakelab_session)" "$SID_X"
 PATH="${TMUXBIN}:${PATH}" tmux set-option -w -t @999 @flakelab_session "$SID_X" >/dev/null 2>&1
 check "the recovery stand-in refuses a mark on a nonexistent window" "$?" 1
@@ -345,6 +361,20 @@ mv "${BASE}/codex-rollout-fd" "${PROC}/500/fd/3"
 rm "${PROC}/500/cmdline"
 mv "${BASE}/panes-before-mark" "$TMUX_PANES"
 
+# A managed Claude resume also owns its window before it creates a registry or
+# opens the transcript. Repeated recovery must reuse that still-starting client.
+mv "${PROC}/200/fd" "${BASE}/claude-starting-fds"
+mkdir "${PROC}/200/fd"
+cp "$TMUX_PANES" "${BASE}/panes-before-claude-mark"
+print -r -- "20${US}agents${US}@2${US}claude-work_dir${US}claude:${SID_B}" >> "$TMUX_PANES"
+: > "$TMUX_LOG"; : > "$WT_LOG"
+run_tmux --open
+check "--open reuses an ID-less managed Claude client" "$(grep -c '^new-window' "$TMUX_LOG")" 0
+contains "the managed Claude window receives the view" "$(wt_rows)" "agents-2-"
+rmdir "${PROC}/200/fd"
+mv "${BASE}/claude-starting-fds" "${PROC}/200/fd"
+mv "${BASE}/panes-before-claude-mark" "$TMUX_PANES"
+
 # A window a client already shows gets no second tab.
 export TMUX_SESSIONS="${BASE}/tmux-sessions"
 print -r -- "agents-2-77${US}1${US}@2" > "${TMUX_SESSIONS}"
@@ -359,7 +389,7 @@ unset TMUX_SESSIONS
 : > "${WT_LOG}"; : > "${TMUX_LOG}"
 FAKE_PGREP_ONLY=500 run_tmux --open
 check "--open resumes the stopped sessions" "$(grep -c '^new-window' "${TMUX_LOG}")" "2"
-excludes "but not the running codex session" "$(<"${TMUX_LOG}")" "codex resume"
+excludes "but not the running codex session" "$(<"${TMUX_LOG}")" "tycsnap-codex.py --restore"
 check "which gets a view on its window instead" "$(wt_rows | grep -c 'agents-5-')" "1"
 contains "--open counts new and reattached tabs alike" "${ERR}" "opened 3 tab(s)"
 unset FAKE_TMUX_HAS WSL_DISTRO_NAME
@@ -1353,6 +1383,17 @@ fresh; windows
 run_lane --close argv
 check "a start command tmux reports without quotes is a lane as well" "${RC}/$(kills)" "0/kill-window -t @15 "
 
+# --open and TycSnap restore Codex through the hold of tycsnap-codex.py (q-resume).
+RESTORED="exec python3 ${(q)SCRIPT_DIR}/lib/tycsnap-codex.py --restore ${SID_L}"
+fresh; print -r -- "@20${US}restored${US}${SID_L}${US}1${US}\"${RESTORED}\"" > "${TMUX_WINDOWS}"
+run_lane --close restored
+check "a window restored through the hold closes as a lane" "${RC}/$(kills)" "0/kill-window -t @20 "
+check "guarded by exactly the start command it was judged on" "$(grep -cF "#{==:#{@flakelab_session},${SID_L}},#{==:#{pane_start_command},\"${RESTORED}\"}}}} kill-window -t @20" "${TMUX_LOG}")" "1"
+fresh; print -r -- "@21${US}elsewhere${US}${SID_L}${US}1${US}\"exec python3 /tmp/elsewhere/lib/tycsnap-codex.py --restore ${SID_L}\"" > "${TMUX_WINDOWS}"
+run_lane --close elsewhere
+check "a hold run from another place is no window flakelab started" "${RC}/$(kills)" "1/"
+contains "and says so" "${ERR}" "was not started by flakelab on session ${SID_L}"
+
 fresh; windows
 HELPER_BUSY="${SID_L}" run_lane --close lane-a
 check "a lane that is not finished exits 1" "${RC}" "1"
@@ -1575,6 +1616,7 @@ unset FAKE_TMUX_HAS FLAKELAB_SESSIONS_SETTLE
 rm -rf "${PROC}/8060" "${PROC}/8600" "${PROC}/8700"
 
 if python3 "${SCRIPT_DIR}/lib/test-tycsnap.py"; then ok "Windows Terminal pane registration and recovery"; else bad "TycSnap fixtures"; fi
+if python3 "${SCRIPT_DIR}/lib/test-claude-selection.py"; then ok "each Claude session's current model and effort, for its restore"; else bad "Claude selection fixtures"; fi
 
 run --help
 check "--help exits 0" "${RC}" "0"

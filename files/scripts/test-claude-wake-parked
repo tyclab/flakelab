@@ -2,6 +2,12 @@
 # Offline tests for claude-wake-parked: stub transports and a stub tycswap status.
 emulate -L zsh
 setopt pipefail
+# Nothing here may reach a live Herdr core: an agent's Herdr shell exports the
+# herdr backend and its terminal's HC_* variables. The Herdr cases below stub
+# herdr_host.py; any other route fails closed on a socket that does not exist.
+unset FLAKELAB_SESSIONS_BACKEND
+unset -m 'HC_*'
+export HC_SOCKET=/nonexistent/flakelab-test-no-core.sock
 SCRIPT_DIR="${0:A:h}"
 CMD="${SCRIPT_DIR}/claude-wake-parked"
 BASE="$(mktemp -d)"
@@ -295,21 +301,26 @@ ln -sfn "${BASE}/unknown-store" "${BASE}/links/session"
 run
 check "an unresolved or unknown link gets no unrelated account's room" "$SENT" ""
 
-print -r -- "Herdr shares the store/window policy and uses native messages"
+print -r -- "Herdr shares the store/window policy and uses the native Claude inbox"
 export REAL_PYTHON="$(command -v python3)" HERDR_LOG="${BASE}/herdr.log"
 cat > "${STUBS}/python3" <<'STUB'
 #!/usr/bin/env zsh
-if [[ "$1" == */lib/herdr_sessions.py ]]; then
+if [[ "$1" == */lib/herdr_host.py ]]; then
   shift
   case "$1" in
-    --wake-list) cat "${PANE_DIR}/herdr-list" ;;
-    --wake-screen)
-      cat "${PANE_DIR}/h${2}"
-      [[ ! -e "${PANE_DIR}/h${2}.capture-failed" ]] ;;
-    --wake-send)
-      [[ ! -e "${PANE_DIR}/h${2}.refused" ]] || exit 1
-      print -r -- "$*" >> "$HERDR_LOG"
-      print -r -- '{"submitted":true,"delivery_acknowledged":false}' ;;
+    claude-panes) cat "${PANE_DIR}/herdr-list" ;;
+    *) exit 1 ;;
+  esac
+elif [[ "$1" == */lib/claude_control.py ]]; then
+  shift
+  case "$1" in
+    wake-screen)
+      cat "${PANE_DIR}/h${3}"
+      [[ ! -e "${PANE_DIR}/h${3}.capture-failed" ]] ;;
+    wake-send)
+      [[ ! -e "${PANE_DIR}/h${3}.refused" ]] || exit 1
+      print -r -- "$* $(cat)" >> "$HERDR_LOG"
+      print -r -- '{"status":"working"}' ;;
     *) exit 1 ;;
   esac
 else
@@ -317,24 +328,21 @@ else
 fi
 STUB
 chmod +x "${STUBS}/python3"
-HID="10000000-0000-4000-8000-000000000001"
-HTYPED="10000000-0000-4000-8000-000000000002"
-HQUESTION="10000000-0000-4000-8000-000000000003"
-HREFUSED="10000000-0000-4000-8000-000000000004"
-HSHARED="10000000-0000-4000-8000-000000000005"
-HUNKNOWN="10000000-0000-4000-8000-000000000006"
-HCAPTURE="10000000-0000-4000-8000-000000000007"
-screen "h$HID" $'❯ \e[2mSuggested next step\e[22m' "$FABLE_HIT" "${PARKED[@]}"
+# The native control capture retains the recorded dim suggestion attribute.
+HID=t1 HTYPED=t2 HQUESTION=t3 HREFUSED=t4 HSHARED=t5 HUNKNOWN=t6 HCAPTURE=t7 HHINT=t8
+screen "h$HID" "❯ " "$FABLE_HIT" "${PARKED[@]}"
 screen "h$HTYPED" "❯ keep my draft" "${PARKED[@]}"
 screen "h$HQUESTION" "❯ " "Do you want to proceed?" "${PARKED[@]}"
 screen "h$HREFUSED" "❯ " "${PARKED[@]}"
 screen "h$HSHARED" "❯ " "$FABLE_HIT" "${PARKED[@]}"
 screen "h$HUNKNOWN" "❯ " "${PARKED[@]}"
 screen "h$HCAPTURE" "❯ " "${PARKED[@]}"
+screen "h$HHINT" $'❯ \e[2mSuggested next step\e[22m' "$FABLE_HIT" "${PARKED[@]}"
 : > "${PANES}/h${HREFUSED}.refused"
 : > "${PANES}/h${HCAPTURE}.capture-failed"
 print -rl -- "h$HID 0 claude 2101" "h$HTYPED 0 claude 2101" "h$HQUESTION 0 claude 2101" \
-  "h$HREFUSED 0 claude 2101" "h$HSHARED 0 claude 2200" "h$HUNKNOWN 0 claude 2501" "h$HCAPTURE 0 claude 2101" > "${PANES}/herdr-list"
+  "h$HREFUSED 0 claude 2101" "h$HSHARED 0 claude 2200" "h$HUNKNOWN 0 claude 2501" "h$HCAPTURE 0 claude 2101" \
+  "h$HHINT 0 claude 2101" > "${PANES}/herdr-list"
 print -r -- "%1 0 claude 1100" > "${PANES}/list"
 rm -rf "$FLAKELAB_WAKE_STATE"
 status2 4 88 100 on 3 10 20 30
@@ -346,18 +354,19 @@ check "tmux backend does not enumerate Herdr" "$(<"$HERDR_LOG")" ""
 export FLAKELAB_SESSIONS_BACKEND=herdr
 run
 HSENT="$(<"$HERDR_LOG")"
-contains "Herdr sends the same Fable-store message through the native route" "$HSENT" "--wake-send $HID --prompt $FMSG"
-contains "and reports that managed record" "$OUT" "woke h$HID (account 3"
+contains "Herdr sends the same Fable-store message, only while idle" "$HSENT" "wake-send --terminal $HID $FMSG"
+contains "and reports that terminal" "$OUT" "woke h$HID (account 3"
 contains "the existing tmux session still uses its own transport" "$SENT" "send-keys -t %1 -l $SMSG"
-excludes "no Herdr message is typed into tmux" "$SENT" "$HID"
-excludes "Herdr typed input is retained" "$HSENT" "$HTYPED"
-excludes "Herdr question dialogs are untouched" "$HSENT" "$HQUESTION"
-excludes "a refused native submission is not claimed" "$HSENT" "$HREFUSED"
-excludes "a shared-store Fable limit cannot borrow Fable-store room" "$HSENT" "$HSHARED"
-excludes "an unknown Herdr credential store stays parked" "$HSENT" "$HUNKNOWN"
-excludes "a failed capture cannot use partial screen text" "$HSENT" "$HCAPTURE"
-check "Herdr state uses the stable managed record key" "${$(<"${FLAKELAB_WAKE_STATE}/h${HID}")%%|*}" "fable"
-[[ ! -e "${FLAKELAB_WAKE_STATE}/h${HREFUSED}" ]] && ok "a refused native wake is not marked sent" || bad "a refused native wake is not marked sent"
+excludes "no Herdr message is typed into tmux" "$SENT" "$FMSG"
+excludes "Herdr typed input is retained" "$HSENT" "wake-send --terminal $HTYPED "
+excludes "Herdr question dialogs are untouched" "$HSENT" "wake-send --terminal $HQUESTION "
+excludes "a refused Herdr send is not claimed" "$HSENT" "wake-send --terminal $HREFUSED "
+excludes "a shared-store Fable limit cannot borrow Fable-store room" "$HSENT" "wake-send --terminal $HSHARED "
+excludes "an unknown Herdr credential store stays parked" "$HSENT" "wake-send --terminal $HUNKNOWN "
+excludes "a failed capture cannot use partial screen text" "$HSENT" "wake-send --terminal $HCAPTURE "
+contains "a dim suggestion allows an idle native wake" "$HSENT" "wake-send --terminal $HHINT $FMSG"
+check "Herdr state is kept per terminal" "${$(<"${FLAKELAB_WAKE_STATE}/h${HID}")%%|*}" "fable"
+[[ ! -e "${FLAKELAB_WAKE_STATE}/h${HREFUSED}" ]] && ok "a refused Herdr wake is not marked sent" || bad "a refused Herdr wake is not marked sent"
 : > "$HERDR_LOG"
 run
 check "Herdr also wakes only once per store/account/window" "$(<"$HERDR_LOG")" ""
@@ -365,12 +374,50 @@ R5="2026-11-16T15:29:59.564684+00:00"
 status2 4 88 100 on 3 10 20 30
 : > "${PANES}/list"
 run
-contains "a new window wakes Herdr with no tmux panes" "$(<"$HERDR_LOG")" "--wake-send $HID --prompt $FMSG"
+contains "a new window wakes Herdr with no tmux panes" "$(<"$HERDR_LOG")" "wake-send --terminal $HID $FMSG"
 status2 4 88 100 on 3 95 20 100
 rm -rf "$FLAKELAB_WAKE_STATE"
 : > "$HERDR_LOG"
 run
 check "Herdr does not wake while its store lacks room" "$(<"$HERDR_LOG")" ""
+
+print -r -- "a session a restore brought back waits for a person or a lead (q-resume)"
+export HOME="${BASE}/home"
+RID="10000000-0000-4000-8000-0000000000aa" HRESTORED=t9
+RESTORED=$(( $(date +%s) - 60 ))
+TRANSCRIPT="${HOME}/.claude/projects/p/${RID}.jsonl"
+mkdir -p "${HOME}/.claude/sessions" "${TRANSCRIPT:h}"
+proc 1500 "$CV" "" "PATH=/bin"
+proc 1600 "$CV" "" "PATH=/bin"
+print -r -- "{\"pid\":1500,\"sessionId\":\"${RID}\"}" > "${HOME}/.claude/sessions/1500.json"
+prompt() { # when (epoch seconds), origin kind: the transcript line Claude 2.1.332 writes
+  print -r -- "{\"type\":\"user\",\"timestamp\":\"$(date -u -d "@$1" +%Y-%m-%dT%H:%M:%S.000Z)\",\"origin\":{\"kind\":\"$2\"},\"message\":{\"role\":\"user\",\"content\":\"go on\"}}" >> "$TRANSCRIPT"
+}
+prompt $(( RESTORED - 3600 )) human
+screen 15 "❯ " "${PARKED[@]}"
+screen 16 "❯ " "${PARKED[@]}"
+screen 17 "❯ " "${PARKED[@]}"
+screen "h$HRESTORED" "❯ " "${PARKED[@]}"
+# %15 and t9 were restored, %16 too but its session cannot be found, %17 never was.
+print -rl -- "%15 0 claude 1500 ${RESTORED}" "%16 0 claude 1600 ${RESTORED}" "%17 0 claude 1100 " > "${PANES}/list"
+print -r -- "h$HRESTORED 0 claude 1500 ${RESTORED}" > "${PANES}/herdr-list"
+status2 4 88 100 on 3 10 20 30
+rm -rf "$FLAKELAB_WAKE_STATE"; : > "$TMUX_LOG"; : > "$HERDR_LOG"
+run
+excludes "a restored tmux pane parked on its limit is not told to go on" "$SENT" "-t %15 "
+excludes "nor a restored Herdr terminal" "$(<"$HERDR_LOG")" "wake-send --terminal $HRESTORED "
+contains "and it says why" "$OUT" "held %15: a restore brought it back"
+excludes "a restored session whose transcript cannot be found waits as well" "$SENT" "-t %16 "
+contains "a parked session no restore brought back keeps today's policy" "$SENT" "send-keys -t %17 Enter"
+prompt $(( RESTORED + 10 )) task-notification
+: > "$TMUX_LOG"; run
+excludes "Claude's own task notice after the restore says nothing to go on" "$SENT" "-t %15 "
+prompt $(( RESTORED + 30 )) human
+: > "$TMUX_LOG"; : > "$HERDR_LOG"; run
+contains "a prompt after the restore releases it to the wake policy" "$SENT" "send-keys -t %15 Enter"
+contains "in Herdr too" "$(<"$HERDR_LOG")" "wake-send --terminal $HRESTORED"
+check "the transcript check itself: a peer's message counts" "$(print -r -- '{"type":"user","timestamp":"2099-01-01T00:00:00Z","origin":{"kind":"peer"},"message":{"content":"x"}}' > "${BASE}/peer.jsonl"; python3 "${SCRIPT_DIR}/lib/claude_lane.py" prompted "${BASE}/peer.jsonl" 0; print $?)" "0"
+check "a tool result does not" "$(print -r -- '{"type":"user","timestamp":"2099-01-01T00:00:00Z","toolUseResult":{},"message":{"content":[{"type":"tool_result"}]}}' > "${BASE}/tool.jsonl"; python3 "${SCRIPT_DIR}/lib/claude_lane.py" prompted "${BASE}/tool.jsonl" 0; print $?)" "1"
 
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"

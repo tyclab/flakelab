@@ -186,9 +186,23 @@ in
   claude-start = suiteCheckWith [ pkgs.python3 ] "claude-start";
   # One block of cases runs lib/codex_threads.py against its stand-in server.
   claude-sessions = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "claude-sessions";
-  claude-wake-parked = suiteCheckWith [ pkgs.jq pkgs.gawk ] "claude-wake-parked";
+  claude-wake-parked = suiteCheckWith [
+    pkgs.jq
+    pkgs.gawk
+    (pkgs.python3.withPackages (ps: [ ps.pyte ]))
+  ] "claude-wake-parked";
   codex-threads = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "codex-threads";
-  herdr-sessions = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.pyte ])) ] "herdr-sessions";
+  herdr-host = suiteCheckWith [
+    (pkgs.python3.withPackages (ps: [ ps.pyte ]))
+    pkgs.tmux
+  ] "herdr-host";
+  herdr-lab = suiteCheckWith [ pkgs.python3 ] "herdr-lab";
+  herdr-lab-package = pkgs.runCommand "herdr-lab-package-check" { } ''
+    ${self.packages.${system}.herdr-lab}/bin/herdr-lab --help > $out
+  '';
+  claude-control = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.pyte ])) ] "claude-control";
+  herdr-workspace = suiteCheckWith [ pkgs.nodejs ] "herdr-workspace";
+  herdr-workspace-package = (import ./herdr-workspace.nix { inherit pkgs; }).workspace;
   herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";
   notify = suiteCheck "notify";
   questions = suiteCheckWith [ pkgs.python3 ] "questions";
@@ -675,11 +689,22 @@ in
       observing = earlier.extendModules {
         modules = [ { flakelab.tycswapAutoSwitchInterval = "2min"; } ];
       };
+      herdrHosted = earlier.extendModules {
+        modules = [
+          {
+            flakelab = {
+              sessionsBackend = "herdr";
+              installHerdrCore = true;
+            };
+          }
+        ];
+      };
       shortCleanup = later.extendModules {
         modules = [ { flakelab.claudeCleanupPeriodDays = 7; } ];
       };
       entryEarlier = entry "claude-settings-earlier-activation" earlier;
       entryObserving = entry "claude-settings-observing-activation" observing;
+      entryHerdrHosted = entry "claude-settings-herdr-activation" herdrHosted;
       entryLater = entry "claude-settings-later-activation" later;
       entryShortCleanup = entry "claude-settings-short-cleanup-activation" shortCleanup;
       memoryOff = later.extendModules {
@@ -749,6 +774,7 @@ in
         grep -q '/bin/systemd-cat -t flakelab-tycswap-observe$' "$script"
         grep -q '/bin/tycswap start --check 2>/dev/null$' "$script"
         grep -q '^) >/dev/null 2>&1 &$' "$script"
+        grep -q 'claude_selection.py >/dev/null 2>&1 &$' "$script"
         jq -e '[.hooks.Notification[].hooks[].command] | any(test("/bin/tycswap auto --once --json 2>&1 \\| /nix/store/[^/ ]+/bin/systemd-cat -t flakelab-tycswap-hook \\|\\| true$"))' "$settings" > /dev/null
         grep -q 'statusline-command.sh"$' "$script"
         bash -euo pipefail ${entryEarlier}
@@ -757,6 +783,16 @@ in
         jq -e --argjson b "$base" '.env | keys == ($b + ["MY_VAR"] | sort)' "$settings" > /dev/null
         jq -e 'has("statusLine") | not' "$settings" > /dev/null
         test ! -e "$warnLog"
+
+        echo "with the Herdr backend the statusline also keeps each session's model and effort, and runs no tycswap"
+        fresh herdr-selection
+        printf '{}' > "$settings"
+        bash -euo pipefail ${entryHerdrHosted}
+        script=$(jq -r '.statusLine.command' "$settings")
+        grep -q 'claude_selection.py >/dev/null 2>&1 &$' "$script"
+        grep -q 'statusline-command.sh"$' "$script"
+        if grep -q tycswap "$script"; then exit 1; fi
+        fresh generations
 
         echo "the record holds the rendered names, no values, mode 600"
         jq -e --argjson b "$base" '. == $b' "$record" > /dev/null

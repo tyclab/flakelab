@@ -4,8 +4,10 @@
 # session to go on, when the live account of the session's own store has room for the limit
 # that session hit. A store must match the reported login. An unknown store waits for native recovery.
 # Once per pane, store, account and window; never into a pane that
-# works, shows a dialog, is in copy mode or holds typed text. The tmux transport
-# sends Enter only after its pane shows the line; Herdr uses native peer messages.
+# works, shows a dialog, is in copy mode or holds typed text, nor into one a restore
+# brought back before a person or a lead said to go on. The tmux transport
+# sends Enter only after its pane shows the line; a Herdr terminal is observed
+# with its input styling before the native Claude inbox receives the message.
 emulate -L zsh
 setopt pipefail extended_glob
 
@@ -13,10 +15,10 @@ STATE="${FLAKELAB_WAKE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/flakelab/wak
 PROC="${FLAKELAB_WAKE_PROC:-/proc}"
 SCRIPT_DIR="${0:A:h}"
 command -v tycswap >/dev/null 2>&1 || exit 0
-herdr() { python3 "${SCRIPT_DIR}/lib/herdr_sessions.py" "$@" }
+herdr() { python3 "${SCRIPT_DIR}/lib/herdr_host.py" "$@" }
 panes() {
-  command -v tmux >/dev/null 2>&1 && tmux list-panes -a -F '#{pane_id} #{pane_in_mode} #{pane_current_command} #{pane_pid}' 2>/dev/null
-  [[ "${FLAKELAB_SESSIONS_BACKEND:-tmux}" == herdr ]] && herdr --wake-list 2>/dev/null
+  command -v tmux >/dev/null 2>&1 && tmux list-panes -a -F '#{pane_id} #{pane_in_mode} #{pane_current_command} #{pane_pid} #{@flakelab_restored}' 2>/dev/null
+  [[ "${FLAKELAB_SESSIONS_BACKEND:-tmux}" == herdr ]] && herdr claude-panes 2>/dev/null
   return 0
 }
 st="$(tycswap status --json 2>/dev/null)" || exit 0
@@ -85,8 +87,8 @@ pane_store() {
       [[ -z "$profile" ]] || profile="${profile:A}"
       [[ -z "$store" ]] || store="${store:A}"
       [[ -z "$profile" || "$profile" == "$default_store" ]] || return 1
-      if [[ -z "$store" || "$store" == "$default_store" ]]; then print -r -- default
-      elif [[ -n "$fdir" && "$store" == "${fdir:A}" ]]; then print -r -- fable
+      if [[ -z "$store" || "$store" == "$default_store" ]]; then print -r -- "default $p"
+      elif [[ -n "$fdir" && "$store" == "${fdir:A}" ]]; then print -r -- "fable $p"
       else return 1
       fi
       return 0
@@ -96,21 +98,36 @@ pane_store() {
   return 1
 }
 
+# A terminal flakelab sessions restored carries the restore's time. Its session waits for a
+# person or a lead (q-resume) until a prompt reached it after that, or --release removed it;
+# a session whose transcript cannot be found waits as well.
+restore_held() { # restore time, native Claude pid
+  local since="$1" sid
+  local -a logs
+  [[ "$since" == <-> ]] || return 1
+  sid="$(jq -r '.sessionId // empty' "${HOME}/.claude/sessions/$2.json" 2>/dev/null)"
+  [[ "$sid" == [0-9a-f](#c8)-[0-9a-f](#c4)-[0-9a-f](#c4)-[0-9a-f](#c4)-[0-9a-f](#c12) ]] || return 0
+  logs=( "${HOME}"/.claude/projects/*/"${sid}".jsonl(N) )
+  (( ${#logs} == 1 )) || return 0
+  ! python3 "${SCRIPT_DIR}/lib/claude_lane.py" prompted "${logs[1]}" "$since"
+}
+
 source "${0:A:h}/lib/claude_input.zsh" || exit 1
 claude_capture() {
-  if [[ "$1" == h* ]]; then herdr --wake-screen "${1#h}" 2>/dev/null
+  if [[ "$1" == h* ]]; then python3 "${SCRIPT_DIR}/lib/claude_control.py" wake-screen --terminal "${1#h}" 2>/dev/null
   else tmux capture-pane -e -p -t "$1" 2>/dev/null
   fi
 }
 
 mkdir -p "$STATE" 2>/dev/null || exit 0
-panes | while read -r pane mode cmd top; do
-  [[ "$pane" == \%<-> || "$pane" == h[0-9a-f-](#c36) ]] || continue
+panes | while read -r pane mode cmd top restored; do
+  [[ "$pane" == \%<-> || "$pane" == ht[0-9a-z]## ]] || continue
   [[ "$cmd" == claude || "$cmd" == [0-9]##.[0-9]##.[0-9]## ]] || continue
   [[ "$mode" == 0 ]] || continue
   look "$pane" || continue
   hit="$(usage_limit)" || continue
-  store="$(pane_store "$top")" || continue
+  found="$(pane_store "$top")" || continue
+  store="${found%% *}" native="${found##* }"
   [[ -n "${ROOM[$store]:-}" ]] || continue
   read -r acct p5 p7 pf w5 w7 wf <<<"${ROOM[$store]}"
   # Shared 5-hour and weekly usage do not establish room on a separate model limit.
@@ -122,6 +139,10 @@ panes | while read -r pane mode cmd top; do
   fi
   # One line between the rules, empty or a dim placeholder.
   (( at[-1] - at[-2] == 2 )) && [[ -z "$(box)" ]] || continue
+  if restore_held "$restored" "$native"; then
+    print -r -- "held ${pane}: a restore brought it back; it waits for a prompt or flakelab sessions --release"
+    continue
+  fi
   # A key written before the stores were named is the shared login's.
   old="$(<"$STATE/${pane#%}" 2>/dev/null)"
   [[ -z "$old" || "$old" == (default|fable)\|* ]] || old="default|${old}"
@@ -129,7 +150,7 @@ panes | while read -r pane mode cmd top; do
   [[ "$store" == fable ]] && login="Fable login" || login="shared login"
   msg="flakelab: the ${login} is on an account with room now (account ${acct}); go on where you stopped."
   if [[ "$pane" == h* ]]; then
-    herdr --wake-send "${pane#h}" --prompt "$msg" >/dev/null || continue
+    print -rn -- "$msg" | python3 "${SCRIPT_DIR}/lib/claude_control.py" wake-send --terminal "${pane#h}" >/dev/null || continue
   else
     tmux send-keys -t "$pane" -l "$msg" || continue
     sleep "${FLAKELAB_WAKE_SETTLE:-0.5}"

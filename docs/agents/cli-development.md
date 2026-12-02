@@ -29,7 +29,28 @@ Read for this topic; paths below are relative to the repository root unless stat
     daemon supervisors are excluded; rollout metadata supplies each directory. `--start <tool> [dir] [-- args]`
     runs one in a window of the `agents` tmux session so it outlives its
     terminal; `--attach [id|window]` joins it (a grouped view session per
-    terminal); the table's HOST column names the window. `--save` before a
+    terminal); the table's HOST column names the window. With
+    `sessionsBackend = herdr` (`FLAKELAB_SESSIONS_BACKEND=herdr`) the host is a
+    kept Herdr terminal instead (`lib/herdr_host.py`, suite `test-herdr-host`):
+    the core's terminal labels `flakelab.tool` and `flakelab.session` are the
+    only binding, a lead gets a tab in the Agents space and a worker its
+    caller's terminal as parent, a view is `hc attach`, `--here claude|codex`
+    runs the tool in the calling Herdr terminal, and the core's `shell` setting
+    runs `--herdr-recover`, which resumes a labelled terminal's conversation or
+    execs the login shell. The core replaces a recovered terminal's argv and
+    clears its title, so `--close` judges a Herdr lane by its labels
+    (`flakelab:<tool>:<id>`). Every restore (`--open`, TycSnap, Herdr recovery)
+    resumes a Claude session on the model and effort its statusline last
+    reported: the `flakelab-claude-statusline` wrapper (with the auto-switch or
+    the herdr backend) hands them to `lib/claude_selection.py`, one private
+    record per session. Windows a box started in tmux before the switch
+    stay there: `--close` (with `--force`/`--archive`), `--wait`, `--read` and
+    `--state` act on tmux when no Herdr terminal holds the target. A restored Codex with an active goal or queued
+    input waits for Enter or `--release <id>` (`tycsnap-codex.py
+--restore`, `codex_threads.py admission`), on tmux as well: `--open` and
+    TycSnap restore Codex through the same hold, which shows as the pane title
+    `flakelab: restore held`. Agents started outside `flakelab sessions` are never
+    adopted or messaged while they run. `--save` before a
     `wsl --shutdown` or reboot, `--resume` prints each tool's resume command
     after (`claude --resume`, `codex resume`),
     `--open` puts each in its own Windows Terminal tab — attached to a tmux
