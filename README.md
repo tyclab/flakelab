@@ -519,9 +519,9 @@ stateRoot = "/mnt/c/Users/<you>/Sync/flakelab-state";   # a folder your sync cli
 stateTranscripts = true;                    # optional
 ```
 
-Unset (the default), nothing changes. Everything written into the state root is
-scanned with `gitleaks` first and held back on a finding —
-`flakelab backup --review-secrets` triages them. The merge semantics, the
+With `stateRoot` unset, the backup uses the payload. Before writing history, transcripts or session side files to a configured
+state root, the backup scans for secrets. Curated memory syncs separately. `flakelab backup --review-secrets` handles
+findings. The merge semantics, the
 conflict-copy handling, the fingerprint caveat and the two built-in refusals are
 in [`ARCHITECTURE.md`](ARCHITECTURE.md#shared-state-and-the-secret-gate).
 **Read that section before turning it on:** the merged history is everything

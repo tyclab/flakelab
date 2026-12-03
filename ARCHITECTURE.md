@@ -1,498 +1,232 @@
 # Architecture
 
-`lib.mkSystem` combines a private overlay with the shared NixOS and Home Manager modules. The option schema is in
-`nix/options.nix`. See the [setup guide](README.md) and [operational caveats](known-issues.md).
-
-## Principles
-
-1. **Two layers.** System-scoped configuration in `nix/configuration.nix` plus
-   the one platform module `mkSystem` picks from `nix/targets/`; user-scoped in
-   `nix/home/` (Home Manager as a NixOS module), one module per concern.
-2. **Activation and runtime state.** Nix supplies system packages and generated configuration. Activation and runtime
-   tools manage the state that changes independently, including agent-client installations, account settings and SSH keys.
-3. **Per-user values are data.** `nix/users/default.nix` contains public placeholders. A private overlay passes the
-   operator's values to `lib.mkSystem`. Nix reads tracked files when it evaluates a flake from a Git checkout.
-4. **Secrets never enter repo or store in plaintext.** They come from exactly
-   one source, chosen at build time by `sopsSecretsFile`: the overlay's
-   age-encrypted sops dotenv file, decrypted by sops-nix into the `/run/secrets`
-   ramfs, or, without it, `~/.config/flakelab/secrets.env` from a vault. There
-   is no runtime fallback between the two, so an enrolled box with no render
-   starts with no secrets rather than a stale file (`nix/secrets.nix`,
-   `nix/home/zsh.nix`).
+Flakelab builds WSL and Proxmox systems from a private overlay. This guide follows the configuration into a running system, then follows sessions and state across restarts. [Setup](README.md) · [Known issues](known-issues.md)
 
 ## Options and the overlay
 
-`nix/options.nix` declares every per-user value once, so a typo or a wrong type
-aborts evaluation. Options **without** a default (`username`, `repoPath` among
-them) must keep aborting when unset rather than defaulting.
-
-`lib.mkSystem` has two call forms. The attrset form takes the declared keys
-directly; the second form, `{ userData, modules, homeModules }`, lets an overlay
-add arbitrary NixOS or Home Manager modules, so an overlay never has to fork
-this repo. A `modules` entry may also set any `flakelab.*` option and outranks
-the attrset (which is applied with `mkDefault`): scalars and lists are replaced,
-while `sessionVariables`, `customAliases` and `claudeMcpServers` merge per key —
-replacing one of those wholesale needs `lib.mkForce`.
-
-Anything that describes the **operator** rather than the distro is an option
-that defaults to off, because every activation here runs on every adopter's box:
-
-- `claudeAgentDefaults` and `claudeRemoteControl` each trade something of the
-  operator's away — the permission prompts, or the transcript staying on the
-  box — and the trade is the adopter's to make, one switch at a time: neither
-  option implies the other. Everything else `claudeSettings` asserts is
-  unconditional, and the whole activation is gated on `installClaude`.
-- `notify.*`, `mosh.enable` and `web.*` reach outside the box — a push, an open
-  port, a dashboard — so each is its own switch. ttyd is reached only through
-  the dashboard, never on a port of its own.
-- `mcpShared.*` and `mcpBrowsers.headless` register their servers in Claude and
-  Codex from one definition (`mcp.md`), so the two clients cannot drift.
-- `claudeMdExtra` keeps the shipped half of `~/.claude/rules/AGENTS.md` and
-  `~/.codex/AGENTS.md` limited to facts about the distro; personal workflow
-  rules go there, from the overlay, and reach both agents.
-- `bitwardenServer = null` skips the `bw config server` activation entirely
-  rather than rewriting someone's region on every rebuild.
-
-`profiles/` is resolved **before** the module system runs: `profiles/merge.nix`
-turns the selected `profiles` into effective `gitlabGroups`, `profileCliTools`,
-`customAliases` and `sessionVariables`, which is why `profiles` itself is not an
-option. The registry is the directory, so a new profile is one new file; a
-profile key `merge.nix` does not read, or a tool that resolves to no package,
-aborts evaluation by name.
-
-From the overlay's call to a built system, with the point where each guard
-aborts and where the escape hatch enters:
-
 ```mermaid
-flowchart TB
-    subgraph ovl["private overlay"]
-        CALL["lib.mkSystem<br/>{ target, userData,<br/>modules, homeModules }<br/>or a bare userData attrset"]
-        MODS["modules"]
-        HMODS["homeModules"]
-    end
-    subgraph mk["flake.nix: mkSystem"]
-        ARGS["call-form guard<br/>unknown argument → throw"]
-        PROF["profiles/merge.nix<br/>profiles → gitlabGroups,<br/>profileCliTools, customAliases,<br/>sessionVariables<br/>unknown profile or key → throw"]
-        KEYS["userData key guard<br/>unknown key → throw"]
-        TGT["targetModules.#lt;target#gt;<br/>unknown target → throw"]
-    end
-    subgraph ns["nixpkgs.lib.nixosSystem"]
-        OPT["nix/options.nix<br/>options.flakelab.*<br/>wrong type or missing<br/>required value → abort"]
-        SYS["nix/targets/#lt;target#gt;.nix<br/>+ nix/configuration.nix"]
-        HOME["home-manager.users.#lt;username#gt;<br/>nix/home/ + homeModules,<br/>reading osConfig.flakelab"]
-        TOP["NixOS configuration<br/>system.build.toplevel"]
-    end
-    CALL --> ARGS --> PROF --> KEYS
-    KEYS -->|"flakelab.* = mkDefault userData"| OPT
-    CALL --> TGT --> SYS
-    MODS -->|"appended last; a flakelab.*<br/>value outranks mkDefault"| OPT
-    HMODS --> HOME
-    OPT --> SYS
-    OPT --> HOME
-    SYS --> TOP
-    HOME --> TOP
+flowchart TD
+  Inputs["Private overlay: userData, modules, homeModules"] --> Factory["lib.mkSystem"]
+  Factory --> Profile["Resolve selected profiles and validate keys"]
+  Profile --> Schema["Typed flakelab options"]
+  Schema --> System["Shared NixOS configuration and target module"]
+  Schema --> Home["Home Manager and user modules"]
+  System --> Build["System generation"]
+  Home --> Build
 ```
 
-Generating the overlay is one script with two call sites, because it reads
-`templates/overlay/` and `profiles/` relative to itself. From a **checkout**
-(`./files/scripts/nix-overlay-generate`) `--flakelab-ref` defaults to `path:`
-that checkout. From **PATH** (`flakelab overlay-gen`) it reads a store path and
-`--flakelab-ref` is **required**: the only default would be a
-garbage-collectable store path, and an overlay pinned to it breaks at the next
-GC. Git-ignore the overlay's own `flake.lock`: a committed lock pins the NAR
-hash of a local checkout, and the next edit there aborts the build with "NAR
-hash mismatch".
+| Boundary           | Contract                                                                                                                                                                                                                                                                                                           |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Public template    | `nix/users/default.nix` holds placeholders. The overlay supplies operator values. Git-backed flakes evaluate tracked inputs.                                                                                                                                                                                       |
+| Profile resolution | `profiles/merge.nix` resolves groups, CLI tools, aliases and session variables before the Nix module system runs. An unknown profile key or package fails evaluation.                                                                                                                                              |
+| Overrides          | `lib.mkSystem` accepts a plain attrset or `{ userData, modules, homeModules }`. Explicit modules outrank `mkDefault` values. Scalars and lists replace their defaults. `sessionVariables`, `customAliases` and `claudeMcpServers` merge by key unless forced.                                                      |
+| Target selection   | `mkSystem` chooses the platform module before evaluation and exposes it as read-only `flakelab.target`. A host’s `flakeAttr` selects its overlay output for `flakelab update`. Required options such as `username` and `repoPath` have no fallback.                                                                |
+| Overlay generation | From a checkout, `nix-overlay-generate` defaults to that checkout's `path:` input. Installed `flakelab overlay-gen` requires `--flakelab-ref` because the installed template lives in a collectable store path. A committed lock for a mutable local checkout can produce a NAR hash mismatch after its next edit. |
+
+[System factory](flake.nix) · [profile merge](profiles/merge.nix) · [option schema](nix/options.nix)
 
 ## Targets
 
-`target` picks the platform module `mkSystem` builds from, unioned with the
-shared `nix/configuration.nix`. It is a `let`-level choice, not a module-system
-one: `imports` cannot be `mkIf`'d, so the module list is decided before a module
-system exists. `nix/options.nix` still declares `flakelab.target` — `readOnly`,
-no default — purely so the choice is inspectable afterwards; nothing but
-`mkSystem` may set it. `flakeAttr` is its companion: an overlay describing more
-than one box gives each `nixosConfigurations.<name>` the matching `flakeAttr`,
-so each box's `flakelab update` switches into itself.
-
-The seed image is a **variant** of `nixosConfigurations.proxmox-vm`, not a
-second system (`image.modules.proxmox-vm-seed`). The variant forces
-`home-manager.users` empty and parks the placeholder user's uid at 65000. Both
-are load-bearing: a full closure is far past what a release asset carries, and a
-Home Manager activation in a generic image would run installers against
-credentials it cannot have; with the placeholder out of the useradd range, the
-login cloud-init creates lands on uid 1000, the uid the overlay declares for it.
-`checks.targets` asserts the stripping held.
-
-A seed is half a system, and the other half is private. `flakelab-bootstrap` is
-the seam: a one-shot unit that reads `/etc/flakelab/bootstrap.env`. `OVERLAY_URL`
-defaults to the `overlayUrl` of the overlay the seed was built from and is
-required only without it.
-
-- It clones, locks and checks out the overlay **as `BOOTSTRAP_USER`** — a lock
-  written by root makes that user's next `nix` command in the checkout fail —
-  and runs only the `nixos-rebuild switch` as root.
-- Its marker follows the switch's verdict (see "A switch's result"): `applied`
-  and `degraded` write it, since a further run would only switch into the same
-  generation again; every other verdict writes nothing and the next boot retries.
-  The verdict comes from the seed's own `flakelab-switch-result`, so an overlay
-  pinning an older flakelab is still classified.
-- An identity `BOOTSTRAP_USER` cannot read exits 75 and names the path, because
-  on a fresh guest the key arrives after the first boot and the unit is meant to
-  be started again.
-- The unit ships from the target module, not the seed variant: the marker is
-  what makes it a one-shot, never the image.
-
-The wsl target also decides where systemd starts: its `flakelab-wsl-init-cgroup`
-activation snippet moves a distro that starts in a cgroup its users cannot enter
-before systemd roots its tree there (known-issues.md, "No user manager").
-
-## The CLI
-
-`flakelab` is one binary with subcommands, and it is a **router**
-(`files/scripts/flakelab`): each subcommand execs the per-command wrapper
-`nix/scripts.nix` builds, so every one keeps its own pinned PATH and exported
-environment. `FLAKELAB_REPO_ROOT` is what makes `build-distro` and
-`test-provision` callable from anywhere: deriving the repo root from `$0` yields
-a store path once they are packaged. Run from a checkout, the router dispatches
-to the sibling `files/scripts/<name>` copies.
-
-`gitchecker`, `gitcleaner` and `gitpublisher` stay standalone commands — no
-namespace collision, and other repos invoke them by name.
+| Target  | Image and first user                                                                                                                                                                                                                       |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| WSL     | `wslImage` packages the WSL configuration. The WSL init cgroup activation keeps the systemd user managers accessible.                                                                                                                      |
+| Proxmox | `proxmoxImage` builds a seed variant of the VM configuration. It omits Home Manager users and assigns the placeholder UID 65000. Cloud-init can then create the overlay user at UID 1000. The installed system retains the bootstrap unit. |
 
 ```mermaid
-flowchart TB
-    CMD["flakelab #lt;verb#gt; [flags]"]
-    CHK["./files/scripts/flakelab #lt;verb#gt;<br/>in a checkout"]
-    WRAP["flakelab wrapper, nix/cli.nix<br/>exports FLAKELAB_DISPATCH_DIR,<br/>FLAKELAB_TARGET"]
-    ROUTER{"router<br/>files/scripts/flakelab"}
-    MENU["flakelab-menu<br/>pick a command and its flags,<br/>then run the router again"]
-    USAGE(["command list, exit 0"])
-    REFUSE(["unknown verb: did you mean,<br/>exit 2; verb not on this<br/>target: exit 2"])
-    DISP["dispatch dir<br/>symlinkJoin of the wrappers"]
-    PERVERB["per-verb wrapper, nix/scripts.nix<br/>pinned PATH and env:<br/>FLAKELAB_REPO_ROOT,<br/>FLAKELAB_BACKUP_ROOT,<br/>FLAKELAB_STATE_ROOT"]
-    SCRIPT["files/scripts/#lt;name#gt;"]
-    TTY{"prompt_tty<br/>lib/prompt.zsh"}
-    ASK["asks: a pick list,<br/>a line, y/N"]
-    FLAGS["refuses, takes the default<br/>or needs the flag"]
-
-    CMD --> WRAP --> ROUTER
-    CHK --> ROUTER
-    ROUTER -->|"no verb, a terminal,<br/>not an agent"| MENU
-    MENU -.-> ROUTER
-    ROUTER -->|"no verb otherwise"| USAGE
-    ROUTER --> REFUSE
-    ROUTER -->|"installed"| DISP --> PERVERB -->|exec| SCRIPT
-    ROUTER -->|"checkout:<br/>sibling script"| SCRIPT
-    SCRIPT -->|"before a question"| TTY
-    TTY -->|"a terminal,<br/>not an agent"| ASK
-    TTY -->|"no terminal, an agent's shell<br/>or FLAKELAB_NO_PROMPT"| FLAGS
+flowchart TD
+  Conf["Seed reads bootstrap.env"] --> Identity{"Identity readable?"}
+  Identity -->|No| Retry["Exit 75, retry with readable identity"]
+  Identity -->|Yes| Checkout["Clone and lock overlay as BOOTSTRAP_USER"]
+  Checkout --> Switch["Switch as root"]
+  Switch --> Verdict{"Switch result?"}
+  Verdict -->|Applied or degraded| Mark["Mark bootstrap complete"]
+  Verdict -->|Other verdict| Later["Leave marker absent"]
 ```
 
-### At a terminal
-
-A person gets questions where an agent gets flags. Every prompt lives in
-`files/scripts/lib/prompt.zsh` and is gated on `prompt_tty`: stdin and stderr a
-terminal, `TERM` not dumb, no `FLAKELAB_NO_PROMPT`, and not an agent's own shell
-(`CLAUDECODE` or `CODEX_THREAD_ID` set, since Codex can give a command a pty).
-Anywhere else a command does what it did before it could ask — refuse, take the
-default, need the flag — so an agent's shell, a pipe, a hook, a timer and every
-`--json` run meet no prompt and wait on none.
-
-A bare `flakelab` at a terminal opens `flakelab-menu`, which re-enters the
-router with the chosen flags, so the target gate and the command's wrapper apply
-as they do to a typed command. The router supplies the available commands and their
-descriptions. The menu offers each command’s actions and options, accepts each
-argument as one literal value, and prints the invocation before dispatch. Session
-start and attach can also use the native picker. On WSL, `flakelab tycsnap`
-uses the sessions wrapper with `--restore-tab`. Use `flakelab tycsnap --name TITLE`
-to save a pane title, or pass an empty title to clear it.
+The identity check runs as `BOOTSTRAP_USER`. An absent completion marker lets the next boot retry. `/etc/flakelab/bootstrap.env` must supply `OVERLAY_URL` when the seed has no configured `overlayUrl`. Writing the lock as the bootstrap user preserves ownership for later updates. [Proxmox target and bootstrap unit](nix/targets/proxmox-vm.nix)
 
 ## Why two switches
 
-A `provision` applies the overlay twice. The SSH-dependent activation steps —
-plugin clones, the marketplaces, the statusline that follows them — need a
-passphrase-unlocked ssh-agent, and the key can only be copied into `~` once the
-Linux user exists, which is what the first switch creates. So the order is
-switch #1 -> seed key and `secrets.env` -> load the agent -> switch #2, which
-completes what #1 could only defer.
+```mermaid
+flowchart TD
+  Start["Windows provisioner"] --> First["First switch creates user"]
+  First --> Seed["Seed user keys and secrets"]
+  Seed --> Held{"Key loaded?"}
+  Held -->|Yes| Second["Second switch runs SSH setup"]
+  Held -->|No| Deferred["Defer private plugins"]
+  Second --> Restore["Restore payload, then clone"]
+  Deferred --> Restore
+```
 
-Switch #2 is **conditional on that agent load succeeding**: with no private key
-in the payload there is nothing to load, and a second switch could only defer
-again. A one-switch run ends with no plugins and no statusline until a
-`flakelab update` from inside the distro with an agent holding a key;
-`flakelab doctor` is the only hint.
+Plugin and marketplace clones, and their status line, depend on the SSH identity. `flakelab update` with a loaded key can complete deferred setup. During cloning a WSL keep-alive preserves the distro and its agent across host calls. A failed key load warns, then the clone attempts its own authentication. The provisioner probes Windows interop after switches. Non-interactive provisioning never shuts WSL down automatically. [Windows provisioner](setup-wsl-nix.ps1)
 
-The clone at the end of a `provision` needs the same agent, and WSL can stop the
-distro between two `wsl.exe` calls even with the user lingering, which takes the
-agent and its unlocked key with it. So the run keeps a hidden `wsl.exe` running
-`sleep` in the distro across the key load and the start of the clone, and loads
-the key again once the distro has finished booting. A key that does not load is
-a warning and the clone still runs: an unencrypted key needs no agent, and an
-encrypted one makes the clone refuse with its own message.
+## The CLI
 
-Both switches wipe VM-wide WSL interop, so each is followed by an interop probe
-and an offer to `wsl --shutdown`. A non-interactive run never shuts anything
-down by itself.
+```mermaid
+flowchart TD
+  Call["flakelab verb and arguments"] --> Router["Route and validate the target"]
+  Router -->|Installed| Wrapper["Command wrapper with pinned PATH and environment"]
+  Router -->|From checkout| Sibling["Sibling script in files/scripts"]
+  Router -->|Invalid verb or target| Error["Report error; exit 2"]
+  Wrapper --> Run["Execute the selected command"]
+  Sibling --> Run
+```
+
+The installed router receives `FLAKELAB_DISPATCH_DIR` and `FLAKELAB_TARGET`. Wrappers provide the configured repository, backup and state roots. `build-distro` and `test-provision` use `FLAKELAB_REPO_ROOT` rather than the packaged script's location. `gitchecker`, `gitcleaner` and `gitpublisher` remain standalone commands. [Router](files/scripts/flakelab) · [dispatch](nix/cli.nix) · [wrappers](nix/scripts.nix)
+
+### At a terminal
+
+| Invocation                          | Behavior                                                                                                                                                                                                              |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bare `flakelab` in a human terminal | The menu prints the command it will run and re-enters the router with distinct literal arguments. With no interactive terminal, the bare command prints usage and exits 0.                                            |
+| A script asks for input             | `prompt_tty` checks stdin and stderr, `TERM`, `FLAKELAB_NO_PROMPT` and the Claude/Codex agent-shell markers. Commands otherwise use flags, defaults or a refusal. Timers, hooks and JSON output stay non-interactive. |
+| WSL pane restore                    | `flakelab tycsnap` calls the sessions wrapper with `--restore-tab`. `--name TITLE` stores the pane title, and an empty title clears it.                                                                               |
+
+[Prompt behavior](files/scripts/lib/prompt.zsh) · [session and terminal commands](README.md#daily-commands)
+
+## Session and login ownership
+
+```mermaid
+flowchart TD
+  Request["flakelab sessions --start"] --> Host{"Configured session backend"}
+  Host -->|Default| Tmux["tmux window in the agents session"]
+  Host -->|Herdr| Core["Kept terminal in herdr-core"]
+  Tmux --> Client["Claude Code or Codex process"]
+  Core --> Client
+  Viewer["Terminal viewer"] -.->|Attach or detach| Tmux
+  Viewer -.->|Attach or detach| Core
+```
+
+A terminal can disconnect while its hosted process continues. `flakelab sessions --save` records continuation IDs before a reboot. The autosave timer can capture them without a manual save. `--resume` prints continuation commands for the default tmux backend. On WSL, `--open` can reopen those sessions. Keep conversations and account logins separate when restoring to another box. [Session commands](files/scripts/claude-sessions) · [remote sessions](remote-sessions.md)
+
+### Login selection
+
+```mermaid
+flowchart TD
+  Claude["Managed Claude launcher"] --> Select["tycswap start selects an eligible login"]
+  Select --> Native["Native Claude process and its login"]
+  Native --> Hook["SessionStart reports the session to tycswap"]
+  Native --> Model["Status line reports model and usage"]
+  Timer["Optional user timer"] --> Switch["Automatic switching when enabled"]
+  Model --> Observe["tycswap auto --observe"]
+  Observe -.->|Session activity| Switch
+```
+
+With both programs installed, the launcher selects the login before starting native Claude. A change to a shared login affects sessions using that login. A managed Linux/WSL session can have its own placement. In-process subagents share their parent's login. The timer schedules work, and the user’s `autoswitch.enabled` setting controls automatic switching. The optional WSL tray connects to the configured headless dashboard. [Launcher and hooks](nix/home/claude.nix) · [timer and dashboard](nix/home/tycswap.nix)
 
 ## A switch's result
 
-`nixos-rebuild switch` exits with switch-to-configuration's status, and that
-status cannot say what happened: it is 2 when the activation script failed and 4
-when a unit did, and a unit failing after a failed activation script overwrites
-the 2 with the 4. The activation a boot runs has no status at all.
-
-So the verdict is read from the system instead. The
-`flakelab-activation-result` activation snippet is ordered after every other
-snippet and records the activation script's own status, the system it activated
-and the init it ran under, in `/run/flakelab/activation` — at every switch and
-every boot. `flakelab-switch-result` combines that record with systemd's failed
-units, the running user managers' included, and prints one verdict. Its header
-is the contract for the verdicts and their exit codes.
-
-Every caller applies the same rule: `applied` and `degraded` carry on,
-`degraded` ending the run with exit 4 and the units named; every other verdict
-stops with its own code. Three points constrain a change here:
-
-- `degraded` names every unit not running when it reads, not only the switch's
-  own, and counts a service crash-looping in auto-restart as failed, as
-  switch-to-configuration does, though `systemctl --failed` never lists it.
-- Across a switch a caller carries the units a degraded verdict named: a switch
-  resets failed units without starting them all, so "not active" rather than
-  "failed" is what keeps such a unit named. Across a restart it carries nothing.
-- A classifier that runs and answers nothing is never a clean verdict. A running
-  system built before the recorder existed is `unrecorded`: only an exit 0 or 2
-  is taken from the switch, since a 4 cannot be told from a failed activation.
-
-`flakelab update` (`files/scripts/nix-update`) from its pre-flight to its exit
-status, with every point where it stops:
-
 ```mermaid
-flowchart TB
-    START["flakelab update"]
-    subgraph pre["pre-flight"]
-        BOOT["wait out the boot activation,<br/>at most 180 s"]
-        DRIFT["overlay checkout: adopt a plain<br/>directory as a repo; fetch,<br/>pull --rebase when behind;<br/>behind the default branch:<br/>warn, offer a rebase"]
-        LOCK["render GH_TOKEN for nix,<br/>take flake.lock back,<br/>re-lock the flakelab input,<br/>prefetch inputs as the caller"]
-    end
-    subgraph sw["switch"]
-        REBUILD["sudo nixos-rebuild switch<br/>--flake path:#lt;repoPath#gt;#35;#lt;flakeAttr#gt;"]
-        HM["home-manager-#lt;user#gt;.service<br/>Home Manager activation;<br/>a failed health check<br/>fails the unit"]
-        RESULT{"flakelab-switch-result"}
-    end
-    POST["restart the Home Manager unit<br/>if the switch left failed or<br/>deferred steps alone;<br/>print the deferred steps;<br/>wsl: flakelab tray sync;<br/>refresh Claude marketplaces,<br/>update changed plugins,<br/>assert the allow and ask tiers;<br/>--all: flakelab clone"]
-    STOP(["exit 1"])
-    CODE(["exit with the verdict's code"])
-    DONE(["exit 0 applied, 4 degraded,<br/>1 when an input went unchecked"])
-    DOCTOR["flakelab doctor,<br/>run by hand"]
-
-    START --> BOOT --> DRIFT --> LOCK --> REBUILD --> HM --> RESULT
-    BOOT -->|"still booting"| STOP
-    DRIFT -->|"behind and dirty, a conflict,<br/>the fetch failed, or the<br/>adoption was refused"| STOP
-    LOCK -->|"path: input, lock not writable,<br/>or the token render failed"| STOP
-    RESULT -->|"applied, degraded"| POST --> DONE
-    RESULT -->|"activation-failed, unverified,<br/>reboot-required, not-applied"| CODE
-    POST -.->|"lists the deferred<br/>steps too"| DOCTOR
+flowchart TD
+  Request["flakelab update"] --> Inputs["Wait for boot; check checkout, overlay and inputs"]
+  Inputs -->|Preflight fails| Stop["Stop before switching"]
+  Inputs -->|Ready| Apply["Prefetch as caller; rebuild and activate as root"]
+  Apply --> Read["Combine activation record, switch status and failed units"]
+  Read -->|Applied or degraded| Finish["Complete post-switch steps and report verdict"]
+  Read -->|Other verdict| Fail["Stop with classifier's exit code"]
 ```
+
+The last activation snippet records its status, system and boot in `/run/flakelab/activation`. `flakelab-switch-result` compares this record with systemd. The switch exit status alone is ambiguous when both a script and a unit fail.
+
+| Verdict             | Exit             | Effect                                                                                                        |
+| ------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------- |
+| `applied`           | 0                | Activation succeeded and no failed units remain.                                                              |
+| `degraded`          | 4                | Activation succeeded with unit failures. Report system and running user-manager units, including crash loops. |
+| `activation-failed` | 2                | The activation script failed.                                                                                 |
+| `unverified`        | 3                | Evidence is missing or unreadable. An empty classifier response never establishes success.                    |
+| `reboot-required`   | 100              | The new init cannot take over live.                                                                           |
+| `not-applied`       | Switch exit code | The switch failed before activation.                                                                          |
+
+- A failed unit carries across switches in the same boot until active. A restart clears that carry.
+- For a system predating the activation recorder, only the documented statuses 0 and 2 can establish an outcome without a record.
+- After an accepted switch, the updater can restart Home Manager, report deferrals, synchronize the WSL tray and refresh declared marketplaces and permission files. `--all` adds the clone sweep. An unchecked input can still make the update exit 1.
+
+[Update](files/scripts/nix-update) · [classifier and exit contract](files/scripts/switch-result)
 
 ## Activation and the health check
 
-Activation ends in a health check that fails the rebuild on anything a step
-reported as a defect, while work it structurally cannot do — no seeded SSH key,
-no unlocked ssh-agent, no network — is recorded as **deferred** and never fatal.
-That is what lets the first rebuild of a fresh distro succeed before anything
-has been seeded into `~`. `flakelab doctor` covers the rest, because it runs
-from an interactive shell.
+```mermaid
+flowchart TD
+  Settings["Home Manager declaration"] --> Merge["Merge managed keys or marked blocks"]
+  Merge --> Success{"Write succeeded?"}
+  Success -->|Yes| Record["Save managed key names"]
+  Success -->|No| Retain["Keep old record for retry"]
+  Record --> Health["Activation health check"]
+  Retain --> Health
+  Health -->|Reported defect| Fail["Fail activation"]
+  Health -->|Prerequisite absent| Defer["Record deferred work"]
+  Health -->|Complete| Done["Activation complete"]
+```
 
-Claude Code state is owned by idempotent jq/marker merges rather than store
-symlinks, because Claude rewrites these files itself:
+| Runtime state                 | Ownership and constraints                                                                                                                                                                                                                                                                                                                                                                               |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CLI settings and MCP servers  | Claude rewrites its JSON. Activation merges managed values into `settings.json` and user-scope MCP entries into mode-0600 `~/.claude.json`. The record in `~/.local/state/flakelab/activation-rendered/` stores names only. Previously managed keys can be retired. A missing or unreadable record removes nothing.                                                                                     |
+| Permissions and plugins       | Activation manages declared settings, including the deny floor. Post-switch logic takes allow/ask rules only from a declared marketplace. A marketplace added by hand cannot supply these rules. An allow file granting an entire command, write or fetch tool is refused. A missing or empty catalog does not trigger plugin pruning. The detailed rule order belongs in [AUTO-MODE.md](AUTO-MODE.md). |
+| Agent instructions            | Flakelab owns only its marked blocks in `~/.claude/rules/AGENTS.md` and `~/.codex/AGENTS.md`. Permission tiers and the Codex question instructions arrive separately. `AGENTS.override.md` takes precedence in Codex. A conflicting `home.file` declaration fails evaluation.                                                                                                                           |
+| External and per-user options | Remote Control, agent defaults, notifications, mosh and the web dashboard are separately configured. The optional browser terminal is reached through the dashboard. Shared MCP definitions can feed both clients. `claudeMdExtra` extends both clients' rules. `bitwardenServer = null` leaves the existing region alone.                                                                              |
+| Git and Python                | The managed `~/.gitconfig` includes the generated Git configuration. Change global settings in the overlay. The low-priority Python package includes PyYAML for scripts and hooks. Install Python tools with `uv`.                                                                                                                                                                                      |
 
-- **`settings.json`** — one pass in `nix/home/claude.nix` asserts attribution,
-  the update channel and `installMethod`, the cleanup period, the plugin
-  environment, the classifier rules (`claudeAutoMode`), the `permissions.deny`
-  **floor**, `deniedMcpServers`, the optional output style, auto-memory
-  directory, agent defaults and Remote Control, the `SessionEnd` and
-  `Notification` hooks, and the statusline. The floor holds only
-  `git push --mirror`: `AUTO-MODE.md` covers how the floor, the ask tier, the
-  allowlist and the classifier are ordered, and why the floor is almost empty.
-- **`~/.claude.json`** — user-scope MCP servers from `claudeMcpServers`,
-  installed mode 600, since the same file holds Claude's account and OAuth
-  state.
-- **`permissions.allow`** and **`permissions.ask`** — asserted by
-  `flakelab update` after every switch from the first declared marketplace that
-  ships the tier files. Not an activation: the clone is runtime data, and
-  activation reruns only when the built config changed. A marketplace added by
-  hand is never read, and an allow file that approves a whole command, write or
-  fetch tool is refused.
-- **Installed plugins** — activation uninstalls an `mcp-*` plugin the list
-  stopped naming and a plugin it does not name that a declared marketplace no
-  longer offers. A missing or empty catalogue prunes nothing and says so.
-- **`~/.claude/rules/AGENTS.md`** — a `<!-- BEGIN managed by flakelab -->` block; anything
-  outside the markers is left alone. Activation retires only its own block from
-  the former `~/.claude/CLAUDE.md`. Codex's `~/.codex/AGENTS.md` gets the same
-  block without the permission tiers and the question-tool text, which reach
-  Codex through `developer_instructions`. An `AGENTS.override.md` beside it
-  makes Codex skip the block, and a `home.file` for the path is refused at
-  evaluation.
-
-A merge takes back what it stops rendering, and nothing else. The `env` of
-`settings.json` and the `mcpServers` of `~/.claude.json` are maps the user and
-the tool write too, so each merge records the key names it wrote, never their
-values, in `~/.local/state/flakelab/activation-rendered/`. A name in that record
-that the next generation no longer renders is removed; a name never recorded
-stays, and a missing or unreadable record removes nothing. The record is
-rewritten only after the file was, so a failed merge leaves it for the next one.
-
-`~/.gitconfig` is a flake-owned `[include]` of `~/.config/git/config`. git reads
-the legacy path last, so a real file there would override every key
-`programs.git` sets. Configure global settings in the overlay. `git config --global` cannot change the read-only
-store file.
+An absent key, locked agent or unavailable network can defer a dependent step. A reported defect fails the health check. `flakelab doctor` inspects the active system and user environment. [Claude activation](nix/home/claude.nix) · [Codex configuration](nix/home/codex.nix) · [system activation](nix/configuration.nix)
 
 ## Backup, and what a payload is
 
-`flakelab backup` writes two different kinds of thing, which want opposite
-treatment:
-
-- The **provisioning seed** — secrets, keys, tool config, logins — describes
-  _this_ host and must never leave the overlay checkout.
-- The **state** — merged shell history, agent memory, optionally session
-  transcripts — is what you want on every machine you work from.
-
-`stateRoot` splits them: set it and the state is written there instead of into
-the payload. What replicates that directory is outside this repo's knowledge,
-with one exception: `stateSyncthing` runs Syncthing on the box with the state
-root as its only folder, shared with a hub that holds it Receive Encrypted, so
-the hub and its disk only ever see ciphertext. An optional `trustedHub` gets the
-folder without the password: a plaintext replica for processing.
-
-A box that leaves `stateTranscripts` off does not take the transcript trees from
-the folder either: syncthing-init writes a `.stignore` for them. Ignoring a path
-leaves on disk what an earlier sync put there (`known-issues.md`).
+**Secrets never enter repo or store in plaintext.** The option selects one runtime source. The enrolled shell reads `/run/secrets/flakelab-env`. The vault-seeded alternative is `~/.config/flakelab/secrets.env`. An enrolled system with a missing render starts without secrets. [Secret source selection](nix/secrets.nix) · [shell environment](nix/home/zsh.nix)
 
 ```mermaid
-flowchart TB
-    SEED["provisioning seed<br/>SSH keys, secrets.env, git,<br/>kube, k9s, glab, helm, tycswap,<br/>Claude and Codex config, logins"]
-    STATE["state<br/>~/.zsh_history, Claude memory,<br/>Codex memories, transcripts"]
-    CHECK{"stateRoot"}
-    GATE["secret gate: gitleaks<br/>held findings: --review-secrets<br/>no scanner: nothing written"]
-    SKIP(["state skipped;<br/>in a git checkout: exit 1"])
-    subgraph payload["payload root"]
-        SHARED["shared/<br/>ssh, gitconfig, secrets"]
-        INST["instances/#lt;box#gt;/<br/>shell, kube, k9s, glab-cli,<br/>claude, codex, helm, tycswap"]
-    end
-    subgraph sroot["state root"]
-        HIST["shell/<br/>.zsh_history_merged"]
-        TX["transcripts, sessions<br/>with stateTranscripts"]
-        MEM["claude/projects/#lt;slug#gt;/memory/<br/>codex/memories/"]
-    end
-    HOME["$HOME, additive"]
-
-    SEED --> SHARED
-    SEED --> INST
-    STATE -->|"raw history copy"| INST
-    STATE --> CHECK
-    CHECK -->|"unset: merged<br/>history, memory"| payload
-    CHECK -->|"not usable"| SKIP
-    CHECK -->|"usable"| GATE
-    CHECK -->|"usable: memory,<br/>ungated"| MEM
-    GATE -->|"flagged records<br/>held back"| HIST
-    GATE -->|"secrets redacted"| TX
-    payload -->|"--restore<br/>--from, --instance"| HOME
-    sroot -->|"--restore, or<br/>--state-only both ways"| HOME
+flowchart TD
+  Option{"sopsSecretsFile set?"}
+  Option -->|Yes| Render["sops-nix decrypts to /run/secrets"]
+  Option -->|No| File["Vault-seeded secrets.env in user config"]
+  Render -->|Render available| Shell["Shell loads selected source"]
+  Render -->|Missing| Empty["Start without secrets"]
+  File -->|File available| Shell
 ```
 
-The daily timer only PUSHES into the state root; two-way convergence needs
-`stateSyncInterval` (`--state-only`, which pushes AND pulls). The two timers are
-independent, so a box that must not run the unattended daily payload pass still
-converges its state root. Memory is keyed by the checkout's **absolute path**,
-so keep checkouts at the same path on both boxes — and never let a checkout live
-inside the synced folder.
+### Payload and state routes
 
-The restore is additive. The backup mirrors a box's own categories instead: a
-file deleted at home leaves the payload on the next run, while `shared/ssh`,
-which several boxes write into, stays additive. Rollback snapshots cover the
-payload only: every write into the state root is additive or a union, and the
-sync client's own version history is the rollback there.
+```mermaid
+flowchart TD
+  User["Local user data"] --> Seed["Provisioning seed: private keys, logins, configuration"]
+  Seed --> Payload["Payload: shared and per-instance folders"]
+  User --> State["History, memory and optional transcripts"]
+  State -->|No stateRoot: history and memory| Payload
+  State -->|Configured and usable| Gate["State-root rules below"]
+  Gate --> Root["Shared state directory"]
+  Payload -->|Explicit restore| Home["Additive restore to local home"]
+  Root -->|Restore or two-way state sync| Home
+```
+
+| Destination                  | Writes and recovery                                                                                                                                                                                                                                                                |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Private provisioning payload | Keep the seed in the private overlay checkout. Sops-enrolled hosts exclude `secrets.env` from backup and restore. The per-instance payload also receives raw history. Instance categories mirror deletions, shared SSH files are additive, and payload snapshots provide rollback. |
+| Shared state root            | Additive writes and unions preserve other boxes’ data. The sync client owns version history. A root inside Git is refused. A missing parent, such as an unmounted sync drive, records a failure. Windows drives do not preserve POSIX modes.                                       |
+
+| Transport          | Direction and trust                                                                                                                                                                                                                      |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Daily backup       | Pushes state. `stateSyncInterval` separately runs `--state-only` to push and pull. The local payload lock cannot serialize another machine's writes.                                                                                     |
+| Optional Syncthing | `stateSyncthing` shares only the state root with the receive-encrypted peer. An optional `trustedHub` receives plaintext. With `stateTranscripts` off, `.stignore` excludes transcript trees but does not erase previously synced files. |
+| Checkout identity  | Claude project memory uses absolute checkout paths. Use the same path on collaborating machines and keep checkouts outside the replicated folder.                                                                                        |
 
 ### Shared state and the secret gate
 
-There is no cross-machine lock — the `.backup.lock` beside the payload
-serialises runs on one box and is invisible to the other — so every write into
-the state root has to converge on its own:
+```mermaid
+flowchart TD
+  Input["State-root write"] --> Kind{"Which data?"}
+  Kind -->|Curated memory| Memory["Merge memory"]
+  Kind -->|History or transcript| Scan["Scan candidate"]
+  Scan -->|Scanner unavailable| Stop["Fail gated write"]
+  Scan -->|History finding| Hold["Hold record"]
+  Scan -->|Transcript finding| Redact["Redact copy or hold file"]
+  Scan -->|Clear| Sync["Write clear data"]
+```
 
-- **History** is a union: additive, deduplicating and stability-checked.
-- **Conflict copies** (every sync client has its own spelling) are handled by
-  kind: a conflict copy of one of the three files both machines rewrite — the
-  merged history, the shared `MEMORY.md` index and the gate's `decisions.jsonl`
-  — is merged in and then removed; every other conflict copy, and the metadata
-  litter, is ignored on restore and never copied into `$HOME`.
-- **Memory** is additive and newest-wins: a topic file the destination changed
-  since the last sync is kept. `MEMORY.md` merges one line per memory file.
-  Deletions propagate through tombstones: a box records the topic files it holds
-  after each pull, so a file it then lacks while the state root still has it was
-  deleted there. A copy edited after the deletion lifts the tombstone. A
-  directory with nothing left in it is treated as a reset: nothing propagates
-  and the pull refills it.
-- **Transcripts** are opt-in and grow-only in both directions: a copy with
-  fewer lines never overwrites one with more, `--force` included. Lines, not
-  bytes — a redacted copy can outweigh its source. A longer copy that does not
-  _continue_ the one it would replace is a fork, the same session carried on in
-  two places: the longer copy takes the path and the other branch is parked
-  first, a state-root copy under `<stateRoot>/claude/diverged/`, a local one
-  raw on its own box. Nothing prunes parked branches. Missing local sessions are
-  pulled only within the cleanup window, measured from the last timestamp in the
-  transcript; unknown ages stay eligible.
-- **Session side files** travel with the transcripts, write-once, through the
-  same gate; a file whose secret cannot be matched literally stays on its box.
-- **Codex** follows the same two rules, with two differences. Its memories sync
-  without an index merge, since Codex regenerates every file there and the
-  newest copy wins whole. A rollout line carries no id, so the fork check
-  matches the timestamp the shorter copy ends on. With `codexCleanupPeriodDays`
-  a deleted rollout stays gone only when every box sharing the state root sets
-  the option: a box left at the default pulls old rollouts back, and its push
-  re-creates copies pruned from the state root.
+| Data or conflict     | Merge and recovery rule                                                                                                                                                                                                                                                                                                                                                                                    |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Shell history        | Stable, deduplicated union. Conflict copies of merged history, the shared `MEMORY.md` index and `decisions.jsonl` are merged and removed. Other conflict files and sync metadata are ignored on restore.                                                                                                                                                                                                   |
+| Claude memory        | Newest wins, preserving a local edit since the last sync. Index entries merge per file. Tombstones propagate deletions, a later edit lifts a tombstone, and an empty local directory is treated as a reset and refilled.                                                                                                                                                                                   |
+| Transcripts          | Compare line counts, including under `--force`. An opt-in longer continuation wins. For a fork, preserve the other branch first, under `<stateRoot>/claude/diverged/` or locally on its original box. Parked branches are not pruned. Missing local sessions are pulled within the cleanup window based on their last timestamp. Unknown ages remain eligible. The default local Claude window is 30 days. |
+| Side files and Codex | Session side files are write-once and gated. Unmatchable secrets keep the file local. Codex memories use whole-file newest-wins. Rollouts compare the final timestamp of the shorter branch. Set `codexCleanupPeriodDays` on every participating box to keep old rollouts from returning.                                                                                                                  |
+| Held findings        | `gitleaks` and `jq` are both required. A flagged history record stays local. A transcript copy uses `[REDACTED:<rule>]` if it can be cleared. Ordinary backup leaves the originals untouched. Held findings warn. Missing scanning tools fail the gated write.                                                                                                                                             |
+| Explicit review      | `flakelab backup --review-secrets` requires a terminal and refuses `--dry-run`. Choose keep-local, allow, or delete. A delete must first save a local pre-scrub copy, retained for a week. Each machine must apply its own deletion. Treat the synchronized SHA-256 decision fingerprints as sensitive, especially for low-entropy secrets.                                                                |
 
-**The gate.** The merged history and the transcripts are everything ever typed
-at a prompt or printed in a session, including anything pasted before you had a
-vault; whatever replicates that folder keeps version history of it. So every
-backup scans what it is about to write into the state root with `gitleaks` and
-holds findings back:
-
-- A flagged **history** record is held back whole; the rest of the merge still
-  goes.
-- A flagged **transcript** is copied with the secret replaced by
-  `[REDACTED:<rule>]`; only a file that cannot be cleared is held back whole.
-- **Local files are never modified by a backup** — the gate decides what is
-  written out, not what you keep.
-- **Memory is not gated**: it is small, curated and hand-written. History is
-  none of those, which is the point.
-
-A run with held findings warns rather than fails. `flakelab backup
---review-secrets` walks them one at a time: **delete** from every local source,
-**keep** it local and never sync it, or **allow** it. Decisions are stored in
-the state root as fingerprints, never secrets, so one triage settles a secret
-for every machine's _syncing_ — but a **delete** rewrites local files, and only
-the box you are sitting at may do that, so it stays pending elsewhere until that
-box runs its own review. The review needs a terminal and refuses `--dry-run`,
-because it is the one mode that rewrites local files. Before a delete rewrites a
-file it keeps a pre-scrub copy, and a copy that cannot be made refuses the
-rewrite; the copy holds exactly what the delete removed, so later runs remove it
-after a week.
-
-A fingerprint is a plain `sha256`, not an HMAC, and it lives in a folder
-something replicates: a low-entropy secret — a short password, a PIN, a token
-from a small keyspace — can be recovered from it by guessing offline. Treat the
-decisions file as sensitive. If the scanner is missing from PATH the run records
-a failure and writes neither category: nothing ungated reaches the state root.
-
-Two refusals are built in: a `stateRoot` that is, or sits inside, a git checkout
-is rejected outright (sync clients write conflict copies of `.git/config`,
-`index` and `packed-refs` — a corrupted repository, not a merge), and a root
-whose parent directory is missing (the sync drive is not mounted) skips the
-state categories with a recorded failure rather than silently writing them
-somewhere else. On a Windows drive POSIX modes are lost — one more reason the
-seed stays out.
-
-## Language runtimes
-
-The user environment includes `python3` with PyYAML for shell scripts and hooks. `nix/home/packages.nix` gives
-that package low priority so an overlay can supply its own Python. Use `uv` to install Python tools.
+[Backup and restore](files/scripts/nix-backup) · [state merging](files/scripts/lib/state-sync.zsh) · [secret gate](files/scripts/lib/state-gate.zsh) · [operational caveats](known-issues.md)
