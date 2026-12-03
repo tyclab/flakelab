@@ -260,7 +260,12 @@ class Handoff(unittest.TestCase):
             os.close(release)
             os.waitpid(pid, 0)
         self.assertEqual(read_client_frame(self.stream), (8, b""))
-        self.assertIsNone(read_client_frame(self.stream))
+        # Closing with unread inbound bytes can report a reset after the close frame.
+        try:
+            final_frame = read_client_frame(self.stream)
+        except ConnectionResetError:
+            final_frame = None
+        self.assertIsNone(final_frame)
 
 
 if __name__ == "__main__":
