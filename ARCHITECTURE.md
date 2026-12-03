@@ -1,21 +1,17 @@
 # Architecture
 
-Why flakelab is put together the way it is. Usage lives in
-[`README.md`](README.md); hazards in [`known-issues.md`](known-issues.md); the
-options, with types, defaults and descriptions, in `nix/options.nix`.
+`lib.mkSystem` combines a private overlay with the shared NixOS and Home Manager modules. The option schema is in
+`nix/options.nix`. See the [setup guide](README.md) and [operational caveats](known-issues.md).
 
 ## Principles
 
 1. **Two layers.** System-scoped configuration in `nix/configuration.nix` plus
    the one platform module `mkSystem` picks from `nix/targets/`; user-scoped in
    `nix/home/` (Home Manager as a NixOS module), one module per concern.
-2. **Declarative first.** The only imperative exceptions are foreign binaries
-   whose nixpkgs builds lag upstream (Claude Code, Codex) and SSH key
-   material — both behind guarded, idempotent activation, never in the store.
-3. **Per-user values are data.** `nix/users/default.nix` holds placeholders; real
-   values are injected by the private overlay through `lib.mkSystem`. Flakes
-   evaluate only git-tracked files, which is what keeps a public fork free of
-   personal data.
+2. **Activation and runtime state.** Nix supplies system packages and generated configuration. Activation and runtime
+   tools manage the state that changes independently, including agent-client installations, account settings and SSH keys.
+3. **Per-user values are data.** `nix/users/default.nix` contains public placeholders. A private overlay passes the
+   operator's values to `lib.mkSystem`. Nix reads tracked files when it evaluates a flake from a Git checkout.
 4. **Secrets never enter repo or store in plaintext.** They come from exactly
    one source, chosen at build time by `sopsSecretsFile`: the overlay's
    age-encrypted sops dotenv file, decrypted by sops-nix into the `/run/secrets`
@@ -348,8 +344,8 @@ rewritten only after the file was, so a failed merge leaves it for the next one.
 
 `~/.gitconfig` is a flake-owned `[include]` of `~/.config/git/config`. git reads
 the legacy path last, so a real file there would override every key
-`programs.git` sets. The trade: `git config --global` now writes to the
-read-only store and fails; git config is declarative here.
+`programs.git` sets. Configure global settings in the overlay. `git config --global` cannot change the read-only
+store file.
 
 ## Backup, and what a payload is
 
@@ -498,8 +494,5 @@ seed stays out.
 
 ## Language runtimes
 
-`python3` is there for `#!/usr/bin/env python3` scripts, the Claude
-marketplace's PreToolUse guard hooks among them. It carries one library, PyYAML,
-because agents read YAML with `python3 -c 'import yaml'`, and it is installed at
-low priority so an overlay's own `python3` replaces it instead of colliding.
-There is deliberately **no `pip`**: `uv` is the installer for Python tooling.
+The user environment includes `python3` with PyYAML for shell scripts and hooks. `nix/home/packages.nix` gives
+that package low priority so an overlay can supply its own Python. Use `uv` to install Python tools.

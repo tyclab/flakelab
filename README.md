@@ -1,20 +1,11 @@
 # flakelab
 
-A complete developer environment, not a distro image: zsh/Oh My Zsh,
-Kubernetes tooling, native Docker, cloud CLIs, language runtimes, AI CLIs and
-dev utilities, applied with a single `flakelab update`. Two targets share this
-one flake — `wsl`, a distro on top of
-[NixOS-WSL](https://github.com/nix-community/NixOS-WSL) with the Windows-side
-provisioning that stands a machine up from nothing, and `proxmox-vm`, a
-Proxmox guest built from a seed image and bootstrapped in place.
+flakelab configures a NixOS developer environment with zsh, native Docker, Kubernetes tools, cloud and agent CLIs,
+and language runtimes. `flakelab update` applies the private overlay. The WSL target uses
+[NixOS-WSL](https://github.com/nix-community/NixOS-WSL) and requires WSL 2.5.7 or later for native systemd.
+The Proxmox target boots a NixOS guest from a seed image. Both system configurations, image packages, development
+shell and flake checks target `x86_64-linux`. See [Architecture](ARCHITECTURE.md) for the module and image boundaries.
 
-Both targets need WSL >= 2.5.7 (native systemd) or an equivalent
-`x86_64-linux` host — the flake builds for **`x86_64-linux` only**:
-`nixosConfigurations.default`, `nixosConfigurations.proxmox-vm`, `.#wslImage`,
-`.#proxmoxImage`, the dev shell and every `nix flake check` output are declared
-for that system and no other, so an `aarch64` Windows box or an Apple Silicon
-host cannot build or run this system.
-Design and internals: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 Driving a Windows browser from inside WSL (Chrome DevTools across the WSL2 NAT):
 [`browser-debugging-from-wsl.md`](browser-debugging-from-wsl.md).
 
@@ -22,21 +13,6 @@ Driving a Windows browser from inside WSL (Chrome DevTools across the WSL2 NAT):
 > session: they create and stop distros. WSL 3.0.3 keeps sibling interop through
 > that (verified 2026-10-25); older releases wiped it, see
 > [known-issues.md](known-issues.md).
-
-## Process
-
-Repository rules: [AGENTS.md](AGENTS.md).
-
-```mermaid
-flowchart LR
-  Template[Shareable flakelab modules] --> Overlay[Private overlay and userData]
-  Overlay --> Check[Offline tests and flake checks]
-  Check --> Build[NixOS system build]
-  Build --> Switch[Explicit flakelab update]
-  Switch --> System[WSL or Proxmox VM]
-  System --> CLI[flakelab command router]
-  CLI --> Wrappers[Per-command wrappers and pinned tools]
-```
 
 ## Architecture at a glance
 
@@ -67,9 +43,6 @@ flowchart LR
     SCR --> IMG
     SYS --> VMIMG[".#proxmoxImage<br/>seed"]
 ```
-
-Not drawn: `nix flake check` (the offline suites plus statix/deadnix) and
-`devShells.default` guard every change with the same pinned tooling.
 
 ## Bootstrap
 
@@ -650,22 +623,17 @@ tycswap release reaches `main` by itself: tycswap's Release workflow starts
 the `tycswap pin` workflow (`.github/workflows/tycswap-pin.yml`), which computes
 the new version's hashes and opens a pull request that merges itself once CI
 passes.
-`tycswap add` stores the live login, `tycswap add --login` logs the next one in
-beside it (the tool's own login in a scratch profile, nothing logged out),
-`tycswap switch <n|email|alias>` makes another one live and a running Claude
-Code session carries on with its next message; `tycswap list` shows every
-login's windows, `tycswap switch --strategy best` takes the one with the most
-headroom; every session shares that one rotating login (per-account
-profiles, `tycswap run` / `env`, are retired); `tycswap codex …` does the
-same for Codex. `flakelab.tycswapAutoSwitchInterval
-= "2min";` installs a user timer that runs `tycswap auto --once`, moving the
-live login before it hits a limit while auto-switch is on (`tycswap auto
-on|off`, the tray's toggle); the thresholds, the strategy and the cooldown
-are `tycswap config`. Its store, `~/.local/share/tycswap`, is carried
-by `flakelab backup` (`tycswap/`) and read by `flakelab doctor` (`Switcher`),
-`flakelab web` and `flakelab sessions`.
+`tycswap add` saves the current Claude login. `tycswap add --login` signs in another account. `tycswap switch
+<n|email|alias>` selects the shared default login. Sessions attached to that login use the change. A session on the
+Fable store or an independent Mythos login keeps its own placement. `tycswap list` shows account usage, `tycswap switch --strategy best` uses the configured ranking, and
+`tycswap codex …` manages Codex accounts.
 
-What tycswap did is in the journal: the user service `flakelab-tycswap-log`
+`flakelab.tycswapAutoSwitchInterval = "2min";` schedules `tycswap auto --once`. `tycswap auto on|off` and the tray
+switch control whether automatic switching is enabled. `tycswap config` controls its selection settings. The account
+store is `~/.local/share/tycswap`. `flakelab backup` includes its backup data, and `flakelab doctor`, `flakelab web`
+and `flakelab sessions` read switcher state.
+
+The user service `flakelab-tycswap-log`
 follows `tycswap.log` (every switch whoever made it, usage fetch failures,
 credential warnings; `journalctl --user -t tycswap`), the timer's ticks print
 their events as JSON lines under their unit, and the ticks the quota hook and
@@ -676,20 +644,10 @@ reading). A box that ships its journal ships all of it.
 With `installClaude` and `installTycswap`, plain `claude` goes through a managed
 launcher at `~/.local/share/flakelab/claude/bin/claude`, ahead of the native
 installer's untouched `~/.local/bin/claude` on PATH. `tycswap start --allow ID`
-marks a login for new sessions; `--disallow ID` clears the mark and `--list`
-shows the marks. Before launch, `tycswap start` may select a marked login from
-cached usage while auto-switch is on: one with room first, else one at its
-limit, which a session needs only while it comes up. tycswap then holds
-auto-switch until the session reports through the SessionStart hook flakelab
-writes into Claude Code's settings (`tycswap start --started`), and moves the
-shared login on before the session's first request; without a report the hold
-ends after 30 seconds. No marks, an already-marked live login with room, a
-pinned profile, auth overrides or `--bare` leave selection alone.
-Selection failures report the reason and launch on the current login; cached
-usage and concurrent switches mean the selected login is best effort. Existing
-sessions share any switch. Arguments and inherited auth settings pass through,
-and a nonzero result never causes a second launch. Without tycswap on PATH,
-the launcher executes native Claude directly.
+marks a login for new sessions. `--disallow ID` clears a mark and `--list` shows the marks. The launcher passes
+the requested model and resume arguments to `tycswap start`. `tycswap start --started` reports the session from Claude's SessionStart hook. If startup needed a shared-login hold,
+the hook releases it. Without a report, the hold expires after 30 seconds. An explicit provider or profile environment
+passes through. Without tycswap on PATH the launcher runs native Claude. A nonzero exit never launches Claude twice.
 
 Type `claude` by itself at an interactive zsh prompt to choose a model for
 that session. Enter keeps the model shown. Press `m` for Mythos, `f` for Fable
@@ -712,19 +670,13 @@ an alias such as `claude='tycswap start -- claude'` can recurse. A missing nativ
 installation or a native link pointing back to the launcher fails with a repair
 hint. `flakelab update` installs the launcher; open a new shell to pick up PATH.
 
-The status line feeds `tycswap auto --observe`, so the live login follows the
-model each session runs. tycswap retired its Fable and Opus/other session groups; a former group's
-conversations are copied into `~/.claude` when it retires, so `flakelab
-sessions --resume` resumes them with `claude --resume` (in the group's own
-profile until that copy exists).
+The status line reports the running model to `tycswap auto --observe`. Managed native sessions can have distinct login
+links. The default login, the Fable store and independent Mythos logins can serve sessions concurrently. A subagent
+inside a Claude process uses that process's login. To set up an account's independent Fable sign-in on this machine,
+use `tycswap add --login --lineage fable --slot N`. The [tycswap guide](https://github.com/tyclab/tycswap#run-accounts-in-parallel)
+describes account eligibility and session placement.
 
-**Fable store** (tycswap 0.16). A session started on a Fable model uses a
-second login per account, the Fable login, which lives in tycswap's Fable
-store beside the shared login; `tycswap start` picks the store by the
-session's model, so the launcher and `flakelab sessions --resume` need nothing
-more. Sign each account in once per box with `tycswap add --login --lineage
-fable --slot N`; a box without a Fable login runs as before. The waker that
-tells parked sessions to go on after a tick (`claude-wake-parked`) follows
+After a tick, `claude-wake-parked` follows
 the store reported for the pane’s Claude process. It uses the shared or Fable
 login’s reported room. Dedicated stores, private profiles and processes it
 cannot identify stay on Claude’s native recovery schedule. `flakelab
@@ -974,7 +926,7 @@ nixosConfigurations.devbox = flakelab.lib.mkSystem {
 ## Test and lint
 
 ```bash
-make test          # the offline suites, seconds
+make test          # the offline suites
 nix flake check    # the same suites + statix/deadnix; what CI runs
 ```
 
