@@ -653,11 +653,12 @@ Type `claude` by itself at an interactive zsh prompt to choose a model for
 that session. Enter keeps the model shown. Press `m` for Mythos, `f` for Fable
 or `o` for Opus. The prompt lists the alternatives to the configured model.
 Any other key keeps that model, and Ctrl-C cancels the start. A Mythos choice
-runs `tycswap start --mythos` and reports the reason if the login is unavailable.
-A choice at startup applies to that launch only.
+runs `tycswap start --mythos`. When eligible Mythos quota is exhausted, tycswap
+can offer to open the same conversation with Opus. A choice at startup applies
+to that launch only.
 
 To choose ahead of time, run `tycswap start --next mythos`. The next bare
-start uses that request without prompting. The chooser requires a tycswap
+start skips the shell's model chooser; tycswap still checks the requested login. The chooser requires a tycswap
 that supports `start --next show`. Arguments, redirected streams, aliases,
 functions, agent sessions and shells configured for another identity or provider
 keep their ordinary startup behavior. Set `FLAKELAB_NO_PROMPT=1` to skip the
