@@ -172,7 +172,7 @@
       # than on a box's update.
       tycswap =
         let
-          version = "0.29.5";
+          version = "0.29.6";
         in
         pkgs.buildGo127Module {
           pname = "tycswap";
@@ -181,7 +181,7 @@
             owner = "tyclab";
             repo = "tycswap";
             tag = "v${version}";
-            hash = "sha256-t6W7/e1u0zp2gILEL0uREapKIekMYZDEcdKK/YAVdsg=";
+            hash = "sha256-S/zezIebBBy+uBjDlbE2Polxqmjbq5ABl76qlsspnTo=";
           };
           vendorHash = "sha256-sYIO2qxZvvzsJd7hHtWG8MoOMiWIjKRwsJxqSCA5hdc=";
           subPackages = [ "cmd/tycswap" ];
@@ -201,7 +201,7 @@
       # fixed-output fetch, so the exe a box runs is the one the hash names.
       tycswapWindows = pkgs.fetchurl {
         url = "https://github.com/tyclab/tycswap/releases/download/v${tycswap.version}/tycswap_v${tycswap.version}_windows_amd64.exe";
-        hash = "sha256-QIYGM2QUW2sSCb7dks+CySJZwX+YLcTh0BNpjlAT3BQ=";
+        hash = "sha256-kMVp82j3Wdt5aF9wTJADpXvp85p4xQ5myR4XyHvtVOY=";
       };
       tycswapOverlay = _final: _prev: { inherit tycswap tycswapWindows; };
 
