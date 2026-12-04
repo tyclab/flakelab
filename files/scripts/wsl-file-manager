@@ -59,8 +59,6 @@ def show(uris):
     # FLAKELAB_EXPLORER is a test seam; the absolute fallback covers a PATH without the Windows directories.
     explorer = (os.environ.get("FLAKELAB_EXPLORER") or shutil.which("explorer.exe")
                 or "/mnt/c/Windows/explorer.exe")
-    if not os.access(explorer, os.X_OK):
-        raise Refusal(f"{explorer} is unreachable (WSL interop down? see 'flakelab doctor')")
     for path in paths:
         # Two arguments: as one, a path with a space opens Documents. Explorer exits 1 when it worked.
         run([explorer, "/select,", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -74,8 +72,9 @@ def main():
     bus.send(message_bus.RequestName(NAME, DO_NOT_QUEUE), serial=request)
     while True:
         try:
-            call = bus.receive()
-        except (ConnectionError, EOFError):
+            # Idle, it exits: the bus starts the next call with the code it names after an update.
+            call = bus.receive(timeout=float(os.environ.get("FLAKELAB_FILE_MANAGER_IDLE", "60")))
+        except (ConnectionError, EOFError, TimeoutError):
             return 0
         fields = call.header.fields
         if fields.get(HeaderFields.reply_serial) == request:

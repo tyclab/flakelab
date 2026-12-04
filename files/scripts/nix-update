@@ -556,14 +556,11 @@ if [[ "${FLAKELAB_TARGET:-}" == wsl ]]; then
   if command -v flakelab > /dev/null 2>&1; then
     flakelab tray sync \
       || _say yellow "⚠ the Windows tray was not synced: its error precedes this line — retry: flakelab tray"
+    flakelab herdr-windows \
+      || _say yellow "⚠ the Windows Herdr frontend was not synced: its error precedes this line — retry: flakelab herdr-windows"
   else
     _say yellow "⚠ flakelab is not on PATH, so the Windows tray was not synced — from a new shell: flakelab tray"
   fi
-fi
-
-if [[ "${FLAKELAB_TARGET:-}" == wsl ]]; then
-  flakelab herdr-windows \
-    || _say yellow "⚠ the Windows Herdr frontend was not synced — retry from a new shell: flakelab herdr-windows"
 fi
 
 # Marketplace clones are runtime data: replay after every switch, skipping those this run's activation fetched.

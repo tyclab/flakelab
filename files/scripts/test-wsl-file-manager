@@ -28,6 +28,8 @@ python3 -c 'import jeepney' 2>/dev/null \
 BASE="$(mktemp -d)"
 BUS_PID=""
 trap '[[ -n "${BUS_PID}" ]] && kill "${BUS_PID}" 2>/dev/null; rm -rf "${BASE}"' EXIT
+# zsh runs no EXIT trap on a signal by itself: a killed run would leave the bus and the service.
+trap 'exit 1' INT TERM HUP
 
 # explorer.exe appends its argv one per line and a `--` after each call, then exits
 # 1 as the real one does on success; wslpath marks what it converted.
@@ -72,7 +74,7 @@ cat > "${BASE}/bus.conf" <<CONF
 CONF
 
 # The service inherits the bus's environment, as it does from the user manager on a box.
-BUS_PID="$(PATH="${STUBS}:${PATH}" FLAKELAB_EXPLORER="${STUBS}/explorer.exe" \
+BUS_PID="$(PATH="${STUBS}:${PATH}" FLAKELAB_EXPLORER="${STUBS}/explorer.exe" FLAKELAB_FILE_MANAGER_IDLE=4 \
   dbus-daemon --config-file="${BASE}/bus.conf" --fork --print-pid)" \
   || { print -r -u2 -- "test-wsl-file-manager: the private bus did not start"; exit 1 }
 export DBUS_SESSION_BUS_ADDRESS="unix:path=${BASE}/bus"
@@ -178,6 +180,13 @@ check "by the instance that answered the first call" "$(owner)" "${FIRST_OWNER}"
 OUT="$(timeout 20 python3 "${SERVICE}" 2>&1)"
 check "a second instance exits" "$?" "1"
 contains "and says the name is taken" "${OUT}" "${NAME} is already owned"
+
+print -r -- "An idle instance exits; the next call starts a fresh one"
+sleep 6
+check "the idle instance has given up the name" "$(owner)" ""
+call ShowItems "file://${FILES}/notes.txt"
+check "the next call is answered" "${RC}" "0"
+check "by a new instance" "$([[ -n "$(owner)" && "$(owner)" != "${FIRST_OWNER}" ]] && print yes)" "yes"
 
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"
