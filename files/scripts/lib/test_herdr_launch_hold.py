@@ -19,6 +19,13 @@ SID = "01a224d6-a9a0-71b1-a215-e16d13a11d4b"
 OTHER = "01a224d6-a9a0-71b1-a215-e16d13a11d4c"
 
 
+def stamp(path):
+    # A Store commit renames a new file over the old: its inode changes even
+    # when both commits fall into one timestamp tick and the mtime does not.
+    status = path.stat()
+    return status.st_ino, status.st_mtime_ns
+
+
 class StatusReport(unittest.TestCase):
     def test_status_report_uses_supported_blocked_state_and_encoded_fields(self):
         with patch("sys.stdout", new_callable=io.StringIO) as output:
@@ -43,8 +50,8 @@ class HeldLauncher(unittest.TestCase):
         self.store.put({"key": "held", "session": SID, "tool": "codex", "open": True, "phase": "restoring"})
         self.store.put({"key": "other", "session": OTHER, "tool": "codex", "open": True, "phase": "running"})
 
-    def spawn(self):
-        program = ("import sys; from pathlib import Path; from herdr_sessions import Store; "
+    def spawn(self, prelude=""):
+        program = (prelude + "import sys; from pathlib import Path; from herdr_sessions import Store; "
                    "from herdr_launch_hold import await_release, command; "
                    "s=Store(Path(sys.argv[1])); "
                    "await_release(s,'held',{'held':True,'kind':'launch_failure','reason':'Native launch failed',"
@@ -98,12 +105,12 @@ class HeldLauncher(unittest.TestCase):
         self.assertNotEqual(old["pid"], current["pid"])
         stale = {key: old[key] for key in ("nonce", "session", "pid", "start", "exe")}
         self.store.update("held", hold_release=stale)
-        before_signal = self.store.path.stat().st_mtime_ns
+        before_signal = stamp(self.store.path)
         os.kill(second.pid, signal.SIGUSR1)
         # Even a rejected signal commits the unchanged Store transaction. Wait
         # for that observable acknowledgment before checking no work admitted.
         deadline = time.monotonic() + 5
-        while self.store.path.stat().st_mtime_ns == before_signal:
+        while stamp(self.store.path) == before_signal:
             if time.monotonic() >= deadline:
                 self.fail("Owned holder did not inspect the stale release")
             time.sleep(0.01)
@@ -112,6 +119,18 @@ class HeldLauncher(unittest.TestCase):
         admission.release(self.store, SID)
         second.wait(timeout=5)
         self.assertEqual(second.returncode, 0)
+        self.assertTrue(self.store.find("held")["continued"])
+
+    def test_stray_signal_burst_leaves_the_holder_releasable(self):
+        # A stray wake can show the holder the release before release() signals;
+        # that late signal must meet a handler, not SIGUSR1's default action.
+        child = self.spawn("import signal; signal.signal(signal.SIGUSR1, lambda *_: None); ")
+        # Some of these land while the holder is between wakes; none may wedge it.
+        for _ in range(20000):
+            os.kill(child.pid, signal.SIGUSR1)
+        admission.release(self.store, SID)
+        child.wait(timeout=10)
+        self.assertEqual(child.returncode, 0)
         self.assertTrue(self.store.find("held")["continued"])
 
     def test_changed_process_identity_and_closed_record_never_signal(self):

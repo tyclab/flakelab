@@ -3,10 +3,10 @@
 import base64
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import signal
-import threading
 
 from herdr_core import Refusal
 
@@ -43,8 +43,11 @@ def report(hold=None):
 
 def await_release(store, key, admission, announce=None):
     """Keep this managed terminal alive without opening the native conversation."""
-    wake = threading.Event()
-    previous = signal.signal(signal.SIGUSR1, lambda *_: wake.set())
+    # The handler runs in this thread, possibly while it is inside the wait.
+    # Event.set() would then block on a lock this thread already holds; a
+    # SimpleQueue's put() is reentrant.
+    wake = queue.SimpleQueue()
+    previous = signal.signal(signal.SIGUSR1, lambda *_: wake.put(None))
     try:
         with store.edit() as rows:
             row = rows[key]
@@ -68,8 +71,9 @@ def await_release(store, key, admission, announce=None):
             announce(hold)
         report(hold)
         while True:
-            wake.wait()
-            wake.clear()
+            wake.get()
+            while not wake.empty():  # A burst of signals costs one check.
+                wake.get_nowait()
             with store.edit() as rows:
                 row = rows[key]
                 if not row["open"]:
