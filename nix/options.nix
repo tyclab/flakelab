@@ -245,6 +245,12 @@ in
       description = "Install the Herdr desktop app (`herdr-app`, https://herdr.dev) and herdr-core. Pinned to a release in flake.nix as upstream's prebuilt binary, patched to the libraries it needs. It needs a display: on wsl it shows through WSLg, and the Windows Start menu lists it as Herdr under the distro's name after the next WSL start. With sessionsBackend = herdr, Claude and Codex menu starts use flakelab's session lifecycle while other mutable app settings remain user-owned.";
     };
 
+    installHerdrWindowsApp = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Sync the flake-pinned Windows Herdr frontend in WSL mode on flakelab update. Needs installHerdrCore or installHerdrApp in the distro. Installs no Windows core or PATH entry; disabling removes recorded managed files and preserves user edits.";
+    };
+
     # The tiering is the whole point, and it is easy to get backwards:
     #   hard_deny  cannot be cleared by anything, including a direct operator
     #              instruction. Reserve it for boundaries that are never legitimate.

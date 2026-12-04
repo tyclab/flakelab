@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Sync the pinned Windows frontend; never start an app or a core."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def read_json(path, default):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def encoded(value):
+    return (json.dumps(value, indent=2, sort_keys=True) + '\n').encode()
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True, timeout=30).strip().strip('"')
+
+
+def wslpath(flag, path):
+    return command(os.environ.get('FLAKELAB_WSLPATH') or shutil.which('wslpath') or '/bin/wslpath', flag, str(path))
+
+
+def main():
+    parser = argparse.ArgumentParser(description='flakelab herdr-windows: sync the pinned frontend; --dry-run reports drift (exit 1).')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args()
+    home = Path.home()
+    state = home / '.local/state/flakelab/herdr-windows.json'
+    old = read_json(state, {})
+    package = os.environ.get('FLAKELAB_HERDR_WINDOWS_PACKAGE', '')
+    if not package and not old:
+        print('herdr-windows: not configured')
+        return 0
+    if old:
+        profile, local, roaming = map(Path, old['roots'])
+    elif os.environ.get('FLAKELAB_HERDR_WINDOWS_PROFILE'):
+        profile = Path(os.environ['FLAKELAB_HERDR_WINDOWS_PROFILE'])
+        local, roaming = profile / 'AppData/Local', profile / 'AppData/Roaming'
+    else:
+        cmd = shutil.which('cmd.exe') or '/mnt/c/Windows/System32/cmd.exe'
+        profile, local, roaming = [Path(wslpath('-u', command(cmd, '/c', 'echo', '%' + key + '%')))
+                                   for key in ['USERPROFILE', 'LOCALAPPDATA', 'APPDATA']]
+    source, dest = home / '.config/herdr-app', profile / '.config/herdr-app'
+    program = local / 'Programs/herdr-app-flakelab'
+    shortcut = roaming / 'Microsoft/Windows/Start Menu/Programs/Herdr Windows (flakelab).lnk'
+    files, fields = {}, {}
+    if package:
+        distro = os.environ.get('WSL_DISTRO_NAME', '')
+        if not distro:
+            distro = (home / '.local/state/flakelab/distro-name').read_text().strip()
+        if not distro:
+            raise ValueError('WSL distro name is empty')
+        for name in ['herdr-app.exe', 'LICENSE', 'THIRD-PARTY-NOTICES']:
+            files[program / name] = (Path(package) / name).read_bytes()
+        store = Path(os.environ.get('FLAKELAB_HERDR_STORE', '/nix/store'))
+        for group in ['layouts', 'mods', 'themes']:
+            for link in [source / group, *(source / group).rglob('*')]:
+                if link.is_symlink() and link.resolve().is_relative_to(store):
+                    entries = [link] if link.is_file() else (Path(root) / name for root, _, names in os.walk(link, followlinks=True) for name in names)
+                    for entry in entries:
+                        files[dest / entry.relative_to(source)] = entry.read_bytes()
+        fields = {'settings.json/wsl': distro, 'settings.json/telemetry': False}
+        runs = read_json(home / '.local/state/flakelab/activation-rendered/herdr-programs.json', [])
+        programs = read_json(source / 'programs.json', {}).get('programs', {})
+        for name in runs:
+            fields['programs.json/programs/' + name + '/run'] = programs[name]['run']
+    documents = {}
+    for key in old.get('fields', {}).keys() | fields.keys():
+        filename, *keys = key.split('/')
+        data = documents.setdefault(filename, read_json(dest / filename, {}))
+        parent = data
+        for part in keys[:-1]:
+            parent = parent.setdefault(part, {})
+        if key in fields:
+            parent[keys[-1]] = fields[key]
+        elif parent.get(keys[-1]) == old['fields'][key]:
+            parent.pop(keys[-1], None)
+    if package and 'layout' not in read_json(dest / 'shared.json', {}):
+        layout = read_json(source / 'shared.json', {}).get('layout')
+        if layout is not None:
+            documents['shared.json'] = {**read_json(dest / 'shared.json', {}), 'layout': layout}
+    json_files = {dest / name: encoded(data) for name, data in documents.items()
+                  if data != read_json(dest / name, {})}
+    hashes = {str(path): hashlib.sha256(data).hexdigest() for path, data in files.items()}
+    if package:
+        hashes[str(shortcut)] = digest(shortcut)
+    changes = []
+    directories = set(old.get('directories', []))
+    progress = {'roots': list(map(str, [profile, local, roaming])),
+                'files': dict(old.get('files', {})), 'fields': dict(old.get('fields', {}))}
+    try:
+        for filename, previous in sorted(old.get('files', {}).items(), key=lambda item: Path(item[0]).name != 'herdr-app.exe'):
+            path = Path(filename)
+            if filename not in hashes and path.exists() and digest(path) == previous:
+                changes.append('remove ' + filename)
+                if not args.dry_run:
+                    path.unlink()
+                    progress['files'].pop(filename, None)
+        for path, data in (files | json_files).items():
+            if path.is_file() and path.read_bytes() == data:
+                continue
+            changes.append('write ' + str(path))
+            if not args.dry_run:
+                for base in [program, dest]:
+                    if path.is_relative_to(base):
+                        directories.update(str(p) for p in path.parents if p.is_relative_to(base) and not p.exists())
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # Do not rename around Windows' lock on a running executable.
+                path.write_bytes(data)
+                if path in files:
+                    progress['files'][str(path)] = hashes[str(path)]
+                else:
+                    for key in old.get('fields', {}).keys() | fields.keys():
+                        if key.split('/')[0] == path.name:
+                            if key in fields:
+                                progress['fields'][key] = fields[key]
+                            else:
+                                progress['fields'].pop(key, None)
+        if package:
+            if digest(shortcut) != old.get('files', {}).get(str(shortcut)) or not shortcut.exists():
+                changes.append('create shortcut ' + str(shortcut))
+                if not args.dry_run:
+                    ps = os.environ.get('FLAKELAB_POWERSHELL_EXE') or shutil.which('powershell.exe') or '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+                    command(ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', wslpath('-w', Path(__file__).with_name('herdr-windows-shortcut.ps1')),
+                            '-Shortcut', wslpath('-w', shortcut), '-Exe', wslpath('-w', program / 'herdr-app.exe'))
+            hashes[str(shortcut)] = digest(shortcut)
+            progress['files'][str(shortcut)] = hashes[str(shortcut)]
+    finally:
+        if not args.dry_run:
+            progress['directories'] = sorted(d for d in directories if Path(d).is_dir())
+            if progress != old:
+                state.parent.mkdir(parents=True, exist_ok=True)
+                state.write_bytes(encoded(progress))
+    if not args.dry_run:
+        for directory in sorted(directories, key=len, reverse=True):
+            try:
+                Path(directory).rmdir()
+            except OSError:
+                pass
+        directories = {d for d in directories if Path(d).is_dir()}
+    desired = {'roots': list(map(str, [profile, local, roaming])), 'files': hashes,
+               'fields': fields, 'directories': sorted(directories)} if package else {}
+    if desired != old:
+        changes.append('update ownership record')
+        if not args.dry_run:
+            state.parent.mkdir(parents=True, exist_ok=True)
+            state.write_bytes(encoded(desired))
+    for change in changes:
+        print('herdr-windows: ' + ('would ' if args.dry_run else '') + change)
+    if not changes:
+        print('herdr-windows: current')
+    return int(args.dry_run and bool(changes))
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f'herdr-windows: {error}. Close the Windows app before updating or removing its executable, then retry flakelab herdr-windows.', file=sys.stderr)
+        sys.exit(1)

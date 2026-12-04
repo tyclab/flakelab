@@ -313,9 +313,30 @@
             mainProgram = "herdr-app";
           };
         };
+      herdrWindows =
+        let
+          version = "0.1.20";
+        in
+        pkgs.stdenvNoCC.mkDerivation {
+          pname = "herdr-app-windows";
+          inherit version;
+          src = pkgs.fetchurl {
+            url = "https://releases.herdr.dev/app/${version}/herdr-app-windows-x86_64.tar.gz";
+            hash = "sha256-9sRBNESaum+qPFDgar0QlTXq9ir0i8W56WVlqIqpMyc=";
+          };
+          dontConfigure = true;
+          dontBuild = true;
+          dontFixup = true;
+          # The adjacent SVG enables upstream self-update; the exe has its own icon.
+          installPhase = ''
+            mkdir -p "$out"
+            install -m644 herdr-app.exe LICENSE THIRD-PARTY-NOTICES "$out/"
+          '';
+        };
       herdrCoreOverlay = _final: _prev: {
         herdr-core = herdrCore;
         herdr-app = herdrApp;
+        inherit herdrWindows;
       };
 
       # Resolves profiles before the modules see the value, so the merged effective
@@ -511,6 +532,7 @@
           tycswapWindows
           herdrCore
           herdrApp
+          herdrWindows
           resolveUserData
           mkSystem
           ;
@@ -553,6 +575,7 @@
 
         # `nix run .#herdr-app`: the desktop app `installHerdrApp` puts on PATH.
         herdr-app = herdrApp;
+        herdr-windows = herdrWindows;
       };
 
       # The fork-and-edit path; the overlay template below is the recommended one.

@@ -1,5 +1,12 @@
 # Known Issues
 
+## Herdr control commands cannot reach a private Windows window
+
+Herdr's Windows control socket rejects an app-home path when its appended
+`herdr-app.sock` path is too long (`path must be shorter than SUN_LEN`). A
+111-character test path failed. Use the normal
+`%USERPROFILE%\.config\herdr-app` or a shorter private `HERDR_APP_HOME`.
+
 ## WSL mount guard fails to start on NixOS (worked around)
 
 WSL generates `wsl-mnt-guard.service` with `ExecStart=/bin/true`, a path NixOS

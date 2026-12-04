@@ -97,6 +97,17 @@ nix eval .#nixosConfigurations.default.options.flakelab.stateRoot.description
 Two boxes built from one overlay need their own `boxName`: it names each box's
 backup instance and shared state, so they never overwrite each other.
 
+For a native Windows Herdr window backed by the WSL core, set
+`flakelab.installHerdrCore = true` and `flakelab.installHerdrWindowsApp = true`
+in the overlay, then run `flakelab update`. Open **Herdr Windows (flakelab)**
+from Start. `installHerdrApp` separately keeps the WSLg frontend available.
+`flakelab herdr-windows --dry-run` reports drift; omit `--dry-run` to sync.
+Close the Windows window before updating or removing its executable. To remove the managed
+copy, turn `installHerdrWindowsApp` off and run `flakelab update`; user files,
+edited copies and layout choices stay. To bump the Windows release, change
+`herdrWindows`'s version and archive hash in `flake.nix`; its check verifies the
+fetch. The adjacent SVG is omitted to disable app self-update.
+
 There is no `pip`: install Python tooling with `uv`. The system `python3` is
 there for scripts and carries PyYAML only.
 

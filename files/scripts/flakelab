@@ -43,6 +43,7 @@ _order=(
   test-provision
   distro-name
   tray
+  herdr-windows
   clone-repos
   activate-hooks
   stale-repos
@@ -67,6 +68,7 @@ _bin=(
   test-provision  test-provision-nix
   distro-name     get_current_wsl_distro_name
   tray            nix-tycswap-tray
+  herdr-windows   nix-herdr-windows
   clone-repos     clone-repos
   activate-hooks  activate-hooks
   stale-repos     report-stale-repos
@@ -92,6 +94,7 @@ _file=(
   test-provision  test-provision-nix
   distro-name     get_current_wsl_distro_name
   tray            nix-tycswap-tray
+  herdr-windows   nix-herdr-windows
   clone-repos     clone-repos
   activate-hooks  activate-hooks
   stale-repos     report-stale-repos
@@ -114,6 +117,7 @@ _desc=(
   test-provision  'end-to-end provisioning test in a throwaway distro (interop-wiping)'
   distro-name     'print this distro'\''s WSL name'
   tray            'the Windows tray for the tycswap dashboard, from the flake'\''s pin: sync (default) or status'
+  herdr-windows   'sync the pinned Windows Herdr frontend; --dry-run reports drift'
   clone-repos     'plumbing: clone the repo list arriving on stdin'
   activate-hooks  'plumbing: install pre-commit hooks across a repos dir'
   stale-repos     'plumbing: report archived/deletion-scheduled clones still on disk'
@@ -128,6 +132,7 @@ _targets=(
   test-provision  wsl
   distro-name     wsl
   tray            wsl
+  herdr-windows   wsl
 )
 
 # FLAKELAB_TARGET is exported by the nix wrapper (nix/cli.nix) from

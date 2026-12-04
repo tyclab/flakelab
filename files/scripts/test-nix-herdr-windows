@@ -1,0 +1,137 @@
+#!/usr/bin/env zsh
+set -eu
+python3 - "${0:A:h}/nix-herdr-windows" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = sys.argv.pop()
+
+
+class SyncTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.profile = self.root / 'Windows User'
+        self.home = self.root / 'guest'
+        self.source = self.home / '.config/herdr-app'
+        self.dest = self.profile / '.config/herdr-app'
+        self.program = self.profile / 'AppData/Local/Programs/herdr-app-flakelab'
+        self.shortcut = self.profile / 'AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Herdr Windows (flakelab).lnk'
+        self.pin = self.root / 'pin'
+        self.store = self.root / 'store'
+        for path in [self.pin, self.store, self.source, self.dest]:
+            path.mkdir(parents=True)
+        for name in ['herdr-app.exe', 'LICENSE', 'THIRD-PARTY-NOTICES']:
+            (self.pin / name).write_text(name)
+        for name in ['layouts/work.json', 'themes/work.json', 'mods/sample/main.js']:
+            target = self.store / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('{}')
+        for name in ['layouts/work.json', 'themes/work.json', 'mods/sample']:
+            link = self.source / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(self.store / name)
+        self.write(self.source / 'shared.json', {'layout': 'work'})
+        self.write(self.source / 'programs.json', {'programs': {'claude': {'run': ['flakelab', 'sessions', '--here', 'claude']}}})
+        self.write(self.home / '.local/state/flakelab/activation-rendered/herdr-programs.json', ['claude'])
+        self.write(self.source / 'calendar.json', {'token_file': '/guest/private.key'})
+        self.write(self.dest / 'settings.json', {'theme': 'mine', 'wsl': 'wrong', 'telemetry': True})
+        self.write(self.dest / 'programs.json', {'programs': {'claude': {'icon': 'mine'}, 'custom': {'run': ['mine']}}})
+        self.write(self.dest / 'view.json', {'app_written': True})
+        stub = self.root / 'powershell'
+        stub.write_text('#!' + sys.executable + '\nimport sys\nfrom pathlib import Path\na=sys.argv\np=Path(a[a.index("-Shortcut")+1]); p.parent.mkdir(parents=True,exist_ok=True)\np.write_text("shortcut:"+a[a.index("-Exe")+1])\n')
+        stub.chmod(0o755)
+        convert = self.root / 'wslpath'
+        convert.write_text('#!' + sys.executable + '\nimport sys\nprint(sys.argv[2])\n')
+        convert.chmod(0o755)
+        self.env = dict(os.environ, HOME=str(self.home), WSL_DISTRO_NAME='test-distro',
+                        FLAKELAB_HERDR_WINDOWS_PROFILE=str(self.profile), FLAKELAB_HERDR_WINDOWS_PACKAGE=str(self.pin),
+                        FLAKELAB_HERDR_STORE=str(self.store), FLAKELAB_POWERSHELL_EXE=str(stub), FLAKELAB_WSLPATH=str(convert))
+
+    def write(self, path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+
+    def run_sync(self, *args, code=0):
+        result = subprocess.run([sys.executable, SCRIPT, *args], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result
+
+    def test_first_sync_and_dry_run(self):
+        self.run_sync('--dry-run', code=1)
+        self.assertFalse(self.program.exists())
+        self.run_sync()
+        self.assertEqual((self.program / 'herdr-app.exe').read_bytes(), (self.pin / 'herdr-app.exe').read_bytes())
+        self.assertFalse((self.program / 'herdr-app.svg').exists())
+        self.assertTrue(self.shortcut.is_file())
+        self.assertFalse((self.dest / 'mods/sample/main.js').is_symlink())
+        self.assertEqual(json.loads((self.dest / 'settings.json').read_text()), {'theme': 'mine', 'wsl': 'test-distro', 'telemetry': False})
+        self.assertEqual(json.loads((self.dest / 'shared.json').read_text())['layout'], 'work')
+        programs = json.loads((self.dest / 'programs.json').read_text())['programs']
+        self.assertEqual(programs['claude']['run'], ['flakelab', 'sessions', '--here', 'claude'])
+        self.assertEqual(programs['claude']['icon'], 'mine')
+        self.assertEqual(programs['custom']['run'], ['mine'])
+        self.assertFalse((self.dest / 'calendar.json').exists())
+
+    def test_second_sync_changes_nothing_and_keeps_layout_choice(self):
+        self.write(self.dest / 'shared.json', {'layout': 'mine'})
+        self.run_sync()
+        before = {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob('*') if p.is_file()}
+        self.run_sync()
+        self.run_sync('--dry-run')
+        self.assertEqual(before, {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob('*') if p.is_file()})
+        self.assertEqual(json.loads((self.dest / 'shared.json').read_text())['layout'], 'mine')
+
+    def test_changed_pin_and_reasserted_settings(self):
+        self.run_sync()
+        (self.pin / 'herdr-app.exe').write_text('new pin')
+        self.write(self.dest / 'settings.json', {'theme': 'mine'})
+        self.run_sync('--dry-run', code=1)
+        self.run_sync()
+        self.assertEqual((self.program / 'herdr-app.exe').read_text(), 'new pin')
+        self.assertEqual(json.loads((self.dest / 'settings.json').read_text())['wsl'], 'test-distro')
+
+    def test_option_off_preserves_user_files_fields_and_changes(self):
+        self.run_sync()
+        (self.dest / 'mods/sample/main.js').write_text('user edit')
+        self.env['FLAKELAB_HERDR_WINDOWS_PACKAGE'] = ''
+        self.run_sync('--dry-run', code=1)
+        self.run_sync()
+        self.assertFalse(self.program.exists())
+        self.assertFalse(self.shortcut.exists())
+        self.assertFalse((self.dest / 'layouts/work.json').exists())
+        self.assertEqual((self.dest / 'mods/sample/main.js').read_text(), 'user edit')
+        self.assertEqual(json.loads((self.dest / 'settings.json').read_text()), {'theme': 'mine'})
+        self.assertEqual(json.loads((self.dest / 'programs.json').read_text()), {'programs': {'claude': {'icon': 'mine'}, 'custom': {'run': ['mine']}}})
+        self.assertTrue((self.dest / 'view.json').exists())
+        self.run_sync('--dry-run')
+
+    def test_failed_shortcut_still_records_copied_files_for_removal(self):
+        self.env['FLAKELAB_POWERSHELL_EXE'] = str(self.root / 'absent-powershell')
+        self.run_sync(code=1)
+        self.assertTrue((self.program / 'herdr-app.exe').exists())
+        self.env['FLAKELAB_HERDR_WINDOWS_PACKAGE'] = ''
+        self.run_sync()
+        self.assertFalse(self.program.exists())
+
+    def test_locked_uninstall_leaves_the_running_apps_settings_alone(self):
+        self.run_sync()
+        before = (self.dest / 'settings.json').read_bytes()
+        self.env['FLAKELAB_HERDR_WINDOWS_PACKAGE'] = ''
+        self.program.chmod(0o555)
+        try:
+            self.run_sync(code=1)
+            self.assertEqual((self.dest / 'settings.json').read_bytes(), before)
+            self.assertTrue((self.dest / 'layouts/work.json').exists())
+        finally:
+            self.program.chmod(0o755)
+
+
+unittest.main()
+PY

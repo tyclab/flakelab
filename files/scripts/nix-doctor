@@ -723,6 +723,7 @@ if [[ -d "${OLD_ACCT_STORE}" ]]; then
   log_hint "move its logins into tycswap, then remove it: README, \"Migrating from flakelab accounts\""
 fi
 
+[[ "$TARGET" != wsl ]] || { log_head "Windows Herdr"; nix-herdr-windows --dry-run || log_warn "Windows Herdr frontend needs sync: flakelab herdr-windows"; }
 # Dashboard — flakelab-web, the user unit `flakelab.web.enable` declares.
 # Activation never restarts it (neverRestartedByActivation in nix/home), so
 # after an update it keeps serving the previous generation's web.py until it is
