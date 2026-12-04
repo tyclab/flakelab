@@ -50,13 +50,13 @@ class HeldLauncher(unittest.TestCase):
         self.store.put({"key": "held", "session": SID, "tool": "codex", "open": True, "phase": "restoring"})
         self.store.put({"key": "other", "session": OTHER, "tool": "codex", "open": True, "phase": "running"})
 
-    def spawn(self, prelude=""):
-        program = (prelude + "import sys; from pathlib import Path; from herdr_sessions import Store; "
+    def spawn(self, then=""):
+        program = ("import sys; from pathlib import Path; from herdr_sessions import Store; "
                    "from herdr_launch_hold import await_release, command; "
                    "s=Store(Path(sys.argv[1])); "
                    "await_release(s,'held',{'held':True,'kind':'launch_failure','reason':'Native launch failed',"
                    f"'command':command('{SID}')}},announce=lambda _: print('READY',flush=True)); "
-                   "s.update('held',continued=True)")
+                   "s.update('held',continued=True); " + then)
         child = subprocess.Popen([sys.executable, "-u", "-c", program, str(self.store.path)],
                                  env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)},
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -122,9 +122,7 @@ class HeldLauncher(unittest.TestCase):
         self.assertTrue(self.store.find("held")["continued"])
 
     def test_stray_signal_burst_leaves_the_holder_releasable(self):
-        # A stray wake can show the holder the release before release() signals;
-        # that late signal must meet a handler, not SIGUSR1's default action.
-        child = self.spawn("import signal; signal.signal(signal.SIGUSR1, lambda *_: None); ")
+        child = self.spawn()
         # Some of these land while the holder is between wakes; none may wedge it.
         for _ in range(20000):
             os.kill(child.pid, signal.SIGUSR1)
@@ -132,6 +130,31 @@ class HeldLauncher(unittest.TestCase):
         child.wait(timeout=10)
         self.assertEqual(child.returncode, 0)
         self.assertTrue(self.store.find("held")["continued"])
+
+    def test_release_signal_never_reaches_a_holder_that_already_continued(self):
+        # A wake from elsewhere lets the holder read a saved release at once. Once it
+        # continues, SIGUSR1 is back to its default action, which would end it.
+        child = self.spawn("import time; time.sleep(60)")
+        send = signal.pidfd_send_signal
+
+        def delayed(descriptor, signum):
+            os.kill(child.pid, signal.SIGUSR1)
+            deadline = time.monotonic() + 1
+            while self.store.find("held").get("phase") != "restoring" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            send(descriptor, signum)
+
+        with patch.object(signal, "pidfd_send_signal", delayed):
+            admission.release(self.store, SID)
+        deadline = time.monotonic() + 5
+        while child.poll() is None and not self.store.find("held").get("continued"):
+            if time.monotonic() >= deadline:
+                self.fail("The released holder did not continue")
+            time.sleep(0.01)
+        if child.poll() is None:
+            child.terminate()
+        child.wait(timeout=5)
+        self.assertEqual(child.returncode, -signal.SIGTERM, "SIGUSR1 ended the holder after it continued")
 
     def test_changed_process_identity_and_closed_record_never_signal(self):
         child = self.spawn()
