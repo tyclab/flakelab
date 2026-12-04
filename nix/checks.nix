@@ -12,6 +12,7 @@
   tycswapWindows,
   herdrCore,
   herdrApp,
+  herdrWindows,
   resolveUserData,
   mkSystem,
 }:
@@ -86,6 +87,8 @@ in
   herdr-core = herdrCore;
   # The pinned app fetches under its hash, finds its libraries and names its version.
   herdr-app = herdrApp;
+  herdr-windows = herdrWindows;
+  nix-herdr-windows = suiteCheckWith [ pkgs.python3 ] "nix-herdr-windows";
   # Build the same sandbox runtime installed on boxes; patch failures gate CI.
   inherit (pkgsDev) bubblewrap;
   # The distro's pre-commit gives a hook installer no GIT_* of the commit: npm's

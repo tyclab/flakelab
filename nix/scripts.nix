@@ -312,6 +312,15 @@ rec {
     exec ${zsh} ${s}/nix-tycswap-tray "$@"
   '';
 
+  nix-herdr-windows = pkgs.writeShellScriptBin "nix-herdr-windows" ''
+    export FLAKELAB_HERDR_WINDOWS_PACKAGE=${
+      lib.escapeShellArg (
+        if cfg.target == "wsl" && cfg.installHerdrWindowsApp then "${pkgs.herdrWindows}" else ""
+      )
+    }
+    exec ${pkgs.python3}/bin/python3 ${s}/nix-herdr-windows "$@"
+  '';
+
   # $0 yields /nix once packaged, so FLAKELAB_REPO_ROOT carries the repo root instead.
   # `nix` and `nixos-rebuild` stay on $PATH: they must be the running system's, not a
   # second copy pinned here.
@@ -552,6 +561,7 @@ rec {
       bin [
         pkgs.zsh
         nix-tycswap-tray
+        nix-herdr-windows
         nix-access-tokens
         pkgs.git
         pkgs.openssh

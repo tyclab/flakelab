@@ -31,11 +31,18 @@ TOOLS="${BASE}/tools"
 mkdir -p "${TOOLS}"
 for f in ${^path}/*(N-*); do
   case "${f:t}" in
-    systemctl|loginctl|ssh|ssh-add|glab|gh|bw|claude|codex|tycswap|cswap|flakelab-switch-result|flakelab-nix-access-tokens|*.exe|wslpath|xdg-open) continue ;;
+    systemctl|loginctl|ssh|ssh-add|glab|gh|bw|claude|codex|tycswap|cswap|flakelab-switch-result|flakelab-nix-access-tokens|nix-herdr-windows|*.exe|wslpath|xdg-open) continue ;;
   esac
   [[ -e "${TOOLS}/${f:t}" ]] || ln -s "${f}" "${TOOLS}/${f:t}"
 done
 mkdir -p "${BASE}/home" "${BASE}/overlay"
+cat > "${TOOLS}/nix-herdr-windows" <<'STUB'
+#!/usr/bin/env zsh
+[[ "$1" == --dry-run ]] || exit 2
+[[ -n "${FAKE_HERDR_SILENT:-}" ]] || print -r -- "herdr-windows: current"
+exit "${FAKE_HERDR_RC:-0}"
+STUB
+chmod +x "${TOOLS}/nix-herdr-windows"
 
 # section <name> <VAR=value>...: the doctor's section <name>, from a run with only
 # that environment; piped, so without colour. NixOS's /etc/zshenv puts the system
@@ -548,6 +555,12 @@ chmod +x "${TOOLS}/nix-tycswap-tray"
 NOTRAY="${BASE}/notray"; mkdir -p "${NOTRAY}"
 for f in "${TOOLS}"/*(N); do [[ "${f:t}" == nix-tycswap-tray ]] || ln -s "${f}" "${NOTRAY}/${f:t}"; done
 print -r -- "the Windows tray"
+out="$(section 'Windows Herdr' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl)"
+contains "the Windows frontend status is shown" "${out}" "herdr-windows: current"
+out="$(section 'Windows Herdr' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_HERDR_RC=1)"
+contains "Windows frontend drift warns" "${out}" "Windows Herdr frontend needs sync"
+out="$(env -i __ETC_ZSHENV_SOURCED=1 PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_HERDR_SILENT=1 zsh "${DOCTOR}" 2>&1 < /dev/null)"
+lacks "a box without the Windows frontend shows no section" "${out}" "==> Windows Herdr"
 out="$(switcher_section FLAKELAB_TARGET=wsl FLAKELAB_TYCSWAP_APP_PORT=7337 FAKE_TRAY_OUT=$'tray: exe: tycswap 0.8.2 at C:\\x\\tycswap.exe\ntray: task: io.github.tyclab.tycswap.remote starts the distro and the tray at logon\ntray: run key: none (the task is the only start)\ntray: running: pid 7 since 2026-10-30 17:09:33')"
 contains "a clean status is three OK lines: the exe" "${out}" "[ OK ] tray exe: tycswap 0.8.2"
 contains "the task"                                   "${out}" "[ OK ] tray task: io.github.tyclab.tycswap.remote"

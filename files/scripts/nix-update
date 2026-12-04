@@ -561,6 +561,11 @@ if [[ "${FLAKELAB_TARGET:-}" == wsl ]]; then
   fi
 fi
 
+if [[ "${FLAKELAB_TARGET:-}" == wsl ]]; then
+  flakelab herdr-windows \
+    || _say yellow "⚠ the Windows Herdr frontend was not synced — retry from a new shell: flakelab herdr-windows"
+fi
+
 # Marketplace clones are runtime data: replay after every switch, skipping those this run's activation fetched.
 _claude_marketplaces="$HOME/.claude/plugins/marketplaces"
 if command -v claude > /dev/null 2>&1 && [ -d "${_claude_marketplaces}" ]; then
