@@ -29,7 +29,7 @@ deferred and say so.
   `-Shutdown` it asks before a shutdown.
 - This checkout and the overlay must sit on a Windows drive
   (`C:\Users\<you>\git\`), not on `\\wsl$`. A `'` or `#` in the path is refused.
-- Your answers land in `..\flakelab-config\files\config\user_data.yaml`, the
+- Your answers land in `..\flakelab-config-payload\user_data.yaml`, the
   schema of [files/config/user_data.example.yaml](files/config/user_data.example.yaml).
   Edit it, then `provision -Force` regenerates the overlay from it. Without
   `-Force` an existing overlay is never overwritten.
@@ -80,8 +80,10 @@ cp files/config/user_data.example.yaml ~/my-user_data.yaml   # fill it in
 | `flakelab web`        | the dashboard in a browser                                                          |
 | `tycswap`             | switches agent logins without a logout                                              |
 
-`flakelab update` refuses a checkout with local changes or conflicts and leaves
-it untouched.
+`flakelab update` pulls a clean checkout that is behind its remote. It refuses
+to pull one with local changes and aborts a pull that conflicts, leaving the
+tree as it was. A dirty checkout that needs no pull, or has no remote, is
+rebuilt as it is, with a warning.
 
 ## Where configuration lives
 
@@ -130,15 +132,23 @@ machine-independent state (merged shell history, agent memories and, with
 `stateTranscripts`, session transcripts) into a folder your sync client
 replicates. Unset, nothing is shared.
 
-- Everything written there is scanned with gitleaks first and held back on a
-  finding; `flakelab backup --review-secrets` goes through the findings.
+- History and transcripts are scanned with gitleaks first: a flagged history
+  record stays local, a flagged transcript is copied redacted or held back.
+  Memory files are not scanned. `flakelab backup --review-secrets` goes through
+  the findings.
 - The merged history is everything ever typed at a prompt. Read
   [the architecture section](ARCHITECTURE.md#shared-state-and-the-secret-gate)
   before turning it on.
-- To continue an old session, bring it back with
+- To continue an old Claude session, bring it back with
   `flakelab backup --fetch-session <session-uuid>` and resume the local copy.
   Never resume a file inside the state root: its appends would pass the secret
   scan.
+- `--fetch-session` serves only sessions the state root still holds. Where a
+  hub archives the state root (`stateSyncthing.trustedHub`), it prunes a
+  session after an age its deployment sets and keeps a cold copy in the folder
+  it archives to (`<uuid>.<sha8>.jsonl.gz`, its subagents beside it) until that
+  copy expires. Unpack it to `~/.claude/projects/<slug>/<uuid>.jsonl`, then
+  `claude --resume <uuid>`.
 
 The related options (`stateSyncInterval`, `stateSyncthing`,
 `claudeCleanupPeriodDays`, `codexCleanupPeriodDays`) describe themselves in
@@ -151,20 +161,58 @@ each tagged release publishes it. On the guest, write
 `/etc/flakelab/bootstrap.env`, and the `flakelab-bootstrap` unit clones your
 overlay and switches the box into it, once.
 
-| Key                    | Default                                          |
-| ---------------------- | ------------------------------------------------ |
-| `OVERLAY_URL`          | required                                         |
-| `OVERLAY_REF`          | `main`                                           |
-| `OVERLAY_ATTR`         | `default`                                        |
-| `BOOTSTRAP_USER`       | the overlay's user                               |
-| `REPO_PATH`            | `~/git/flakelab-config`                          |
-| `OVERLAY_SSH_IDENTITY` | the first SSH key of the overlay                 |
-| `OVERLAY_KNOWN_HOSTS`  | unset: the host key is accepted on first contact |
+| Key                    | Default                                                                             |
+| ---------------------- | ----------------------------------------------------------------------------------- |
+| `OVERLAY_URL`          | required                                                                            |
+| `OVERLAY_REF`          | `main`                                                                              |
+| `OVERLAY_ATTR`         | `default`                                                                           |
+| `BOOTSTRAP_USER`       | the seed's user (`youruser` in the generic image)                                   |
+| `REPO_PATH`            | `~/git/flakelab-config`                                                             |
+| `OVERLAY_SSH_IDENTITY` | `~/.ssh/` plus the seed's first `sshKeys` entry (`id_ed25519` in the generic image) |
+| `OVERLAY_KNOWN_HOSTS`  | unset: the host key is accepted on first contact                                    |
 
 Without a readable SSH identity the unit exits 75 and names the path it wants:
 put the key there, then `systemctl start flakelab-bootstrap`. Exit 4 means the
 switch worked but some units did not start; `journalctl -u flakelab-bootstrap`
 names them. Afterwards the box rebuilds with `flakelab update`.
+
+## Migrating from flakelab accounts
+
+`flakelab accounts`, the switcher before tycswap, is gone. Nothing reads its
+store at `~/.local/state/flakelab/accounts`, and `flakelab doctor` warns while
+it is there. List the account each numbered directory holds:
+
+```zsh
+jq -r '.accounts | to_entries[] | "\(.key) \(.value.tool) \(.value.label)"' ~/.local/state/flakelab/accounts/accounts.json
+```
+
+Delete each directory whose account `tycswap list` or `tycswap codex list`
+already shows: adding an account tycswap holds replaces its stored login with
+the store's older one. Then move the rest into tycswap, one login at a time:
+
+```zsh
+store=~/.local/state/flakelab/accounts
+failed=0
+for d in "$store"/<->(N/); do
+  t="$(mktemp -d)"; chmod 700 "$t"
+  if [[ -f "$d/credentials.json" ]]; then            # a Claude Code login
+    cp "$d/credentials.json" "$t/.credentials.json"
+    jq '{oauthAccount: .oauthAccount, hasCompletedOnboarding: true}' "$d/identity.json" > "$t/.claude.json"
+    CLAUDE_CONFIG_DIR="$t" tycswap add || { print -u2 -- "not migrated: $d"; failed=1 }
+  elif [[ -f "$d/auth.json" ]]; then                  # a Codex login
+    cp "$d/auth.json" "$t/auth.json"
+    CODEX_HOME="$t" tycswap codex add || { print -u2 -- "not migrated: $d"; failed=1 }
+  fi
+  rm -rf "$t"
+done
+tycswap list; tycswap codex list
+(( failed )) || rm -rf "$store"   # the store stays while any login is still to move
+```
+
+A Claude login whose token has died since shows `re-login needed` in
+`tycswap list`; `tycswap login <n>` signs it in again. A payload written by an
+earlier `flakelab backup` may still hold an `accounts/` directory; nothing
+restores it, so delete it by hand.
 
 ## Test and lint
 

@@ -67,7 +67,8 @@ form that starts a session in tmux.
 - It binds to 127.0.0.1:8321 unless told otherwise and refuses to bind to every
   interface. For a phone, name the box's WireGuard address in
   `flakelab.web.bind`. Keep it on the tunnel.
-- Every call needs the token in `~/.local/state/flakelab/web/token`
+- The page, its logo and `/api/health` load without a token. Every other API
+  call needs the token in `~/.local/state/flakelab/web/token`
   (`flakelab web --print-token` shows it, `--rotate-token` replaces it and ends
   every terminal session).
 - `flakelab.web.terminal` adds a browser terminal on the `agents` tmux session.

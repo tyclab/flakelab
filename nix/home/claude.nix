@@ -206,15 +206,15 @@ let
   # With the auto-switch timer the command is a store script that also hands
   # its stdin to `tycswap auto --observe` in the background: the session's live
   # rate_limits bring the next tick forward near a bar and its model sets which
-  # model limits the default login counts (tycswap DESIGN A75, A76). The
-  # 15-second refresh keeps that reading current while only subagents work.
+  # model limits the default login counts. The 15-second refresh keeps that
+  # reading current while only subagents work.
   statuslineMarketplace = marketplaceOf "statusbar";
   claudeStatuslinePlugin = ''bash "$(ls -d ~/.claude/plugins/cache/${statuslineMarketplace}/statusbar/*/ | sort -V | tail -1)statusline-command.sh"'';
   # An observation that ticks journals what the tick decided (a switch, an error, a quarantine);
   # the poll and the no-switch of every 15-second reading stay out, and so does stderr, which a
   # pinned shell repeats on every reading. The subshell gives up the statusline's stdout, or
   # Claude Code would wait for the tick before it draws the line. `start --check` prints one line
-  # first when the session runs on the other store than its model's (tycswap DESIGN A108).
+  # first when the session runs on the other store than its model's.
   # Native statusline callbacks carry current model/effort even before the first
   # prompt and after a session-only selection change. Keep only that small record
   # for Herdr recovery; last assistant metadata may already be out of date.
