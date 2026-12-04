@@ -120,8 +120,11 @@ def release(store, session):
                 raise Refusal("The saved hold changed; nothing was signaled")
             current["hold_release"] = {field: hold[field] for field in ("nonce", "session", "pid", "start", "exe")}
             current["phase"] = "release_requested"
-        # The descriptor pins the verified process even if its PID is recycled.
-        signal.pidfd_send_signal(descriptor, signal.SIGUSR1)
+            # Signal before the commit: the holder cannot read the release until this
+            # transaction ends, so the signal never lands after it stopped handling
+            # SIGUSR1, and a failed signal saves nothing. The descriptor pins the
+            # verified process even if its PID is recycled.
+            signal.pidfd_send_signal(descriptor, signal.SIGUSR1)
     finally:
         os.close(descriptor)
     return {"session": session, "state": "release_requested",
