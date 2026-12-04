@@ -807,4 +807,301 @@ assert_rc 2 "an unreadable request list exits 2"
 assert_has "could not parse the request list" "and names the failure"
 write_stub glab 0 /dev/null
 
+# ── Audit of 2026-12-04: each case failed before its fix ─────────────
+print -r -- ""
+print -r -- "audit regressions:"
+
+# pass_if <label> <command...>: the command's own success is the assertion.
+pass_if() {
+  local label="$1"; shift
+  if "$@"; then
+    (( PASSED++ )); print -r -- "  ok   ${label}"
+  else
+    (( FAILED++ )); print -r -- "  FAIL ${label}"
+    print -r -- "${GC_OUT}" | sed 's/^/       | /'
+  fi
+}
+
+# A project with merge requests switched off answers the list with 403: it has none open, which is that
+# repo's state, not a forge failure that stops the sweep. A 403 from a project that has them still aborts.
+MO="${TESTROOT}/roots/mroff"
+mkdir -p "${MO}"
+mk_repo "${MO}" pinbell gitlab.com t/pinbell >/dev/null
+cat > "${STUB_DIR}/glab" <<'STUB'
+#!/usr/bin/env zsh
+[[ "$1" == auth ]] && exit 0
+if [[ "$1" == api ]]; then
+  print -r -- "{\"id\":7,\"merge_requests_access_level\":\"${MR_ACCESS:-disabled}\"}"
+  exit 0
+fi
+if [[ "$1" == mr && "$2" == list ]]; then
+  print -r -- 'GET https://gitlab.com/api/v4/projects/t%2Fpinbell/merge_requests: 403 {message: 403 Forbidden}'
+  exit 1
+fi
+exit 0
+STUB
+chmod +x "${STUB_DIR}/glab"
+run_gc --repos-dir "${MO}"
+assert_rc 0 "a project with merge requests switched off is current"
+assert_lacks "aborting" "and does not abort the sweep"
+GC_OUT="$(MR_ACCESS=private "${GITCHECKER}" --repos-dir "${MO}" --json 2>/dev/null)"; GC_RC=$?
+assert_rc 2 "a 403 from a project that has merge requests still aborts"
+assert_jq '.aborted.reason == "glab mr list failed (after retry, rc 1)" and .aborted.detail == "GET https://gitlab.com/api/v4/projects/t%2Fpinbell/merge_requests: 403 {message: 403 Forbidden}"' \
+  "and names the list's own failure, not the project record asked after it"
+write_stub glab 0 /dev/null
+
+# The fetch names its remotes. A bare `git fetch` fetched only the remote of HEAD's branch: with HEAD on a
+# fork's branch origin went unfetched and a main behind it read as in sync, and a branch tracking a remote
+# HEAD's branch does not was never fetched at all.
+FR="${TESTROOT}/roots/remotes"
+FW="$(mk_repo "${FR}" forked gitlab.com t/forked)"
+git init -q --bare "${TESTROOT}/bare/forked-fork.git"
+git -C "${FW}" remote add fork "${TESTROOT}/bare/forked-fork.git"
+git -C "${FW}" checkout -q -b feat
+git -C "${FW}" push -q -u fork feat
+FCLONE="${TESTROOT}/clone-forked"
+git clone -q "${TESTROOT}/bare/t/forked.git" "${FCLONE}"
+print -r -- up > "${FCLONE}/up.txt"
+git -C "${FCLONE}" add up.txt && git -C "${FCLONE}" commit -qm up && git -C "${FCLONE}" push -q origin main
+run_gc --repos-dir "${FR}" --no-ff
+assert_has "main: ↓1" "origin is fetched while HEAD's branch tracks another remote"
+git -C "${FW}" checkout -q main
+FKCLONE="${TESTROOT}/clone-forked-fork"
+git clone -q -b feat "${TESTROOT}/bare/forked-fork.git" "${FKCLONE}"
+print -r -- f > "${FKCLONE}/f.txt"
+git -C "${FKCLONE}" add f.txt && git -C "${FKCLONE}" commit -qm f && git -C "${FKCLONE}" push -q origin feat
+run_gc --repos-dir "${FR}" --no-ff
+assert_has "feat: ↓1" "and so is every other remote a branch tracks"
+
+# A tracked remote other than origin that fails is named on the row; it neither aborts the sweep nor skips
+# the repo. One fetch for all remotes judged every failure as origin's.
+MU="${TESTROOT}/roots/mirror"
+MW="$(mk_repo "${MU}" withmirror gitlab.com t/withmirror)"
+git -C "${MW}" remote add mirror "http://127.0.0.1:9/mirror.git"
+git -C "${MW}" update-ref refs/remotes/mirror/main HEAD
+git -C "${MW}" branch -q --track m mirror/main
+GC_OUT="$("${GITCHECKER}" --repos-dir "${MU}" --no-ff --json 2>/dev/null)"; GC_RC=$?
+assert_rc 1 "a tracked mirror that cannot be reached is attention, not an abort"
+assert_jq '.repos[0].fetch_failed == ["mirror"] and .repos[0].skipped == null' "the row names the mirror"
+FG="${TESTROOT}/roots/forkgone"
+GW="$(mk_repo "${FG}" withfork gitlab.com t/withfork)"
+git -C "${GW}" remote add fork "git@gitlab.com:me/deleted-fork.git"
+git -C "${GW}" config "url.${TESTROOT}/bare/me/deleted-fork.git.insteadOf" "git@gitlab.com:me/deleted-fork.git"
+git -C "${GW}" update-ref refs/remotes/fork/old HEAD
+git -C "${GW}" branch -q --track old fork/old
+GCLONE="${TESTROOT}/clone-withfork"
+git clone -q "${TESTROOT}/bare/t/withfork.git" "${GCLONE}"
+print -r -- up > "${GCLONE}/up.txt"
+git -C "${GCLONE}" add up.txt && git -C "${GCLONE}" commit -qm up && git -C "${GCLONE}" push -q origin main
+GC_OUT="$("${GITCHECKER}" --repos-dir "${FG}" --no-ff --json 2>/dev/null)"; GC_RC=$?
+assert_rc 1 "a fork deleted on the server is attention"
+assert_jq '.repos[0].skipped == null and .repos[0].fetch_failed == ["fork"] and ([.repos[0].branches[] | select(.name == "main") | .behind] == [1])' \
+  "it is named, and the repo is not skipped: main is still compared with origin"
+# Every row of the repository says so: a linked worktree holding the mirror's branch read "current".
+WM="${TESTROOT}/roots/wtmirror"
+WMW="$(mk_repo "${WM}" main-clone gitlab.com t/wtmirror)"
+git -C "${WMW}" remote add mirror "http://127.0.0.1:9/mirror.git"
+git -C "${WMW}" update-ref refs/remotes/mirror/main HEAD
+git -C "${WMW}" branch -q --track m mirror/main
+git -C "${WMW}" worktree add -q "${WM}/wt-m" m
+GC_OUT="$("${GITCHECKER}" --repos-dir "${WM}" --no-ff --json 2>/dev/null)"; GC_RC=$?
+assert_jq '[.repos[] | select(.rel == "wt-m") | {state, fetch_failed}] == [{state: "attention", fetch_failed: ["mirror"]}]' \
+  "a worktree holding a branch of the failed remote is attention and names it"
+# A tracked remote that never answers costs one timeout, not two and a pause, and the row says it timed out.
+# A timeout(1) wrapper shortens the run's 30 s to 2.
+HM="${TESTROOT}/roots/hungmirror"
+HW="$(mk_repo "${HM}" hung gitlab.com t/hung)"
+git -C "${HW}" config protocol.ext.allow always
+git -C "${HW}" remote add mirror 'ext::sleep 30'
+git -C "${HW}" update-ref refs/remotes/mirror/main HEAD
+git -C "${HW}" branch -q --track m mirror/main
+print -rl -- '#!/usr/bin/env zsh' "exec ${(q)$(command -v timeout)} -k 1 2 \"\${@[4,-1]}\"" > "${STUB_DIR}/timeout"
+chmod +x "${STUB_DIR}/timeout"
+zmodload zsh/datetime
+HM_START=${EPOCHREALTIME}
+run_gc --repos-dir "${HM}" --no-ff
+HM_SECONDS=$(( EPOCHREALTIME - HM_START ))
+rm -f "${STUB_DIR}/timeout"
+assert_rc 1 "a tracked remote that never answers is attention"
+HM_ROW="$(print -r -- "${GC_OUT}" | grep '^    hung ')"
+pass_if "the row says it timed out" [ "${${(s:  :)HM_ROW}[-1]}" = "fetch failed: mirror (timed out)" ]
+pass_if "after one 2 s timeout, not two and a pause" [ "${HM_SECONDS%.*}" -lt 5 ]
+
+# A status git cannot produce is no clean tree: swallowed, it read as no changes and "current".
+SF="${TESTROOT}/roots/statusfail"
+SW="$(mk_repo "${SF}" super gitlab.com t/super)"
+SUBSRC="$(mk_repo "${TESTROOT}/roots/subsrc" sub gitlab.com t/sub)"
+git -C "${SW}" -c protocol.file.allow=always submodule add -q "${SUBSRC}" sub >/dev/null 2>&1
+git -C "${SW}" commit -qm sub && git -C "${SW}" push -q
+mv "${SW}/.git/modules/sub" "${SW}/.git/modules/sub.moved"
+run_gc --repo "${SW}" --no-ff
+assert_rc 1 "a repo whose git status fails needs attention"
+assert_has "git status failed" "and the row says why"
+# --json says it too, in git's own words: attention with nothing to show why is no answer.
+SW_ERROR="$(git -C "${SW}" status --porcelain=v1 2>&1 >/dev/null | head -n 1)"
+GC_OUT="$("${GITCHECKER}" --repo "${SW}" --no-ff --json 2>/dev/null)"; GC_RC=$?
+assert_jq ".repos[0].status_error == $(jq -n --arg e "${SW_ERROR}" '$e')" "--json carries git status's error"
+# The warnings of a git status that worked are no porcelain lines: an untracked directory git cannot open
+# (a container's data volume) counted as one dirty file. Counted as git's own stdout counts it.
+UD="${TESTROOT}/roots/unreadabledir"
+UW="$(mk_repo "${UD}" volume gitlab.com t/volume)"
+mkdir -p "${UW}/volumes/db"
+touch "${UW}/volumes/db/x"
+chmod 000 "${UW}/volumes/db"
+UW_UNTRACKED="$(git -C "${UW}" status --porcelain=v1 2>/dev/null | grep -c '^??')"
+GC_OUT="$("${GITCHECKER}" --repo "${UW}" --no-ff --json 2>/dev/null)"; GC_RC=$?
+chmod 755 "${UW}/volumes/db"
+assert_jq ".repos[0].dirty == {tracked: 0, untracked: ${UW_UNTRACKED}} and .repos[0].status_error == null" \
+  "a git status warning is not counted as a change"
+
+# A report takes no lock: git status refreshing a stale index rewrote it under index.lock, and a commit in
+# the same clone at that moment failed.
+IL="${TESTROOT}/roots/indexlock"
+IW="$(mk_repo "${IL}" locked gitlab.com t/locked)"
+sleep 1
+touch "${IW}/seed.txt"
+INDEX_INODE="$(stat -c %i "${IW}/.git/index")"
+run_gc --repo "${IW}" --no-ff
+pass_if "a report leaves the index alone" [ "$(stat -c %i "${IW}/.git/index")" = "${INDEX_INODE}" ]
+
+# A branch beside a tag of the same name, as a release flow makes them: shortened to heads/<name>, it had no
+# upstream of its own, read as "no upstream" and was never fast-forwarded.
+AM="${TESTROOT}/roots/ambiguous"
+AW="$(mk_repo "${AM}" tagged gitlab.com t/tagged)"
+git -C "${AW}" branch -q release-1.0
+git -C "${AW}" push -q -u origin release-1.0
+git -C "${AW}" tag release-1.0 main
+ACLONE="${TESTROOT}/clone-tagged"
+git clone -q -b release-1.0 "${TESTROOT}/bare/t/tagged.git" "${ACLONE}"
+print -r -- up > "${ACLONE}/up.txt"
+git -C "${ACLONE}" add up.txt && git -C "${ACLONE}" commit -qm up && git -C "${ACLONE}" push -q origin release-1.0
+run_gc --repos-dir "${AM}" --no-ff
+assert_has "release-1.0: ↓1" "a branch beside a same-named tag is compared with its upstream"
+assert_lacks "heads/release-1.0" "under its own name"
+run_gc --repos-dir "${AM}"
+assert_has "release-1.0: fast-forwarded ↓1" "and fast-forwarded"
+pass_if "the branch, not the tag, moved" \
+  [ "$(git -C "${AW}" rev-parse refs/heads/release-1.0)" = "$(git -C "${ACLONE}" rev-parse HEAD)" ]
+
+# A branch named tags/v1: fast-forwarded by its short name, it went into a new tag v1 and stayed behind.
+TV="${TESTROOT}/roots/tagsv1"
+TW="$(mk_repo "${TV}" tagname gitlab.com t/tagname)"
+git -C "${TW}" branch -q tags/v1
+git -C "${TW}" push -q -u origin refs/heads/tags/v1
+TCLONE="${TESTROOT}/clone-tagname"
+git clone -q -b tags/v1 "${TESTROOT}/bare/t/tagname.git" "${TCLONE}"
+print -r -- up > "${TCLONE}/up.txt"
+git -C "${TCLONE}" add up.txt && git -C "${TCLONE}" commit -qm up && git -C "${TCLONE}" push -q origin HEAD:refs/heads/tags/v1
+run_gc --repos-dir "${TV}"
+pass_if "a branch named tags/v1 is fast-forwarded as that branch" \
+  [ "$(git -C "${TW}" rev-parse refs/heads/tags/v1)" = "$(git -C "${TCLONE}" rev-parse HEAD)" ]
+pass_if "and no tag v1 is made" [ -z "$(git -C "${TW}" rev-parse -q --verify refs/tags/v1)" ]
+
+# A number option that is not one is a usage error, found before anything is scanned or asked: a --max-depth
+# find refused read as "no repos", exit 0, and with --repo it was never looked at.
+GLAB_LOG="${TESTROOT}/glab-calls"
+print -rl -- '#!/usr/bin/env zsh' "print -r -- \"\$*\" >> ${(q)GLAB_LOG}" 'exit 0' > "${STUB_DIR}/glab"
+chmod +x "${STUB_DIR}/glab"
+GC_OUT="$("${GITCHECKER}" --max-depth x --repos-dir "${AM}" 2>&1 >/dev/null)"; GC_RC=$?
+assert_rc 2 "a --max-depth find cannot take exits 2"
+pass_if "and says why first" [ "${GC_OUT%%$'\n'*}" = "--max-depth needs a whole number of at least 1" ]
+GC_OUT="$("${GITCHECKER}" --repo "${AW}" --max-depth x 2>&1 >/dev/null)"; GC_RC=$?
+assert_rc 2 "--repo with a --max-depth that is not a number exits 2 too"
+pass_if "before any forge call" [ ! -e "${GLAB_LOG}" ]
+GC_OUT="$("${GITCHECKER}" --max-jobs x --repos-dir "${AM}" 2>&1 >/dev/null)"; GC_RC=$?
+assert_rc 2 "a --max-jobs that is not a number exits 2"
+pass_if "and says why first" [ "${GC_OUT%%$'\n'*}" = "--max-jobs needs a whole number of at least 1" ]
+write_stub glab 0 /dev/null
+
+# Overlapping roots, or a repo named twice, are one checkout and one row.
+run_gc --no-ff "${AM}" "${AW}"
+assert_count "    tagged " 1 "a repo under two roots is one row"
+run_gc --no-ff --repo "${AW}" --repo "${AW}"
+assert_has "Scanned 1 repos" "a repo named twice is scanned once"
+
+# An abort returns without waiting for the workers still running, whatever their order: the run blocked in
+# `wait` on the oldest worker, or on all of them, while the abort was recorded. The slow repo starts first,
+# with the default --max-jobs.
+AK="${TESTROOT}/roots/abortkill"
+mk_repo "${AK}" a-slow gitlab.com t/a-slow >/dev/null
+ak="$(mk_repo "${AK}" b-dead gitlab.com t/b-dead)"
+git -C "${ak}" config --unset-all "url.${TESTROOT}/bare/t/b-dead.git.insteadOf"
+git -C "${ak}" config "url.http://127.0.0.1:9/t/b-dead.git.insteadOf" "git@gitlab.com:t/b-dead.git"
+SLOW_DONE="${TESTROOT}/slow-done"
+cat > "${STUB_DIR}/glab" <<STUB
+#!/usr/bin/env zsh
+[[ "\$1" == auth ]] && exit 0
+[[ "\$1" == api ]] && { print -r -- '{}'; exit 0 }
+[[ "\$*" == *t/a-slow* ]] && { sleep 10; : > ${(q)SLOW_DONE} }
+print -r -- '[]'
+exit 0
+STUB
+chmod +x "${STUB_DIR}/glab"
+run_gc --repos-dir "${AK}" --no-ff
+assert_rc 2 "an unreachable remote next to a slow one aborts"
+pass_if "without waiting for the slow worker" [ ! -e "${SLOW_DONE}" ]
+write_stub glab 0 /dev/null
+
+# What a worker started finishes: an abort during another repo's fast-forward, killing `git merge --ff-only`
+# mid-checkout (or SIGPIPE once its worker stopped reading), left HEAD unmoved under a half-written tree. A
+# smudge filter makes the checkout of a clean main six files behind take about six seconds.
+FK="${TESTROOT}/roots/abortff"
+FKW="$(mk_repo "${FK}" a-ff gitlab.com t/a-ff)"
+for i in 1 2 3 4 5 6; do print -r -- "base ${i}" > "${FKW}/f${i}.txt"; done
+print -r -- "*.txt filter=slow" > "${FKW}/.gitattributes"
+git -C "${FKW}" add -A && git -C "${FKW}" commit -qm base && git -C "${FKW}" push -q origin main
+FKCLONE="${TESTROOT}/clone-a-ff"
+git clone -q "${TESTROOT}/bare/t/a-ff.git" "${FKCLONE}"
+for i in 1 2 3 4 5 6; do print -r -- "upstream ${i}" > "${FKCLONE}/f${i}.txt"; done
+git -C "${FKCLONE}" add -A && git -C "${FKCLONE}" commit -qm up && git -C "${FKCLONE}" push -q origin main
+git -C "${FKW}" config filter.slow.smudge 'sleep 1; cat'
+git -C "${FKW}" config filter.slow.clean cat
+fk="$(mk_repo "${FK}" b-dead gitlab.com t/ff-dead)"
+git -C "${fk}" config --unset-all "url.${TESTROOT}/bare/t/ff-dead.git.insteadOf"
+git -C "${fk}" config "url.http://127.0.0.1:9/t/ff-dead.git.insteadOf" "git@gitlab.com:t/ff-dead.git"
+FK_UP="$(git -C "${FKCLONE}" rev-parse HEAD)"
+run_gc --repos-dir "${FK}"
+assert_rc 2 "an abort during another repo's fast-forward"
+# The checkout goes on after the run returns: wait for it, with a deadline.
+ff_settled() { [[ ! -e "${FKW}/.git/index.lock" && "$(git -C "${FKW}" rev-parse HEAD)" == "${FK_UP}" ]] }
+for i in {1..150}; do ff_settled && break; sleep 0.2; done
+pass_if "lets it finish: HEAD is at upstream" [ "$(git -C "${FKW}" rev-parse HEAD)" = "${FK_UP}" ]
+pass_if "and the tree is clean" [ -z "$(git -C "${FKW}" status --porcelain=v1)" ]
+
+# Workers failing together (a network drop fails them all) leave one abort record, whole: written over each
+# other, it named one repo with another's error, or with none.
+AR="${TESTROOT}/roots/abortrace"
+for n in 1 2 3 4 5 6; do
+  d="$(mk_repo "${AR}" d${n} gitlab.com t/race${n})"
+  git -C "${d}" config --unset-all "url.${TESTROOT}/bare/t/race${n}.git.insteadOf"
+  git -C "${d}" config "url.http://127.0.0.1:9/t/race${n}.git.insteadOf" "git@gitlab.com:t/race${n}.git"
+done
+typeset -i TORN=0
+for i in 1 2 3 4 5 6 7 8; do
+  GC_OUT="$("${GITCHECKER}" --repos-dir "${AR}" --json --no-ff 2>/dev/null)"
+  ab_repo="$(print -r -- "${GC_OUT}" | jq -r '.aborted.repo')"
+  ab_detail="$(print -r -- "${GC_OUT}" | jq -r '.aborted.detail')"
+  [[ "${ab_detail}" == *"/t/race${ab_repo##*/d}.git/"* ]] || (( TORN++ ))
+done
+pass_if "eight aborts of six failing repos each name one repo with its own error" [ "${TORN}" -eq 0 ]
+
+# The ssh sockets get a short directory of their own: under a long TMPDIR the socket path passed the
+# ~104-byte limit and every ssh fetch failed, as if the network were down.
+SM="${TESTROOT}/roots/sshmux"
+SSHW="$(mk_repo "${SM}" viassh gitlab.com t/viassh)"
+git -C "${SSHW}" config --unset-all "url.${TESTROOT}/bare/t/viassh.git.insteadOf"
+SSH_ARGS="${TESTROOT}/ssh-args"
+print -rl -- '#!/usr/bin/env zsh' "print -rl -- \"\$@\" >> ${(q)SSH_ARGS}" 'exit 255' > "${STUB_DIR}/ssh"
+chmod +x "${STUB_DIR}/ssh"
+LONG_TMP="${TESTROOT}/a-temporary-directory-with-a-path-as-long-as-a-session-scratchpad-has"
+mkdir -p "${LONG_TMP}"
+GC_OUT="$(env -u GIT_SSH_COMMAND TMPDIR="${LONG_TMP}" "${GITCHECKER}" --repo "${SSHW}" --no-ff 2>&1)"; GC_RC=$?
+rm -f "${STUB_DIR}/ssh"
+CPATH="$(grep -m1 '^ControlPath=' "${SSH_ARGS}" 2>/dev/null)"
+CPATH="${CPATH#ControlPath=}"
+CPATH="${${${${CPATH//\%r/git}//\%h/gitlab.com}//\%p/22}//\%C/$(printf '%040d' 0)}"
+pass_if "ssh was reached" [ -s "${SSH_ARGS}" ]
+# ssh appends 17 characters to the socket name while it sets the master up.
+pass_if "under a long TMPDIR the ssh socket path stays within the limit" [ $(( ${#CPATH} + 17 )) -lt 104 ]
+
 finish

@@ -11,8 +11,9 @@ set -uo pipefail
 # forge project) is fetched, queried and reported once, on the main clone's row.
 # Only STRICTLY BEHIND branches fast-forward (not checked out: `git fetch . <up>:<branch>`); a dirty tree asks first
 # (--ff-dirty), --no-ff only reports. Never stashes, rebases or checks out.
-# Any network failure aborts the run rather than print a stale "current"; no origin, an unknown forge or a project
-# the forge says is gone is a skip.
+# A failure to fetch origin or to ask the forge aborts the run rather than print a stale "current"; another remote a
+# branch tracks that cannot be fetched is attention on the row. No origin, an unknown forge or a project the forge
+# says is gone is a skip.
 # --json prints one document on stdout, abort included; --repo narrows the sweep to named repos.
 #
 # Usage:
@@ -66,10 +67,12 @@ It changes one thing: a branch strictly behind its upstream is fast-forwarded
 `gitcleaner` is the half that removes what this one reports; `clone-repos` is
 the half that updates it.
 
-Every run fetches and queries the forge, and a network or forge failure aborts
-the run rather than printing a stale "current"; a repo with no origin, on an
-unknown forge, or whose project the forge says is gone is skipped and needs
-attention. Needs git, jq and an authenticated glab — plus
+Every run fetches and queries the forge, and a failure to fetch origin or to
+ask the forge aborts the run rather than printing a stale "current"; another
+remote a branch tracks that cannot be fetched is named on the row and needs
+attention. A repo with no origin, on an unknown forge, or whose project the
+forge says is gone is skipped and needs attention. Needs git, jq and an
+authenticated glab — plus
 gh when a scanned repo has a github.com remote.
 
 Options:
@@ -118,6 +121,10 @@ while (( $# > 0 )); do
   esac
   shift
 done
+# Not a number is a usage error: the window test read it as 0 and ran one repo at a time.
+[[ "${MAX_JOBS}" == <1-> ]] || { print -r -u2 -- "--max-jobs needs a whole number of at least 1"; usage >&2; exit 2 }
+# find's refusal went to /dev/null and the sweep read "no repos here".
+[[ "${MAX_DEPTH}" == <1-> ]] || { print -r -u2 -- "--max-depth needs a whole number of at least 1"; usage >&2; exit 2 }
 
 # --repo names repos outright, so root discovery is skipped rather than run and filtered.
 if (( ${#REPO_ARGS[@]} == 0 && ${#ROOTS[@]} == 0 )); then
@@ -139,9 +146,9 @@ gitscan_colors
 
 WORKDIR="$(mktemp -d)"
 ABORT_FILE="${WORKDIR}/abort"
-trap 'rm -rf "${WORKDIR}"' EXIT
+trap 'rm -rf "${WORKDIR}" ${GITSCAN_SSH_DIR:+"${GITSCAN_SSH_DIR}"}' EXIT
 
-gitscan_ssh_mux "${WORKDIR}"
+gitscan_ssh_mux
 
 # A worktree (.git is a file) gets its own row: it has its own HEAD and dirty state. Its
 # repository is grouped below, so the state worktrees share is read once.
@@ -154,6 +161,8 @@ fi
 # that mistyped a path must not be told the tree is clean.
 for repo_arg in "${REPO_ARGS[@]}"; do
   [[ -e "${repo_arg:A}/.git" ]] || die "not a git repo: ${repo_arg}"
+  # Named twice, or also under a root: one checkout is one row.
+  (( ${GITDIRS[(Ie)${repo_arg:A}/.git]} )) && continue
   GITDIRS+=("${repo_arg:A}/.git")
   GITDIR_ROOTS+=("${repo_arg:A:h}")
 done
@@ -233,14 +242,20 @@ sanitize() {
 # Abort the whole run on the first hard failure. A half-scanned tree rendered as
 # a report reads as "everything else is fine", which is exactly the lie this
 # script exists to prevent.
+# The record is written aside and linked into place: ln refuses an existing name, so the first failure is the
+# one reported, and whole. Workers failing together (a network drop fails them all at once) wrote one file
+# over each other, and the abort named one repo with another's error.
 abort_run() {
-  local repo="$1" reason="$2" detail="$3"
+  local repo="$1" reason="$2" detail="$3" tmp
   [[ -e "${ABORT_FILE}" ]] && return
+  tmp="$(mktemp "${ABORT_FILE}.XXXXXX")" || return
   {
     print -r -- "${repo}"
     print -r -- "${reason}"
     print -r -- "$(sanitize "${detail}")"
-  } > "${ABORT_FILE}"
+  } > "${tmp}"
+  ln "${tmp}" "${ABORT_FILE}" 2>/dev/null
+  rm -f "${tmp}"
 }
 
 # check_branch <branch>: one local branch against its upstream, fast-forwarded when strictly
@@ -268,7 +283,7 @@ check_branch() {
   fi
 
   # A swallowed rev-list would normalise to 0/0, i.e. a false "current".
-  if ! counts="$(git -C "${repo}" rev-list --count --left-right "${upstream}...${branch}" 2>/dev/null)"; then
+  if ! counts="$(git -C "${repo}" rev-list --count --left-right "${upstream}...refs/heads/${branch}" 2>/dev/null)"; then
     abort_run "${repo}" "upstream comparison failed for ${branch}" "rev-list ${upstream}...${branch}"
     return 1
   fi
@@ -333,25 +348,39 @@ check_checkout() {
   local repo="${gitdir:h}" rec="$(rec_path "${idx}")"
   local rel="${repo#${root}/}"
   [[ "${rel}" == "${repo}" ]] && rel="${repo:t}"
-  local line head_branch branch m row
+  local line head_branch branch m row status_out status_error=""
   local -i tracked=0 untracked=0 dirty=0 stashes=0 attention=0
   typeset -a marks=() branch_rows=() branches=()
 
-  while IFS= read -r line || [[ -n "${line}" ]]; do
+  # --no-optional-locks: a report must not take index.lock from under a session committing in this clone.
+  # A status git could not produce is no clean tree: swallowed, it read as 0 changes and "current". Its
+  # stderr is read only then: the warnings of one that worked are no porcelain lines.
+  if ! status_out="$(git --no-optional-locks -C "${repo}" status --porcelain=v1 2>"${WORKDIR}/status.${idx}")"; then
+    status_error="$(<"${WORKDIR}/status.${idx}")"
+    status_error="${${status_error%%$'\n'*}:-git status exited non-zero}"
+    marks+=("${C_RED}git status failed: ${status_error}${C_RESET}")
+    attention=1
+    status_out=""
+  fi
+  for line in "${(@f)status_out}"; do
     [[ -z "${line}" ]] && continue
     if [[ "${line}" == '??'* ]]; then
       (( untracked++ ))
     else
       (( tracked++ ))
     fi
-  done < <(git -C "${repo}" status --porcelain=v1 2>/dev/null)
+  done
   (( dirty = tracked + untracked ))
   if (( dirty > 0 )); then
     marks+=("${C_RED}✗ ${dirty} dirty${C_RESET}")
     attention=1
   fi
 
-  if ! head_branch="$(git -C "${repo}" symbolic-ref --short -q HEAD 2>/dev/null)"; then
+  # Full names, never --short: beside a tag of the same name git shortens a branch to heads/<name>, which
+  # has no upstream of its own and is never fast-forwarded.
+  if head_branch="$(git -C "${repo}" symbolic-ref -q HEAD 2>/dev/null)"; then
+    head_branch="${head_branch#refs/heads/}"
+  else
     head_branch="(detached)"
     marks+=("${C_RED}detached HEAD${C_RESET}")
     attention=1
@@ -360,7 +389,7 @@ check_checkout() {
   # Every local branch, not just HEAD's — a feature branch must not hide the fact
   # that main has fallen behind. A branch another scanned checkout holds is on its row.
   if (( shared )); then
-    branches=("${(@f)$(git -C "${repo}" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)}")
+    branches=("${(@f)$(git -C "${repo}" for-each-ref --format='%(refname:lstrip=2)' refs/heads/ 2>/dev/null)}")
   elif [[ "${head_branch}" != "(detached)" ]]; then
     branches=("${head_branch}")
   fi
@@ -393,6 +422,11 @@ check_checkout() {
     marks+=("${C_YELLOW}${#leftover_rows[@]} left on server${C_RESET}")
     attention=1
   fi
+  # Its branches were compared with what an earlier fetch left. Every row: a worktree may hold one of them.
+  if (( ${#fetch_failed[@]} > 0 )); then
+    marks+=("${C_RED}fetch failed: ${(j:, :)fetch_marks}${C_RESET}")
+    attention=1
+  fi
 
   emit "${rec}" ROOT "${root}"
   emit "${rec}" REL "${rel}"
@@ -403,6 +437,7 @@ check_checkout() {
   emit "${rec}" TRACKED "${tracked}"
   emit "${rec}" UNTRACKED "${untracked}"
   emit "${rec}" STASHES "${stashes}"
+  [[ -n "${status_error}" ]] && emit "${rec}" STATUS_ERROR "$(sanitize "${status_error}")"
   [[ "${head_branch}" == "(detached)" ]] && emit "${rec}" DETACHED 1
   [[ -n "${skip_reason}" ]] && emit "${rec}" SKIP "${skip_reason}"
   for m in "${marks[@]}"; do
@@ -410,6 +445,9 @@ check_checkout() {
   done
   for row in "${branch_rows[@]}"; do
     print -r -- "BR	${row}" >> "${rec}"
+  done
+  for row in "${fetch_failed[@]}"; do
+    emit "${rec}" FETCH_FAILED "${row}"
   done
   if (( shared )); then
     [[ -z "${skip_reason}" ]] && emit "${rec}" PROJECT "${forge_line}"
@@ -496,13 +534,33 @@ check_repository() {
   # Skipped repos are not fetched at all: there is no forge to compare them
   # against, so a fetch could only produce the abort we just decided this repo
   # does not deserve.
-  if [[ -z "${skip_reason}" ]] && ! gitnet_retry git -C "${repo}" fetch --prune; then
+  #
+  # origin is named: a bare `git fetch` fetches the remote of HEAD's branch only, so with HEAD on a fork's
+  # branch origin went unfetched, and every branch was compared with refs no fetch had touched.
+  if [[ -z "${skip_reason}" ]] && ! gitnet_retry git -C "${repo}" fetch --prune origin; then
     if [[ "${GITNET_WHY}" != "timed out" ]] && gitscan_remote_gone "${GITNET_OUT}"; then
       skip_reason="remote gone (no such project, or this login cannot see it)"
     else
       abort_run "${repo}" "git fetch --prune failed (after retry, ${GITNET_WHY})" "${GITNET_OUT}"
       return
     fi
+  fi
+  # Every other remote a local branch tracks, one at a time. One that fails (a mirror behind a VPN, a deleted
+  # fork) says nothing about origin or the sweep: it is named on every row of the repository, as attention.
+  # One attempt, not gitnet_retry's two: a mirror that never answers cost two timeouts on every sweep.
+  local -a known=("${(@f)$(git -C "${repo}" remote 2>/dev/null)}") fetch_failed=() fetch_marks=()
+  local r
+  local -i frc
+  if [[ -z "${skip_reason}" ]]; then
+    for r in ${(u)${(@f)"$(git -C "${repo}" for-each-ref --format='%(upstream:remotename)' refs/heads/ 2>/dev/null)"}}; do
+      [[ "${r}" != origin ]] && (( ${known[(Ie)${r}]} )) || continue
+      frc=0
+      "${GITNET_TIMEOUT_CMD[@]}" git -C "${repo}" fetch --prune "${r}" >/dev/null 2>&1 || frc=$?
+      (( frc == 0 )) && continue
+      fetch_failed+=("${r}")
+      fetch_marks+=("${r}")
+      (( frc == 124 || frc == 137 )) && fetch_marks[-1]+=" (timed out)"
+    done
   fi
 
   # Open MRs/PRs, once per repository. The skip decision was taken above, before
@@ -565,8 +623,8 @@ check_repository() {
 
   # The branch each other checkout holds is reported on that checkout's row only.
   for idx in "${@:2}"; do
-    head="$(git -C "${GITDIRS[idx]:h}" symbolic-ref --short -q HEAD 2>/dev/null)" &&
-      other_heads[${head}]=1
+    head="$(git -C "${GITDIRS[idx]:h}" symbolic-ref -q HEAD 2>/dev/null)" &&
+      other_heads[${head#refs/heads/}]=1
   done
 
   for idx in "$@"; do
@@ -581,10 +639,9 @@ check_abort() {
   [[ -e "${ABORT_FILE}" ]] || return 0
   local repo reason detail
   { read -r repo; read -r reason; read -r detail } < "${ABORT_FILE}"
-  local pid
-  for pid in ${${(f)"$(jobs -p 2>/dev/null)"}}; do
-    kill "${pid}" 2>/dev/null
-  done
+  # This run's workers only. What one started (a fetch, a glab call, a fast-forward's checkout) finishes on its
+  # own: killed half-way, a checkout left HEAD unmoved under a half-written tree.
+  (( ${#job_pids} )) && kill "${job_pids[@]}" 2>/dev/null
   wait 2>/dev/null
   print -r -u2 -- ""
   print -r -u2 -- "gitchecker: ${reason} — aborting"
@@ -596,17 +653,27 @@ check_abort() {
   exit 2
 }
 
+# busy <n>: rc 0 while n or more workers still run, after dropping those that ended and acting on an abort.
+# Polled, never a blocking `wait`: that stood behind one worker, in any order, while an abort was recorded.
 typeset -a job_pids=()
+busy() {
+  local p
+  local -a live=()
+  for p in "${job_pids[@]}"; do
+    kill -0 "${p}" 2>/dev/null && live+=("${p}")
+  done
+  job_pids=("${live[@]}")
+  check_abort
+  (( ${#job_pids[@]} >= $1 ))
+}
+# zselect waits a tenth of a second without forking a sleep.
+zmodload zsh/zselect
 for key in "${REPO_KEYS[@]}"; do
+  while busy "${MAX_JOBS}"; do zselect -t 10; done
   check_repository "${key}" ${=REPO_MEMBERS[$key]} &
   job_pids+=($!)
-  # zsh parses `wait -n` as a job spec and exits 127; waiting on the oldest child bounds concurrency.
-  if (( ${#job_pids[@]} >= MAX_JOBS )); then
-    wait "${job_pids[1]}" 2>/dev/null || true
-    job_pids=("${job_pids[@]:1}")
-    check_abort
-  fi
 done
+while busy 1; do zselect -t 10; done
 wait
 check_abort
 
@@ -774,16 +841,20 @@ render_json() {
       --argjson stashes "$(field "${rec}" STASHES)" \
       --argjson detached "$([[ -n "$(field "${rec}" DETACHED)" ]] && print -n true || print -n false)" \
       --arg skipped "$(field "${rec}" SKIP)" \
+      --arg status_error "$(field "${rec}" STATUS_ERROR)" \
       --argjson branches "$(rows_json "${rec}" BR '{name: .[0], upstream: (if .[1] == "" then null else .[1] end), ahead: (.[2] | tonumber), behind: (.[3] | tonumber), state: .[4]}')" \
       --argjson open_requests "$(rows_json "${rec}" FORGE '{id: .[0], title: .[1], source_branch: .[2], draft: (.[3] == "true")}')" \
       --argjson remote_leftovers "$(rows_json "${rec}" REMOTE '{name: .[0], sha: .[1], reason: .[2]}')" \
+      --argjson fetch_failed "$(rows_json "${rec}" FETCH_FAILED '.[0]')" \
       '{path: $path, root: $root, rel: $rel, branch: $branch, state: $state,
         repository: (if $repository == "" then null else $repository end),
         shared_state: $shared_state,
         skipped: (if $skipped == "" then null else $skipped end),
+        status_error: (if $status_error == "" then null else $status_error end),
         dirty: {tracked: $tracked, untracked: $untracked},
         detached: $detached, stashes: $stashes,
-        branches: $branches, open_requests: $open_requests, remote_leftovers: $remote_leftovers}' \
+        branches: $branches, open_requests: $open_requests, remote_leftovers: $remote_leftovers,
+        fetch_failed: $fetch_failed}' \
       > "${WORKDIR}/json.$(printf '%04d' ${idx})"
   done
 
