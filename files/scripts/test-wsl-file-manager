@@ -3,8 +3,9 @@
 set -uo pipefail
 
 # Offline suite for the WSL file-manager service: the real script on a private
-# session bus, started by bus activation as on a box, against stub `explorer.exe`
-# and `wslpath` executables, so no case needs WSL interop and none opens a window.
+# session bus (dbus-daemon; the boxes run dbus-broker), started by bus activation,
+# against stub `explorer.exe` and `wslpath` executables, so no case needs WSL
+# interop and none opens a window.
 
 SCRIPT_DIR="${0:A:h}"
 SERVICE="${SCRIPT_DIR}/wsl-file-manager"
@@ -97,6 +98,11 @@ print -r -- "A clicked path is selected in Explorer"
 touch "${FILES}/pic ä.png" "${FILES}/notes.txt"
 call ShowItems "file://${FILES}/pic%20%C3%A4.png"
 check "the call succeeds although explorer.exe exits 1" "${RC}" "0"
+owner() {
+  dbus-send --session --print-reply --dest=org.freedesktop.DBus / \
+    org.freedesktop.DBus.GetNameOwner "string:${NAME}" 2>&1 | sed -n 's/.*string "\(.*\)"/\1/p'
+}
+FIRST_OWNER="$(owner)"
 check "Explorer gets /select, and the Windows path as two arguments" \
   "${(j:|:)ARGV}" "/select,|WIN:${FILES}/pic ä.png|--"
 
@@ -124,6 +130,35 @@ check "a web link fails" "${RC}" "1"
 contains "the error says what was expected" "${OUT}" "not a file link: https://example.com/pic.png"
 check "Explorer is not started for a web link" "${#ARGV}" "0"
 
+# An unencoded # or ? would cut the path short and select another file.
+touch "${FILES}/a"
+call ShowItems "file://${FILES}/a#b.png"
+check "a link with a fragment fails" "${RC}" "1"
+check "Explorer is not started for it" "${#ARGV}" "0"
+call ShowItems "file:notes.txt"
+check "a relative file link fails" "${RC}" "1"
+check "Explorer is not started for a relative link" "${#ARGV}" "0"
+
+# Interop down: with its binfmt entry gone, a Windows exe is a file the kernel cannot
+# run. Not "MZ": on a WSL host, sandbox or not, that entry would still run it.
+printf '\0\0\0\0' > "${STUBS}/explorer.exe"
+chmod +x "${STUBS}/explorer.exe"
+call ShowItems "file://${FILES}/notes.txt"
+check "an explorer.exe that cannot run fails" "${RC}" "1"
+contains "the error points at WSL interop" "${OUT}" "explorer.exe is unreachable (WSL interop down?"
+write_explorer
+
+# Interop stuck: a call that never returns may not block the service for good.
+cat > "${STUBS}/explorer.exe" <<'STUB'
+#!/usr/bin/env zsh
+sleep 60
+STUB
+chmod +x "${STUBS}/explorer.exe"
+call ShowItems "file://${FILES}/notes.txt"
+check "an explorer.exe that hangs fails" "${RC}" "1"
+contains "the error says it timed out" "${OUT}" "timed out"
+write_explorer
+
 rm -f "${STUBS}/explorer.exe"
 call ShowItems "file://${FILES}/notes.txt"
 check "an unreachable explorer.exe fails" "${RC}" "1"
@@ -138,6 +173,7 @@ check "Explorer is not started for it" "${#ARGV}" "0"
 
 call ShowItems "file://${FILES}/notes.txt"
 check "a path after the refusals is shown" "${(j:|:)ARGV}" "/select,|WIN:${FILES}/notes.txt|--"
+check "by the instance that answered the first call" "$(owner)" "${FIRST_OWNER}"
 
 OUT="$(timeout 20 python3 "${SERVICE}" 2>&1)"
 check "a second instance exits" "$?" "1"
