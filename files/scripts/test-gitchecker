@@ -897,6 +897,35 @@ GC_OUT="$("${GITCHECKER}" --repos-dir "${FG}" --no-ff --json 2>/dev/null)"; GC_R
 assert_rc 1 "a fork deleted on the server is attention"
 assert_jq '.repos[0].skipped == null and .repos[0].fetch_failed == ["fork"] and ([.repos[0].branches[] | select(.name == "main") | .behind] == [1])' \
   "it is named, and the repo is not skipped: main is still compared with origin"
+# Every row of the repository says so: a linked worktree holding the mirror's branch read "current".
+WM="${TESTROOT}/roots/wtmirror"
+WMW="$(mk_repo "${WM}" main-clone gitlab.com t/wtmirror)"
+git -C "${WMW}" remote add mirror "http://127.0.0.1:9/mirror.git"
+git -C "${WMW}" update-ref refs/remotes/mirror/main HEAD
+git -C "${WMW}" branch -q --track m mirror/main
+git -C "${WMW}" worktree add -q "${WM}/wt-m" m
+GC_OUT="$("${GITCHECKER}" --repos-dir "${WM}" --no-ff --json 2>/dev/null)"; GC_RC=$?
+assert_jq '[.repos[] | select(.rel == "wt-m") | {state, fetch_failed}] == [{state: "attention", fetch_failed: ["mirror"]}]' \
+  "a worktree holding a branch of the failed remote is attention and names it"
+# A tracked remote that never answers costs one timeout, not two and a pause, and the row says it timed out.
+# A timeout(1) wrapper shortens the run's 30 s to 2.
+HM="${TESTROOT}/roots/hungmirror"
+HW="$(mk_repo "${HM}" hung gitlab.com t/hung)"
+git -C "${HW}" config protocol.ext.allow always
+git -C "${HW}" remote add mirror 'ext::sleep 30'
+git -C "${HW}" update-ref refs/remotes/mirror/main HEAD
+git -C "${HW}" branch -q --track m mirror/main
+print -rl -- '#!/usr/bin/env zsh' "exec ${(q)$(command -v timeout)} -k 1 2 \"\${@[4,-1]}\"" > "${STUB_DIR}/timeout"
+chmod +x "${STUB_DIR}/timeout"
+zmodload zsh/datetime
+HM_START=${EPOCHREALTIME}
+run_gc --repos-dir "${HM}" --no-ff
+HM_SECONDS=$(( EPOCHREALTIME - HM_START ))
+rm -f "${STUB_DIR}/timeout"
+assert_rc 1 "a tracked remote that never answers is attention"
+HM_ROW="$(print -r -- "${GC_OUT}" | grep '^    hung ')"
+pass_if "the row says it timed out" [ "${${(s:  :)HM_ROW}[-1]}" = "fetch failed: mirror (timed out)" ]
+pass_if "after one 2 s timeout, not two and a pause" [ "${HM_SECONDS%.*}" -lt 5 ]
 
 # A status git cannot produce is no clean tree: swallowed, it read as no changes and "current".
 SF="${TESTROOT}/roots/statusfail"
@@ -990,21 +1019,20 @@ assert_count "    tagged " 1 "a repo under two roots is one row"
 run_gc --no-ff --repo "${AW}" --repo "${AW}"
 assert_has "Scanned 1 repos" "a repo named twice is scanned once"
 
-# An abort stops the workers still running, whatever their order, and what they run. The run blocked in
-# `wait` on the oldest worker, or on all of them, while the abort was recorded, and a killed worker's
-# glab, git or ssh ran on. The slow repo starts first, with the default --max-jobs.
+# An abort returns without waiting for the workers still running, whatever their order: the run blocked in
+# `wait` on the oldest worker, or on all of them, while the abort was recorded. The slow repo starts first,
+# with the default --max-jobs.
 AK="${TESTROOT}/roots/abortkill"
 mk_repo "${AK}" a-slow gitlab.com t/a-slow >/dev/null
 ak="$(mk_repo "${AK}" b-dead gitlab.com t/b-dead)"
 git -C "${ak}" config --unset-all "url.${TESTROOT}/bare/t/b-dead.git.insteadOf"
 git -C "${ak}" config "url.http://127.0.0.1:9/t/b-dead.git.insteadOf" "git@gitlab.com:t/b-dead.git"
 SLOW_DONE="${TESTROOT}/slow-done"
-SLOW_PID="${TESTROOT}/slow-pid"
 cat > "${STUB_DIR}/glab" <<STUB
 #!/usr/bin/env zsh
 [[ "\$1" == auth ]] && exit 0
 [[ "\$1" == api ]] && { print -r -- '{}'; exit 0 }
-[[ "\$*" == *t/a-slow* ]] && { print -r -- \$\$ > ${(q)SLOW_PID}; sleep 10; : > ${(q)SLOW_DONE} }
+[[ "\$*" == *t/a-slow* ]] && { sleep 10; : > ${(q)SLOW_DONE} }
 print -r -- '[]'
 exit 0
 STUB
@@ -1012,22 +1040,33 @@ chmod +x "${STUB_DIR}/glab"
 run_gc --repos-dir "${AK}" --no-ff
 assert_rc 2 "an unreachable remote next to a slow one aborts"
 pass_if "without waiting for the slow worker" [ ! -e "${SLOW_DONE}" ]
-slow_alive() { [ -s "${SLOW_PID}" ] && kill -0 "$(<"${SLOW_PID}")" 2>/dev/null }
-slow_stopped() { [ -s "${SLOW_PID}" ] && ! slow_alive }
-for i in {1..20}; do slow_alive || break; sleep 0.1; done
-pass_if "and stops the glab that worker was running" slow_stopped
-# Killed while its glab runs: the failing repo first, the window full. The worker went, its glab ran on.
-AO="${TESTROOT}/roots/abortorphan"
-ao="$(mk_repo "${AO}" a-dead gitlab.com t/o-dead)"
-git -C "${ao}" config --unset-all "url.${TESTROOT}/bare/t/o-dead.git.insteadOf"
-git -C "${ao}" config "url.http://127.0.0.1:9/t/o-dead.git.insteadOf" "git@gitlab.com:t/o-dead.git"
-mk_repo "${AO}" b-slow gitlab.com t/a-slow-too >/dev/null
-rm -f "${SLOW_PID}"
-run_gc --repos-dir "${AO}" --max-jobs 2 --no-ff
-assert_rc 2 "the failing repo first, two at a time: the run aborts"
-for i in {1..20}; do slow_alive || break; sleep 0.1; done
-pass_if "and the slow worker's glab does not outlive it" slow_stopped
 write_stub glab 0 /dev/null
+
+# What a worker started finishes: an abort during another repo's fast-forward, killing `git merge --ff-only`
+# mid-checkout (or SIGPIPE once its worker stopped reading), left HEAD unmoved under a half-written tree. A
+# smudge filter makes the checkout of a clean main six files behind take about six seconds.
+FK="${TESTROOT}/roots/abortff"
+FKW="$(mk_repo "${FK}" a-ff gitlab.com t/a-ff)"
+for i in 1 2 3 4 5 6; do print -r -- "base ${i}" > "${FKW}/f${i}.txt"; done
+print -r -- "*.txt filter=slow" > "${FKW}/.gitattributes"
+git -C "${FKW}" add -A && git -C "${FKW}" commit -qm base && git -C "${FKW}" push -q origin main
+FKCLONE="${TESTROOT}/clone-a-ff"
+git clone -q "${TESTROOT}/bare/t/a-ff.git" "${FKCLONE}"
+for i in 1 2 3 4 5 6; do print -r -- "upstream ${i}" > "${FKCLONE}/f${i}.txt"; done
+git -C "${FKCLONE}" add -A && git -C "${FKCLONE}" commit -qm up && git -C "${FKCLONE}" push -q origin main
+git -C "${FKW}" config filter.slow.smudge 'sleep 1; cat'
+git -C "${FKW}" config filter.slow.clean cat
+fk="$(mk_repo "${FK}" b-dead gitlab.com t/ff-dead)"
+git -C "${fk}" config --unset-all "url.${TESTROOT}/bare/t/ff-dead.git.insteadOf"
+git -C "${fk}" config "url.http://127.0.0.1:9/t/ff-dead.git.insteadOf" "git@gitlab.com:t/ff-dead.git"
+FK_UP="$(git -C "${FKCLONE}" rev-parse HEAD)"
+run_gc --repos-dir "${FK}"
+assert_rc 2 "an abort during another repo's fast-forward"
+# The checkout goes on after the run returns: wait for it, with a deadline.
+ff_settled() { [[ ! -e "${FKW}/.git/index.lock" && "$(git -C "${FKW}" rev-parse HEAD)" == "${FK_UP}" ]] }
+for i in {1..150}; do ff_settled && break; sleep 0.2; done
+pass_if "lets it finish: HEAD is at upstream" [ "$(git -C "${FKW}" rev-parse HEAD)" = "${FK_UP}" ]
+pass_if "and the tree is clean" [ -z "$(git -C "${FKW}" status --porcelain=v1)" ]
 
 # Workers failing together (a network drop fails them all) leave one abort record, whole: written over each
 # other, it named one repo with another's error, or with none.

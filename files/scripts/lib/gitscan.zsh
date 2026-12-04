@@ -623,26 +623,28 @@ gitscan_ff_branch() {
   local repo="$1" branch="$2" upstream="$3" head_branch="$4"
   local -i dirty="$5"
   local allow_dirty="$6"
+  local out_file
+  local -i rc=0
   GITSCAN_FF_OUT=""
-
-  if [[ "${branch}" != "${head_branch}" ]]; then
-    # The full name: fetch reads a destination starting with tags/, heads/, remotes/ or refs/ as that ref,
-    # so a branch named tags/v1 was fast-forwarded into the tag v1.
-    if GITSCAN_FF_OUT="$(git -C "${repo}" fetch . "${upstream}:refs/heads/${branch}" 2>&1)"; then
-      return 0
-    fi
-    return 1
-  fi
 
   # Checked out: a dirty tree does not always block a fast-forward, but attempting
   # it silently is how a checker eats someone's edits, so it is opt-in.
-  if (( dirty > 0 )) && [[ "${allow_dirty}" != true ]]; then
+  if [[ "${branch}" == "${head_branch}" ]] && (( dirty > 0 )) && [[ "${allow_dirty}" != true ]]; then
     GITSCAN_FF_OUT="working tree dirty (--ff-dirty, or answer yes, to try anyway)"
     return 1
   fi
 
-  if GITSCAN_FF_OUT="$(git -C "${repo}" merge --ff-only "${upstream}" 2>&1)"; then
-    return 0
+  # git writes into a file, never a pipe: a caller stopped mid-way (an aborted sweep) left a pipe no one read,
+  # and SIGPIPE killed a checkout half-written, HEAD unmoved.
+  out_file="$(mktemp)" || { GITSCAN_FF_OUT="mktemp failed"; return 1 }
+  if [[ "${branch}" != "${head_branch}" ]]; then
+    # The full name: fetch reads a destination starting with tags/, heads/, remotes/ or refs/ as that ref,
+    # so a branch named tags/v1 was fast-forwarded into the tag v1.
+    git -C "${repo}" fetch . "${upstream}:refs/heads/${branch}" > "${out_file}" 2>&1 || rc=$?
+  else
+    git -C "${repo}" merge --ff-only "${upstream}" > "${out_file}" 2>&1 || rc=$?
   fi
-  return 1
+  GITSCAN_FF_OUT="$(<"${out_file}")"
+  rm -f "${out_file}"
+  (( rc == 0 ))
 }

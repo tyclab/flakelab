@@ -11,8 +11,9 @@ set -uo pipefail
 # forge project) is fetched, queried and reported once, on the main clone's row.
 # Only STRICTLY BEHIND branches fast-forward (not checked out: `git fetch . <up>:<branch>`); a dirty tree asks first
 # (--ff-dirty), --no-ff only reports. Never stashes, rebases or checks out.
-# Any network failure aborts the run rather than print a stale "current"; no origin, an unknown forge or a project
-# the forge says is gone is a skip.
+# A failure to fetch origin or to ask the forge aborts the run rather than print a stale "current"; another remote a
+# branch tracks that cannot be fetched is attention on the row. No origin, an unknown forge or a project the forge
+# says is gone is a skip.
 # --json prints one document on stdout, abort included; --repo narrows the sweep to named repos.
 #
 # Usage:
@@ -66,10 +67,12 @@ It changes one thing: a branch strictly behind its upstream is fast-forwarded
 `gitcleaner` is the half that removes what this one reports; `clone-repos` is
 the half that updates it.
 
-Every run fetches and queries the forge, and a network or forge failure aborts
-the run rather than printing a stale "current"; a repo with no origin, on an
-unknown forge, or whose project the forge says is gone is skipped and needs
-attention. Needs git, jq and an authenticated glab — plus
+Every run fetches and queries the forge, and a failure to fetch origin or to
+ask the forge aborts the run rather than printing a stale "current"; another
+remote a branch tracks that cannot be fetched is named on the row and needs
+attention. A repo with no origin, on an unknown forge, or whose project the
+forge says is gone is skipped and needs attention. Needs git, jq and an
+authenticated glab — plus
 gh when a scanned repo has a github.com remote.
 
 Options:
@@ -419,9 +422,9 @@ check_checkout() {
     marks+=("${C_YELLOW}${#leftover_rows[@]} left on server${C_RESET}")
     attention=1
   fi
-  # Its branches were compared with what an earlier fetch left.
-  if (( shared && ${#fetch_failed[@]} > 0 )); then
-    marks+=("${C_RED}fetch failed: ${(j:, :)fetch_failed}${C_RESET}")
+  # Its branches were compared with what an earlier fetch left. Every row: a worktree may hold one of them.
+  if (( ${#fetch_failed[@]} > 0 )); then
+    marks+=("${C_RED}fetch failed: ${(j:, :)fetch_marks}${C_RESET}")
     attention=1
   fi
 
@@ -443,6 +446,9 @@ check_checkout() {
   for row in "${branch_rows[@]}"; do
     print -r -- "BR	${row}" >> "${rec}"
   done
+  for row in "${fetch_failed[@]}"; do
+    emit "${rec}" FETCH_FAILED "${row}"
+  done
   if (( shared )); then
     [[ -z "${skip_reason}" ]] && emit "${rec}" PROJECT "${forge_line}"
     for row in "${forge_rows[@]}"; do
@@ -450,9 +456,6 @@ check_checkout() {
     done
     for row in "${leftover_rows[@]}"; do
       print -r -- "REMOTE	${row}" >> "${rec}"
-    done
-    for row in "${fetch_failed[@]}"; do
-      emit "${rec}" FETCH_FAILED "${row}"
     done
   fi
   if (( attention )); then
@@ -543,13 +546,20 @@ check_repository() {
     fi
   fi
   # Every other remote a local branch tracks, one at a time. One that fails (a mirror behind a VPN, a deleted
-  # fork) says nothing about origin or the sweep: it is named on the row, as attention.
-  local -a known=("${(@f)$(git -C "${repo}" remote 2>/dev/null)}") fetch_failed=()
+  # fork) says nothing about origin or the sweep: it is named on every row of the repository, as attention.
+  # One attempt, not gitnet_retry's two: a mirror that never answers cost two timeouts on every sweep.
+  local -a known=("${(@f)$(git -C "${repo}" remote 2>/dev/null)}") fetch_failed=() fetch_marks=()
   local r
+  local -i frc
   if [[ -z "${skip_reason}" ]]; then
     for r in ${(u)${(@f)"$(git -C "${repo}" for-each-ref --format='%(upstream:remotename)' refs/heads/ 2>/dev/null)"}}; do
       [[ "${r}" != origin ]] && (( ${known[(Ie)${r}]} )) || continue
-      gitnet_retry git -C "${repo}" fetch --prune "${r}" || fetch_failed+=("${r}")
+      frc=0
+      "${GITNET_TIMEOUT_CMD[@]}" git -C "${repo}" fetch --prune "${r}" >/dev/null 2>&1 || frc=$?
+      (( frc == 0 )) && continue
+      fetch_failed+=("${r}")
+      fetch_marks+=("${r}")
+      (( frc == 124 || frc == 137 )) && fetch_marks[-1]+=" (timed out)"
     done
   fi
 
@@ -629,21 +639,9 @@ check_abort() {
   [[ -e "${ABORT_FILE}" ]] || return 0
   local repo reason detail
   { read -r repo; read -r reason; read -r detail } < "${ABORT_FILE}"
-  # The workers and every process under them, found through /proc: a killed worker's git, glab or ssh ran on,
-  # and `timeout` puts each in a process group of its own.
-  local -A kids=()
-  local -a tree=("${job_pids[@]}")
-  local stat line parent
-  local -i i
-  for stat in /proc/<->/stat(N); do
-    { read -r line < "${stat}" } 2>/dev/null || continue
-    parent="${${(s: :)${line##*) }}[2]}"
-    kids[${parent}]+=" ${${stat%/stat}#/proc/}"
-  done
-  for (( i = 1; i <= ${#tree}; i++ )); do
-    tree+=(${=kids[${tree[i]}]-})
-  done
-  (( ${#tree} )) && kill "${tree[@]}" 2>/dev/null
+  # This run's workers only. What one started (a fetch, a glab call, a fast-forward's checkout) finishes on its
+  # own: killed half-way, a checkout left HEAD unmoved under a half-written tree.
+  (( ${#job_pids} )) && kill "${job_pids[@]}" 2>/dev/null
   wait 2>/dev/null
   print -r -u2 -- ""
   print -r -u2 -- "gitchecker: ${reason} — aborting"
@@ -668,12 +666,14 @@ busy() {
   check_abort
   (( ${#job_pids[@]} >= $1 ))
 }
+# zselect waits a tenth of a second without forking a sleep.
+zmodload zsh/zselect
 for key in "${REPO_KEYS[@]}"; do
-  while busy "${MAX_JOBS}"; do sleep 0.1; done
+  while busy "${MAX_JOBS}"; do zselect -t 10; done
   check_repository "${key}" ${=REPO_MEMBERS[$key]} &
   job_pids+=($!)
 done
-while busy 1; do sleep 0.1; done
+while busy 1; do zselect -t 10; done
 wait
 check_abort
 
