@@ -116,6 +116,9 @@ def main():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 # Do not rename around Windows' lock on a running executable.
                 path.write_bytes(data)
+                if path.name == 'herdr-app.exe':
+                    # Executable for the distro too: agents there run its control commands.
+                    path.chmod(0o755)
                 if path in files:
                     progress['files'][str(path)] = hashes[str(path)]
                 else:
