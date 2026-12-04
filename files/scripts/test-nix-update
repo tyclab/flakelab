@@ -1283,7 +1283,8 @@ check    "an unknown flag exits 2"          "${RC}" "2"
 cat > "${SHIM}/flakelab" <<'STUB'
 #!/usr/bin/env zsh
 print -r -- "$*" >> "${TRAY_LOG}"
-[[ -n "${TRAY_FAILS:-}" ]] && { print -ru2 -- "flakelab-stub: tray: powershell.exe not found"; exit 1 }
+[[ "$1" == tray && -n "${TRAY_FAILS:-}" ]] && { print -ru2 -- "flakelab-stub: tray: powershell.exe not found"; exit 1 }
+[[ "$1" == herdr-windows && -n "${HERDR_FAILS:-}" ]] && exit 1
 exit 0
 STUB
 chmod +x "${SHIM}/flakelab"
@@ -1295,6 +1296,7 @@ print -r -- "the wsl target syncs the Windows tray after the switch"
 FLAKELAB_TARGET=wsl run_update "${d}"
 check    "it switches"                 "${RC}" "0"
 check    "and runs flakelab tray sync" "$(grep -cx 'tray sync' "${TRAY_LOG}")" "1"
+check    "then syncs the Windows frontend" "$(grep -cx 'herdr-windows' "${TRAY_LOG}")" "1"
 
 print -r -- "a tray that cannot be synced warns and the update still succeeds"
 : > "${TRAY_LOG}"
@@ -1302,6 +1304,10 @@ FLAKELAB_TARGET=wsl TRAY_FAILS=1 run_update "${d}"
 check    "it exits 0"                  "${RC}" "0"
 contains "with the stub's error first"  "${OUT}" "powershell.exe not found"
 contains "and a retry hint"             "${OUT}" "the Windows tray was not synced"
+check    "a tray failure does not skip Herdr" "$(grep -cx 'herdr-windows' "${TRAY_LOG}")" "1"
+FLAKELAB_TARGET=wsl HERDR_FAILS=1 run_update "${d}"
+check    "a Herdr failure does not fail the update" "${RC}" "0"
+contains "the Herdr failure warns" "${OUT}" "the Windows Herdr frontend was not synced"
 
 print -r -- "another target, and checkout mode, leave the tray alone"
 : > "${TRAY_LOG}"

@@ -60,6 +60,8 @@ connect|connect an account over stdio|!@=Account
 import-codex|import existing Codex grants'
 actions[tray]='status|check the installed Windows tray
 sync|install or update the Windows tray|--dry-run'
+actions[herdr-windows]='--dry-run|check the Windows Herdr frontend
+|sync the Windows Herdr frontend'
 actions[provision]='status|show provisioning status|--repo=/Flakelab_checkout --=PowerShell_argument
 generate|generate an overlay|--repo=/Flakelab_checkout --=PowerShell_argument
 init|initialize the overlay|--repo=/Flakelab_checkout --=PowerShell_argument
