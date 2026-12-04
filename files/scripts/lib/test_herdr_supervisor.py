@@ -1,5 +1,6 @@
 """Failed native launches retain the terminal and require an explicit retry."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import herdr_launch_hold as admission
 import herdr_supervisor as supervisor
 from herdr_core import Refusal
 from herdr_sessions import Store
+from test_herdr_launch_hold import stamp
 
 SID = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
@@ -98,19 +100,32 @@ class Supervisor(unittest.TestCase):
         core = patch.object(supervisor, "Core", CoreFixture)
         core.start()
         self.addCleanup(core.stop)
+        self.holders = []
+        self.addCleanup(self.stop_holders)
 
     def spawn(self, failure="exit"):
         child = subprocess.Popen([sys.executable, "-u", __file__, "--fixture", str(self.store.path), failure],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.holders.append(child)
+        self.wait_hold(child)
+        return child
 
-        def cleanup():
+    def stop_holders(self):
+        while self.holders:
+            child = self.holders.pop()
             if child.poll() is None:
                 child.terminate()
             child.communicate(timeout=5)
 
-        self.addCleanup(cleanup)
-        self.wait_hold(child)
-        return child
+    @contextmanager
+    def subtest(self, **params):
+        # A failed subtest's holder keeps its lease; stop it before the next
+        # subtest, or that one fails too, with "already has a running launcher".
+        with self.subTest(**params):
+            try:
+                yield
+            finally:
+                self.stop_holders()
 
     def wait_hold(self, child):
         data = b""
@@ -128,7 +143,7 @@ class Supervisor(unittest.TestCase):
 
     def test_failed_launch_stays_live_with_lease_until_single_explicit_resume(self):
         for tool, failure in (("claude", "exit"), ("codex", "prepare")):
-            with self.subTest(tool=tool):
+            with self.subtest(tool=tool):
                 self.store.update("held", tool=tool, open=True, phase="created")
                 with self.store.edit() as rows:
                     for field in ("restore_hold", "hold_release", "launch_error"):
@@ -143,10 +158,10 @@ class Supervisor(unittest.TestCase):
                 with self.assertRaises(Refusal), self.store.lease("held"):
                     pass
                 # A signal without the instance-bound release is not permission.
-                before = self.store.path.stat().st_mtime_ns
+                before = stamp(self.store.path)
                 os.kill(child.pid, signal.SIGUSR1)
                 deadline = time.monotonic() + 5
-                while self.store.path.stat().st_mtime_ns == before:
+                while stamp(self.store.path) == before:
                     if time.monotonic() >= deadline:
                         self.fail("Holder did not inspect an unrequested signal")
                     time.sleep(0.01)
@@ -182,7 +197,7 @@ class Supervisor(unittest.TestCase):
 
     def test_new_holder_never_inherits_a_failed_holders_release(self):
         for phase in ("held", "release_requested", "restoring", "launch_failed"):
-            with self.subTest(phase=phase):
+            with self.subtest(phase=phase):
                 old = {"kind": "launch_failure", "session": SID, "tool": "claude", "reason": "Previous start failed",
                        "command": admission.command(SID), "nonce": "0" * 64, "pid": 1, "start": "old", "exe": "/old"}
                 self.store.update("held", open=True, phase=phase, restore_hold=old, attempts=[],
