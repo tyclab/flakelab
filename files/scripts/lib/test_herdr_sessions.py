@@ -979,6 +979,24 @@ class Sessions(unittest.TestCase):
             legacy.assert_not_called()
         self.assertFalse(self.core.calls)
 
+    def test_close_force_and_archive_of_tmux_lanes_reach_tmux_and_herdr_records_stay_refused(self):
+        # A lane the box started in tmux before the switch keeps its tmux close flags.
+        for argv in (["--close", "--force", "@102"], ["--close", "@102", "--archive"],
+                     ["--close", "--force", "--archive", "@102", "@103"]):
+            with self.subTest(argv=argv), patch.object(hs, "Store", return_value=self.store), \
+                    patch.object(hs, "legacy", return_value=SimpleNamespace(returncode=2)) as legacy:
+                self.assertEqual(hs.dispatch(argv), 2)
+                legacy.assert_called_once_with(argv, self.store)
+        # A target that names a saved Herdr record by any of its names refuses the whole close.
+        for argv in (["--close", "--force", "@102", SID], ["--close", "--archive", "worker"],
+                     ["--close", "--force", "record-1"], ["--close", "--archive", "t2"]):
+            with self.subTest(argv=argv), patch.object(hs, "Store", return_value=self.store), \
+                    patch.object(hs, "legacy") as legacy, self.assertRaisesRegex(hs.Refusal, "not supported"):
+                hs.dispatch(argv)
+            legacy.assert_not_called()
+        self.assertFalse(self.core.calls)
+        self.assertTrue(self.store.find("record-1")["open"])
+
     def test_here_uses_existing_native_herdr_parent_when_clean_environment_has_no_agent_id(self):
         lead = self.store.update(self.row["key"], terminal="t1", parent=None, parent_key=None, name="lead")
         self.core.others["t1"] = {"address": "t1", "state": "live", "title": SID, "parent": None,
