@@ -74,9 +74,9 @@ chmod +x "${MENUDISPATCH}/flakelab-menu"
 typeset -a ORDER=(
   update update-all doctor backup sessions notify web mcp clone provision overlay-gen build-distro
   test-provision distro-name tray clone-repos activate-hooks stale-repos
-  glab-projects tycsnap
+  glab-projects
 )
-typeset -a WSL_ONLY=( provision build-distro test-provision distro-name tray tycsnap )
+typeset -a WSL_ONLY=( provision build-distro test-provision distro-name tray )
 
 # run_router <target|""> <args...> — sets OUT and RC; an empty target leaves the env
 # var genuinely unset, which is what checkout mode looks like.
@@ -111,7 +111,7 @@ check "menu entries cover every public router command" "$listed" "$(printf '%s\n
 
 print -r -- "no FLAKELAB_TARGET (checkout mode): every verb available"
 run_router "" --help
-check "--help lists all 20 commands" "$(count_listed)" "20"
+check "--help lists all 19 commands" "$(count_listed)" "19"
 check "--help exits 0" "${RC}" "0"
 
 run_router "" mcp
@@ -230,45 +230,6 @@ contains "spaces and shell syntax stay together as one literal value" "${OUT}" '
 contains "a notification title beginning with a tilde is literal" "${OUT}" 'argv-word: [~/literal title]'
 at_tty 'ses\r--wait\rfixture-id\r--timeout\r0\r\r' "${MENUENV[@]}" zsh "${ROUTER}"
 contains "the native session and timeout are distinct arguments" "${OUT}" "ran:claude-sessions --wait fixture-id --timeout 0"
-at_tty 'tycsnap\rrestore\r' "${MENUENV[@]}" zsh "${ROUTER}"
-contains "tycsnap uses the regular sessions wrapper and the pane restore operation" "${OUT}" "ran:claude-sessions --restore-tab"
-at_tty 'tycsnap\rset\r~/a title; literal\r' "${MENUENV[@]}" zsh "${ROUTER}"
-contains "naming a terminal pane goes through the sessions command" "${OUT}" 'ran:claude-sessions --restore-tab --name ~/a title; literal'
-contains "the chosen title remains one literal argument" "${OUT}" 'argv-word: [~/a title; literal]'
-at_tty 'tycsnap\rclear\r' "${MENUENV[@]}" zsh "${ROUTER}"
-contains "clearing the title supplies the name flag" "${OUT}" "ran:claude-sessions --restore-tab --name"
-contains "clearing passes the explicit empty title" "${OUT}" 'argv-word: []'
-run_router wsl tycsnap --name
-check "naming a pane needs a title argument" "${RC}" "2"
-
-# An installed profile puts only the router on PATH. Its session helper lives
-# in the private dispatch directory. Exercise the interactive shell hook at
-# that boundary, including the first prompt of a natively restored pane.
-public="${BASE}/public-bin"
-private="${BASE}/private-dispatch"
-mkdir -p "$public" "$private"
-ln -s "${commands[zsh]}" "$public/zsh"
-ln -s "${commands[jq]}" "$public/jq"
-ln -s "$ROUTER" "$public/flakelab"
-cat > "$private/claude-sessions" <<'STUB'
-#!/usr/bin/env zsh
-print -r -- "$*" >> "$HOOK_LOG"
-case "$*" in
-  '--tab-state enter') print -r -- '{"action":"restore","cwd":"/","name":"my pane"}' ;;
-  '--tab-state update '*) print -r -- 'my pane' ;;
-esac
-STUB
-chmod +x "$private/claude-sessions"
-hooklog="${BASE}/hook-operations"
-at_tty '' env -u TMUX -u SSH_CONNECTION -u FLAKELAB_TYCSNAP_ACTIVE \
-  PATH="$public" HOOK_LOG="$hooklog" FLAKELAB_TARGET=wsl FLAKELAB_DISPATCH_DIR="$private" \
-  WSL_DISTRO_NAME=fixture WT_SESSION=11111111-1111-1111-1111-111111111111 \
-  zsh -dfi -c 'source "$1"; _tycsnap_prompt; tycsnap-name "new title"; print -r -- "restored: $PWD|$_tycsnap_name"' \
-  zsh "${SCRIPT_DIR}/lib/tycsnap.zsh"
-contains "a restored shell sets its directory and title using the public router" "$OUT" 'restored: /|my pane'
-for op in '--tab-state enter' '--restore-tab' '--tab-state update /' '--restore-tab --name new title' '--tab-state exit'; do
-  contains "the shell reaches $op through private dispatch" "$(cat "$hooklog")" "$op"
-done
 at_tty 'mcp\rlogin\rAccount\rpersonal\r--fresh\rUndo\r\r' "${MENUENV[@]}" zsh "${ROUTER}"
 contains "undo keeps the previous argument and removes the selected flag" "${OUT}" "ran:flakelab-mcp login personal"
 excludes "a removed flag is absent from dispatch" "${OUT}" "ran:flakelab-mcp login personal --fresh"
