@@ -167,6 +167,10 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except PermissionError as error:
+        # Windows locks the executable of a running app.
+        print(f'herdr-windows: {error}. If the Windows app is open, close it, then retry flakelab herdr-windows.', file=sys.stderr)
+        sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        print(f'herdr-windows: {error}. Close the Windows app before updating or removing its executable, then retry flakelab herdr-windows.', file=sys.stderr)
+        print(f'herdr-windows: {type(error).__name__}: {error}', file=sys.stderr)
         sys.exit(1)

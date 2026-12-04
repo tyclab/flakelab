@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Added
 
+- `installHerdrWindowsApp` (default `false`, wsl): `flakelab update` installs the pinned Herdr Windows app in WSL mode (`flakelab herdr-windows`), a Start menu entry "Herdr Windows (flakelab)", and mirrors the store-linked layouts, mods and themes of `~/.config/herdr-app` into the Windows app home. Nothing else goes on Windows; the app runs the distro's core, terminals and mod commands. It records what it owns and removes only unchanged owned files when turned off; `--dry-run` and `flakelab doctor` report drift. The app does not update itself.
+- On wsl, a Ctrl+click on a file path in Claude Code selects the file in Windows Explorer (`wsl-file-manager`, the session bus's `org.freedesktop.FileManager1`).
+- tmux passes hyperlinks and synchronized output to Windows Terminal and reports pane focus to agent TUIs.
+
 - Interactive Codex starts and resumes accept `-c model_context_window=N` on the local shared server. A resume waits for the selected conversation to unload before applying its new window.
 - Optional `sessionsBackend = "herdr"` runs Claude and Codex leads and workers in Herdr's built-in agent tree, with native messages, state, compact and close controls. Recovery retains conversation IDs, current model/effort and parent relationships without replaying briefs; Codex goals/queued input and failed launches stay visible until explicitly resumed. Codex keeps its shared app-server, and Claude keeps the normal tycswap launcher. Existing tmux lanes require an explicit import and client handoff.
 - Bare `claude` at an interactive zsh prompt offers Mythos, Fable and Opus. Enter keeps the configured model. A queued `tycswap start --next mythos` takes precedence.
@@ -158,6 +162,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Fixed
 
+- Herdr backend: a conversation whose Herdr record is closed and that runs in tmux is listed, autosaved, reopened and force-closed again; `--recent` no longer offers a second resume of one running in Herdr; every `--json` row names its host; a lead whose Agents tab cannot be added is still reported, so a retry starts no second lane.
 - `flakelab backup` no longer leaves its `flakelab-backup.*` work directory in `/tmp` when a TERM, HUP or INT stops it while a function waits on a command outside any condition, as a state sync past its start timeout is stopped. Under `set -e`, zsh's `exit` from the signal trap skipped the EXIT trap there; each signal trap now removes the directory itself.
 - `gitcleaner --worktree` and `--unpark` name the gitignored files a worktree removal deletes. `git worktree remove` takes ignored files without asking and a clean status never shows them, so a selected or parked checkout's `.env` or local build went without a word in the plan or the run. Each worktree row now lists them under `ignored` (`--json`, a wholly ignored directory as one entry) and in the text plan, the question and the removal line; a checkout whose ignored files cannot be listed is not removed.
 - On wsl the clock follows the Windows time zone instead of reading UTC. WSL links `/etc/localtime` to `/usr/share/zoneinfo/<zone>` when the distro starts and when Windows reports a time zone change, and NixOS keeps the zones under `/etc/zoneinfo`, so the link was never made and every program, calendars included, showed UTC. Activation now links `/usr/share/zoneinfo` to `/etc/zoneinfo`; the zone applies from the next start of the distro, and programs read it when they start. A `time.timeZone` the overlay sets wins: WSL's `useWindowsTimezone` is then off and the link is removed.

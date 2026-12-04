@@ -1080,6 +1080,19 @@ in
         (self.nixosConfigurations.default.extendModules {
           modules = [ { flakelab.installHerdrApp = true; } ];
         }).config;
+      # The Windows app alone (no WSLg app) still gets flakelab's Claude and Codex starts.
+      herdrWindowsOn =
+        (self.nixosConfigurations.default.extendModules {
+          modules = [
+            {
+              flakelab = {
+                sessionsBackend = "herdr";
+                installHerdrCore = true;
+                installHerdrWindowsApp = true;
+              };
+            }
+          ];
+        }).config;
       webOn =
         system: bind:
         (system.extendModules {
@@ -1196,6 +1209,8 @@ in
     assert nixpkgs.lib.hasPrefix "${pkgs.coreutils}/bin/rm -f /usr/share/applications/herdr-app.desktop"
       wsl.system.activationScripts.flakelab-herdr-launcher.text;
     assert !(vm.system.activationScripts ? flakelab-herdr-launcher);
+    assert nixpkgs.lib.hasInfix ''"--here","claude"''
+      herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
     # WSL links /etc/localtime to /usr/share/zoneinfo/<Windows zone>, which NixOS
     # keeps under /etc/zoneinfo; a time.timeZone the overlay sets wins.
     assert wsl.time.timeZone == null;

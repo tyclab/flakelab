@@ -849,7 +849,7 @@ def dispatch(argv):
         return main(argv)
     if flag == "--close" and any(argument.startswith("-") for argument in argv[1:]):
         # Lanes the box started in tmux keep tmux's close flags; a Herdr record stays exact-only.
-        saved = {row.get(field) for row in store.read()["sessions"].values()
+        saved = {row.get(field) for row in store.read()["sessions"].values() if row["open"]
                  for field in ("key", "session", "terminal", "name")}
         if any(argument in saved for argument in argv[1:] if not argument.startswith("-")):
             raise Refusal("Herdr close accepts exact targets only; --force and --archive are not supported. No session was changed.")

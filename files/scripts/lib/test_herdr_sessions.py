@@ -997,6 +997,15 @@ class Sessions(unittest.TestCase):
         self.assertFalse(self.core.calls)
         self.assertTrue(self.store.find("record-1")["open"])
 
+    def test_close_flags_reach_tmux_for_a_conversation_whose_herdr_record_is_closed(self):
+        # It may run in tmux now (legacy() lists it there); only an open record keeps it in Herdr.
+        self.store.update(self.row["key"], open=False, phase="closed")
+        argv = ["--close", "--force", SID]
+        with patch.object(hs, "Store", return_value=self.store), \
+                patch.object(hs, "legacy", return_value=SimpleNamespace(returncode=0)) as legacy:
+            self.assertEqual(hs.dispatch(argv), 0)
+        legacy.assert_called_once_with(argv, self.store)
+
     def test_here_uses_existing_native_herdr_parent_when_clean_environment_has_no_agent_id(self):
         lead = self.store.update(self.row["key"], terminal="t1", parent=None, parent_key=None, name="lead")
         self.core.others["t1"] = {"address": "t1", "state": "live", "title": SID, "parent": None,

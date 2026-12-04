@@ -328,6 +328,7 @@
           dontBuild = true;
           dontFixup = true;
           # The adjacent SVG enables upstream self-update; the exe has its own icon.
+          # A bump changes version and hash; checks.herdr-windows verifies the fetch.
           installPhase = ''
             mkdir -p "$out"
             install -m644 herdr-app.exe LICENSE THIRD-PARTY-NOTICES "$out/"
@@ -575,7 +576,6 @@
 
         # `nix run .#herdr-app`: the desktop app `installHerdrApp` puts on PATH.
         herdr-app = herdrApp;
-        herdr-windows = herdrWindows;
       };
 
       # The fork-and-edit path; the overlay template below is the recommended one.

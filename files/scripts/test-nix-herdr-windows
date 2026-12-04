@@ -122,6 +122,12 @@ class SyncTests(unittest.TestCase):
         self.assertTrue((self.dest / 'view.json').exists())
         self.run_sync('--dry-run')
 
+    def test_an_unrelated_error_does_not_blame_the_open_app(self):
+        self.write(self.home / '.local/state/flakelab/activation-rendered/herdr-programs.json', ['claude', 'codex'])
+        result = self.run_sync(code=1)
+        self.assertIn('codex', result.stderr)
+        self.assertNotIn('Close the Windows app', result.stderr)
+
     def test_failed_shortcut_still_records_copied_files_for_removal(self):
         self.env['FLAKELAB_POWERSHELL_EXE'] = str(self.root / 'absent-powershell')
         self.run_sync(code=1)
@@ -136,7 +142,8 @@ class SyncTests(unittest.TestCase):
         self.env['FLAKELAB_HERDR_WINDOWS_PACKAGE'] = ''
         self.program.chmod(0o555)
         try:
-            self.run_sync(code=1)
+            result = self.run_sync(code=1)
+            self.assertIn('close it', result.stderr)
             self.assertEqual((self.dest / 'settings.json').read_bytes(), before)
             self.assertTrue((self.dest / 'layouts/work.json').exists())
         finally:

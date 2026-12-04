@@ -77,7 +77,7 @@ let
       ${sessionPython}/bin/python3 ${../../files/scripts}/lib/herdr_sessions.py --reconcile
   '';
   coreSettings = lib.optionalAttrs native { shell = [ "${recovery}" ]; };
-  programRuns = lib.optionalAttrs (native && cfg.installHerdrApp) {
+  programRuns = lib.optionalAttrs (native && (cfg.installHerdrApp || cfg.installHerdrWindowsApp)) {
     claude = [
       "flakelab"
       "sessions"
@@ -104,6 +104,10 @@ in
     {
       assertion = !native || installed;
       message = "flakelab.sessionsBackend = herdr requires installHerdrCore or installHerdrApp.";
+    }
+    {
+      assertion = !cfg.installHerdrWindowsApp || installed;
+      message = "flakelab.installHerdrWindowsApp requires installHerdrCore or installHerdrApp.";
     }
   ];
 
