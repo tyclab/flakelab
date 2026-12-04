@@ -26,9 +26,19 @@ class Refusal(Exception):
     pass
 
 
+def run(argv, **kwargs):
+    # Interop that is down or stuck must not crash or block the service for good.
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, timeout=10, check=False, **kwargs)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refusal(f"{argv[0]} is unreachable (WSL interop down? see 'flakelab doctor'): {error}") from None
+
+
 def windows_path(uri):
     parts = urlsplit(uri)
-    if parts.scheme != "file" or parts.netloc not in ("", "localhost"):
+    # An unencoded # or ? would cut the path short and select another file.
+    if (parts.scheme != "file" or parts.netloc not in ("", "localhost") or parts.query
+            or parts.fragment or not parts.path.startswith("/")):
         raise Refusal(f"not a file link: {uri}")
     path = unquote(parts.path)
     if not os.path.exists(path):
@@ -38,8 +48,7 @@ def windows_path(uri):
         raise Refusal("Explorer cannot select a path with a comma, equals sign, quote or control "
                       f"character: {path}")
     # /bin/wslpath covers the user manager's PATH, which has no /bin.
-    done = subprocess.run([shutil.which("wslpath") or "/bin/wslpath", "-w", path],
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    done = run([shutil.which("wslpath") or "/bin/wslpath", "-w", path], capture_output=True, text=True)
     if done.returncode or not done.stdout.strip():
         raise Refusal(f"wslpath could not convert {path}")
     return done.stdout.rstrip("\n")
@@ -54,8 +63,7 @@ def show(uris):
         raise Refusal(f"{explorer} is unreachable (WSL interop down? see 'flakelab doctor')")
     for path in paths:
         # Two arguments: as one, a path with a space opens Documents. Explorer exits 1 when it worked.
-        subprocess.run([explorer, "/select,", path], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        run([explorer, "/select,", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def main():
