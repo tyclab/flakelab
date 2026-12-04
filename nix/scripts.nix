@@ -398,6 +398,16 @@ rec {
     exec ${zsh} ${s}/xdg-open "$@"
   '';
 
+  # Claude Code asks a file manager on the session bus to show a clicked file path;
+  # the bus starts this one on the first call (nix/targets/wsl.nix). No PATH: the
+  # user manager's has neither /bin nor the Windows directories, and the script
+  # falls back to /bin/wslpath and /mnt/c/Windows/explorer.exe.
+  wsl-file-manager = pkgs.writeTextDir "share/dbus-1/services/org.freedesktop.FileManager1.service" ''
+    [D-BUS Service]
+    Name=org.freedesktop.FileManager1
+    Exec=${pkgs.python3.withPackages (ps: [ ps.jeepney ])}/bin/python3 ${s}/wsl-file-manager
+  '';
+
   # Update THIS distro. The repo to rebuild is repoPath, which a store path cannot
   # derive from $0, and FLAKELAB_FLAKE_ATTR names which box in it to switch into.
   # No pkgs.openssh: the sibling sweep tools leave ssh to $PATH, so pinning one here

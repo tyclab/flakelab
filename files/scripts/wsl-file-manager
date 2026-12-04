@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""org.freedesktop.FileManager1 for WSL: a path an agent TUI wants shown is selected in Explorer.
+
+Claude Code calls ShowItems for a clicked file path. Started by the session bus on the first call.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from urllib.parse import unquote, urlsplit
+
+from jeepney import HeaderFields, MessageType, new_error, new_method_return
+from jeepney.bus_messages import message_bus
+from jeepney.io.blocking import open_dbus_connection
+
+NAME = "org.freedesktop.FileManager1"
+DO_NOT_QUEUE = 4
+PRIMARY_OWNER = 1
+# Explorer splits its command line at a comma or equals sign, quoted or not, and opens another folder.
+UNSAFE = re.compile(r'[,="\x00-\x1f\x7f]')
+
+
+class Refusal(Exception):
+    pass
+
+
+def windows_path(uri):
+    parts = urlsplit(uri)
+    if parts.scheme != "file" or parts.netloc not in ("", "localhost"):
+        raise Refusal(f"not a file link: {uri}")
+    path = unquote(parts.path)
+    if not os.path.exists(path):
+        raise Refusal(f"no such file: {path}")
+    path = os.path.realpath(path)
+    if UNSAFE.search(path):
+        raise Refusal("Explorer cannot select a path with a comma, equals sign, quote or control "
+                      f"character: {path}")
+    # /bin/wslpath covers the user manager's PATH, which has no /bin.
+    done = subprocess.run([shutil.which("wslpath") or "/bin/wslpath", "-w", path],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    if done.returncode or not done.stdout.strip():
+        raise Refusal(f"wslpath could not convert {path}")
+    return done.stdout.rstrip("\n")
+
+
+def show(uris):
+    paths = [windows_path(uri) for uri in uris]
+    # FLAKELAB_EXPLORER is a test seam; the absolute fallback covers a PATH without the Windows directories.
+    explorer = (os.environ.get("FLAKELAB_EXPLORER") or shutil.which("explorer.exe")
+                or "/mnt/c/Windows/explorer.exe")
+    if not os.access(explorer, os.X_OK):
+        raise Refusal(f"{explorer} is unreachable (WSL interop down? see 'flakelab doctor')")
+    for path in paths:
+        # Two arguments: as one, a path with a space opens Documents. Explorer exits 1 when it worked.
+        subprocess.run([explorer, "/select,", path], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def main():
+    bus = open_dbus_connection(bus="SESSION")
+    # One loop for the name reply and the calls: the call that started this service
+    # arrives before that reply, and waiting for the reply alone would drop it.
+    request = next(bus.outgoing_serial)
+    bus.send(message_bus.RequestName(NAME, DO_NOT_QUEUE), serial=request)
+    while True:
+        try:
+            call = bus.receive()
+        except (ConnectionError, EOFError):
+            return 0
+        fields = call.header.fields
+        if fields.get(HeaderFields.reply_serial) == request:
+            if call.header.message_type is MessageType.error or call.body[0] != PRIMARY_OWNER:
+                print(f"wsl-file-manager: {NAME} is already owned", file=sys.stderr)
+                return 1
+            continue
+        if call.header.message_type is not MessageType.method_call:
+            continue
+        member = fields.get(HeaderFields.member)
+        offered = (NAME, "ShowItems", "ass")
+        if (fields.get(HeaderFields.interface), member, fields.get(HeaderFields.signature)) != offered:
+            bus.send(new_error(call, "org.freedesktop.DBus.Error.UnknownMethod", "s",
+                               (f"wsl-file-manager offers ShowItems only, not {member}",)))
+            continue
+        try:
+            show(call.body[0])
+        except Refusal as refusal:
+            print(f"wsl-file-manager: {refusal}", file=sys.stderr)
+            bus.send(new_error(call, "org.freedesktop.DBus.Error.Failed", "s", (str(refusal),)))
+        else:
+            bus.send(new_method_return(call))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
