@@ -64,23 +64,33 @@ gitscan_colors() {
   fi
 }
 
-# gitscan_ssh_mux <workdir> — one connection per host; without it a large sweep
+# gitscan_ssh_mux — one connection per host; without it a large sweep
 # times out during banner exchange. An explicit GIT_SSH_COMMAND wins.
+# The sockets get a short directory of their own in GITSCAN_SSH_DIR, which the caller removes, and ssh's
+# fixed-length %C name: a socket path is capped near 104 bytes, and under a long TMPDIR every ssh fetch
+# failed and the sweep aborted as if the network were down.
+typeset -g GITSCAN_SSH_DIR=""
 gitscan_ssh_mux() {
-  local workdir="$1"
   [[ -n "${GIT_SSH_COMMAND-}" ]] && return 0
-  export GIT_SSH_COMMAND="ssh ${GITNET_SSH_BASE} -o ControlMaster=auto -o ControlPath=${workdir}/ssh-%r@%h:%p -o ControlPersist=60"
+  GITSCAN_SSH_DIR="$(mktemp -d /tmp/gitscan-ssh.XXXXXX)" || return 1
+  export GIT_SSH_COMMAND="ssh ${GITNET_SSH_BASE} -o ControlMaster=auto -o ControlPath=${GITSCAN_SSH_DIR}/%C -o ControlPersist=60"
 }
 
 # gitscan_discover <max-depth> <root>...: repos into GITSCAN_GITDIRS, roots at the same index in GITSCAN_GITDIR_ROOTS.
 # GITSCAN_SKIP_WORKTREES=1 drops worktrees: deleting from one writes the parent's ref store under a live checkout.
+# A depth find cannot take is a usage error: find's complaint went to /dev/null and the sweep read "no repos".
+# A repo under two of the roots (one inside the other) is found once, under the first.
 gitscan_discover() {
   local max_depth="$1"; shift
   local root gd
+  typeset -A seen=()
   typeset -ga GITSCAN_GITDIRS=() GITSCAN_GITDIR_ROOTS=()
+  [[ "${max_depth}" == <1-> ]] || gitscan_die "--max-depth needs a whole number of at least 1, not: ${max_depth}"
   for root in "$@"; do
     while IFS= read -r gd || [[ -n "${gd}" ]]; do
       [[ -z "${gd}" ]] && continue
+      (( ${+seen[${gd}]} )) && continue
+      seen[${gd}]=1
       (( ${GITSCAN_SKIP_WORKTREES:-0} )) && [[ ! -d "${gd}" ]] && continue
       GITSCAN_GITDIRS+=("${gd}")
       GITSCAN_GITDIR_ROOTS+=("${root}")
@@ -167,6 +177,11 @@ gitscan_open_requests() {
   while (( page <= GITSCAN_MAX_PAGES )); do
     if ! gitnet_retry glab mr list --repo "${project}" --output json \
         --per-page 100 --page "${page}"; then
+      # A project with merge requests switched off answers 403, not an empty list: it has none open.
+      if [[ "${GITNET_OUT}" == *" 403 "* ]] && gitscan_requests_off gitlab "${project}"; then
+        GITSCAN_FORGE_JSON="[]"
+        return 0
+      fi
       GITSCAN_FORGE_WHY="glab mr list failed (after retry, ${GITNET_WHY})"
       GITSCAN_FORGE_JSON="${GITNET_OUT}"
       return 1
@@ -193,12 +208,27 @@ gitscan_open_requests() {
   return 0
 }
 
+# gitscan_requests_off <forge> <project>: rc 0 when the project has merge requests switched off, so it has
+# none, open or finished; remembered in GITSCAN_REQUESTS_OFF for the request queries after it. Any other
+# reason the forge refuses the list stays a failure. GitLab only.
+typeset -gA GITSCAN_REQUESTS_OFF=()
+gitscan_requests_off() {
+  local forge="$1" project="$2"
+  (( ${+GITSCAN_REQUESTS_OFF[${forge}:${project}]} )) && return 0
+  [[ "${forge}" == gitlab ]] || return 1
+  gitnet_retry glab api "projects/${project//\//%2F}" || return 1
+  gitscan_jq "${GITNET_OUT}" '.merge_requests_access_level // empty' || return 1
+  [[ "${GITSCAN_JQ_OUT}" == disabled ]] || return 1
+  GITSCAN_REQUESTS_OFF[${forge}:${project}]=1
+}
+
 # gitscan_branch_merged <forge> <project> <branch> <head>: rc 0 this tip merged, 1 none, 2 not asked.
 # A historical merge of the same branch name cannot vouch for new local commits.
 gitscan_branch_merged() {
   local forge="$1" project="$2" branch="$3" head="$4" field=sha n=0
   typeset -g GITSCAN_FORGE_WHY=""
   [[ -n "${head}" ]] || return 1
+  (( ${+GITSCAN_REQUESTS_OFF[${forge}:${project}]} )) && return 1
   if [[ "${forge}" == gitlab ]]; then
     if ! gitnet_retry glab mr list --repo "${project}" --source-branch "${branch}" \
         --merged --output json --per-page 100; then
@@ -362,6 +392,7 @@ gitscan_request_end() {
   local forge="$1" project="$2" branch="$3" tip="$4" filter me
   typeset -g GITSCAN_FORGE_WHY="" GITSCAN_REQUEST_END=""
   [[ -n "${tip}" ]] || return 0
+  (( ${+GITSCAN_REQUESTS_OFF[${forge}:${project}]} )) && return 0
   gitscan_forge_user "${forge}" || return 2
   me="${GITSCAN_FORGE_USER}"
   if [[ "${forge}" == gitlab ]]; then
@@ -490,6 +521,8 @@ gitscan_remote_leftovers() {
   typeset -a candidates=() open_srcs=() open_tgts=()
   typeset -A held=()
   gitscan_pushes_to_origin "${repo}" "${forge}" "${project}" || return 0
+  # No request, so none left a branch behind.
+  (( ${+GITSCAN_REQUESTS_OFF[${forge}:${project}]} )) && return 0
   if [[ "${forge}" == gitlab ]]; then
     filter='.[] | [(.source_branch // ""), (.target_branch // "")] | @tsv'
   else
@@ -593,7 +626,8 @@ gitscan_ff_branch() {
   GITSCAN_FF_OUT=""
 
   if [[ "${branch}" != "${head_branch}" ]]; then
-    if GITSCAN_FF_OUT="$(git -C "${repo}" fetch . "${upstream}:${branch}" 2>&1)"; then
+    # The full name: beside a tag of the same name a short one is not this branch.
+    if GITSCAN_FF_OUT="$(git -C "${repo}" fetch . "${upstream}:refs/heads/${branch}" 2>&1)"; then
       return 0
     fi
     return 1

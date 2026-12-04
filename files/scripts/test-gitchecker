@@ -807,4 +807,180 @@ assert_rc 2 "an unreadable request list exits 2"
 assert_has "could not parse the request list" "and names the failure"
 write_stub glab 0 /dev/null
 
+# ── Audit of 2026-12-04: each case failed before its fix ─────────────
+print -r -- ""
+print -r -- "audit regressions:"
+
+# pass_if <label> <command...>: the command's own success is the assertion.
+pass_if() {
+  local label="$1"; shift
+  if "$@"; then
+    (( PASSED++ )); print -r -- "  ok   ${label}"
+  else
+    (( FAILED++ )); print -r -- "  FAIL ${label}"
+    print -r -- "${GC_OUT}" | sed 's/^/       | /'
+  fi
+}
+
+# A project with merge requests switched off answers the list with 403: it has none open, which is that
+# repo's state, not a forge failure that stops the sweep. A 403 from a project that has them still aborts.
+MO="${TESTROOT}/roots/mroff"
+mkdir -p "${MO}"
+mk_repo "${MO}" pinbell gitlab.com t/pinbell >/dev/null
+cat > "${STUB_DIR}/glab" <<'STUB'
+#!/usr/bin/env zsh
+[[ "$1" == auth ]] && exit 0
+if [[ "$1" == api ]]; then
+  print -r -- "{\"id\":7,\"merge_requests_access_level\":\"${MR_ACCESS:-disabled}\"}"
+  exit 0
+fi
+if [[ "$1" == mr && "$2" == list ]]; then
+  print -r -- 'GET https://gitlab.com/api/v4/projects/t%2Fpinbell/merge_requests: 403 {message: 403 Forbidden}'
+  exit 1
+fi
+exit 0
+STUB
+chmod +x "${STUB_DIR}/glab"
+run_gc --repos-dir "${MO}"
+assert_rc 0 "a project with merge requests switched off is current"
+assert_lacks "aborting" "and does not abort the sweep"
+MR_ACCESS=private run_gc --repos-dir "${MO}"
+assert_rc 2 "a 403 from a project that has merge requests still aborts"
+assert_has "glab mr list failed" "and names the failure"
+write_stub glab 0 /dev/null
+
+# The fetch names its remotes. A bare `git fetch` fetched only the remote of HEAD's branch: with HEAD on a
+# fork's branch origin went unfetched and a main behind it read as in sync, and a branch tracking a remote
+# HEAD's branch does not was never fetched at all.
+FR="${TESTROOT}/roots/remotes"
+FW="$(mk_repo "${FR}" forked gitlab.com t/forked)"
+git init -q --bare "${TESTROOT}/bare/forked-fork.git"
+git -C "${FW}" remote add fork "${TESTROOT}/bare/forked-fork.git"
+git -C "${FW}" checkout -q -b feat
+git -C "${FW}" push -q -u fork feat
+FCLONE="${TESTROOT}/clone-forked"
+git clone -q "${TESTROOT}/bare/t/forked.git" "${FCLONE}"
+print -r -- up > "${FCLONE}/up.txt"
+git -C "${FCLONE}" add up.txt && git -C "${FCLONE}" commit -qm up && git -C "${FCLONE}" push -q origin main
+run_gc --repos-dir "${FR}" --no-ff
+assert_has "main: ↓1" "origin is fetched while HEAD's branch tracks another remote"
+git -C "${FW}" checkout -q main
+FKCLONE="${TESTROOT}/clone-forked-fork"
+git clone -q -b feat "${TESTROOT}/bare/forked-fork.git" "${FKCLONE}"
+print -r -- f > "${FKCLONE}/f.txt"
+git -C "${FKCLONE}" add f.txt && git -C "${FKCLONE}" commit -qm f && git -C "${FKCLONE}" push -q origin feat
+run_gc --repos-dir "${FR}" --no-ff
+assert_has "feat: ↓1" "and so is every other remote a branch tracks"
+
+# A status git cannot produce is no clean tree: swallowed, it read as no changes and "current".
+SF="${TESTROOT}/roots/statusfail"
+SW="$(mk_repo "${SF}" super gitlab.com t/super)"
+SUBSRC="$(mk_repo "${TESTROOT}/roots/subsrc" sub gitlab.com t/sub)"
+git -C "${SW}" -c protocol.file.allow=always submodule add -q "${SUBSRC}" sub >/dev/null 2>&1
+git -C "${SW}" commit -qm sub && git -C "${SW}" push -q
+mv "${SW}/.git/modules/sub" "${SW}/.git/modules/sub.moved"
+run_gc --repo "${SW}" --no-ff
+assert_rc 1 "a repo whose git status fails needs attention"
+assert_has "git status failed" "and the row says why"
+
+# A report takes no lock: git status refreshing a stale index rewrote it under index.lock, and a commit in
+# the same clone at that moment failed.
+IL="${TESTROOT}/roots/indexlock"
+IW="$(mk_repo "${IL}" locked gitlab.com t/locked)"
+sleep 1
+touch "${IW}/seed.txt"
+INDEX_INODE="$(stat -c %i "${IW}/.git/index")"
+run_gc --repo "${IW}" --no-ff
+pass_if "a report leaves the index alone" [ "$(stat -c %i "${IW}/.git/index")" = "${INDEX_INODE}" ]
+
+# A branch beside a tag of the same name, as a release flow makes them: shortened to heads/<name>, it had no
+# upstream of its own, read as "no upstream" and was never fast-forwarded.
+AM="${TESTROOT}/roots/ambiguous"
+AW="$(mk_repo "${AM}" tagged gitlab.com t/tagged)"
+git -C "${AW}" branch -q release-1.0
+git -C "${AW}" push -q -u origin release-1.0
+git -C "${AW}" tag release-1.0 main
+ACLONE="${TESTROOT}/clone-tagged"
+git clone -q -b release-1.0 "${TESTROOT}/bare/t/tagged.git" "${ACLONE}"
+print -r -- up > "${ACLONE}/up.txt"
+git -C "${ACLONE}" add up.txt && git -C "${ACLONE}" commit -qm up && git -C "${ACLONE}" push -q origin release-1.0
+run_gc --repos-dir "${AM}" --no-ff
+assert_has "release-1.0: ↓1" "a branch beside a same-named tag is compared with its upstream"
+assert_lacks "heads/release-1.0" "under its own name"
+run_gc --repos-dir "${AM}"
+assert_has "release-1.0: fast-forwarded ↓1" "and fast-forwarded"
+pass_if "the branch, not the tag, moved" \
+  [ "$(git -C "${AW}" rev-parse refs/heads/release-1.0)" = "$(git -C "${ACLONE}" rev-parse HEAD)" ]
+
+# A number option that is not one is a usage error: a --max-depth find refused read as "no repos", exit 0.
+run_gc --max-depth x --repos-dir "${AM}"
+assert_rc 2 "a --max-depth find cannot take exits 2"
+assert_lacks "No git repos found" "instead of reporting nothing to check"
+run_gc --max-jobs x --repos-dir "${AM}"
+assert_rc 2 "a --max-jobs that is not a number exits 2"
+
+# Overlapping roots, or a repo named twice, are one checkout and one row.
+run_gc --no-ff "${AM}" "${AW}"
+assert_count "    tagged " 1 "a repo under two roots is one row"
+run_gc --no-ff --repo "${AW}" --repo "${AW}"
+assert_has "Scanned 1 repos" "a repo named twice is scanned once"
+
+# An abort stops the workers still running. The kill loop read `$(jobs -p)`, a subshell's empty job table,
+# so the run waited for the slowest worker.
+AK="${TESTROOT}/roots/abortkill"
+ak="$(mk_repo "${AK}" a-dead gitlab.com t/a-dead)"
+git -C "${ak}" config --unset-all "url.${TESTROOT}/bare/t/a-dead.git.insteadOf"
+git -C "${ak}" config "url.http://127.0.0.1:9/t/a-dead.git.insteadOf" "git@gitlab.com:t/a-dead.git"
+mk_repo "${AK}" b-slow gitlab.com t/b-slow >/dev/null
+SLOW_DONE="${TESTROOT}/slow-done"
+cat > "${STUB_DIR}/glab" <<STUB
+#!/usr/bin/env zsh
+[[ "\$1" == auth ]] && exit 0
+[[ "\$1" == api ]] && { print -r -- '{}'; exit 0 }
+[[ "\$*" == *t/b-slow* ]] && { sleep 10; : > ${(q)SLOW_DONE} }
+print -r -- '[]'
+exit 0
+STUB
+chmod +x "${STUB_DIR}/glab"
+run_gc --repos-dir "${AK}" --max-jobs 2 --no-ff
+assert_rc 2 "an unreachable remote next to a slow one aborts"
+pass_if "without waiting for the slow worker" [ ! -e "${SLOW_DONE}" ]
+write_stub glab 0 /dev/null
+
+# Workers failing together (a network drop fails them all) leave one abort record, whole: written over each
+# other, it named one repo with another's error, or with none.
+AR="${TESTROOT}/roots/abortrace"
+for n in 1 2 3 4 5 6; do
+  d="$(mk_repo "${AR}" d${n} gitlab.com t/race${n})"
+  git -C "${d}" config --unset-all "url.${TESTROOT}/bare/t/race${n}.git.insteadOf"
+  git -C "${d}" config "url.http://127.0.0.1:9/t/race${n}.git.insteadOf" "git@gitlab.com:t/race${n}.git"
+done
+typeset -i TORN=0
+for i in 1 2 3 4 5 6 7 8; do
+  GC_OUT="$("${GITCHECKER}" --repos-dir "${AR}" --json --no-ff 2>/dev/null)"
+  ab_repo="$(print -r -- "${GC_OUT}" | jq -r '.aborted.repo')"
+  ab_detail="$(print -r -- "${GC_OUT}" | jq -r '.aborted.detail')"
+  [[ "${ab_detail}" == *"/t/race${ab_repo##*/d}.git/"* ]] || (( TORN++ ))
+done
+pass_if "eight aborts of six failing repos each name one repo with its own error" [ "${TORN}" -eq 0 ]
+
+# The ssh sockets get a short directory of their own: under a long TMPDIR the socket path passed the
+# ~104-byte limit and every ssh fetch failed, as if the network were down.
+SM="${TESTROOT}/roots/sshmux"
+SSHW="$(mk_repo "${SM}" viassh gitlab.com t/viassh)"
+git -C "${SSHW}" config --unset-all "url.${TESTROOT}/bare/t/viassh.git.insteadOf"
+SSH_ARGS="${TESTROOT}/ssh-args"
+print -rl -- '#!/usr/bin/env zsh' "print -rl -- \"\$@\" >> ${(q)SSH_ARGS}" 'exit 255' > "${STUB_DIR}/ssh"
+chmod +x "${STUB_DIR}/ssh"
+LONG_TMP="${TESTROOT}/a-temporary-directory-with-a-path-as-long-as-a-session-scratchpad-has"
+mkdir -p "${LONG_TMP}"
+GC_OUT="$(env -u GIT_SSH_COMMAND TMPDIR="${LONG_TMP}" "${GITCHECKER}" --repo "${SSHW}" --no-ff 2>&1)"; GC_RC=$?
+rm -f "${STUB_DIR}/ssh"
+CPATH="$(grep -m1 '^ControlPath=' "${SSH_ARGS}" 2>/dev/null)"
+CPATH="${CPATH#ControlPath=}"
+CPATH="${${${${CPATH//\%r/git}//\%h/gitlab.com}//\%p/22}//\%C/$(printf '%040d' 0)}"
+pass_if "ssh was reached" [ -s "${SSH_ARGS}" ]
+# ssh appends 17 characters to the socket name while it sets the master up.
+pass_if "under a long TMPDIR the ssh socket path stays within the limit" [ $(( ${#CPATH} + 17 )) -lt 104 ]
+
 finish

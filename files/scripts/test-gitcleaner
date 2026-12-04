@@ -59,7 +59,7 @@ if [[ "$1" == api ]]; then
     # "none" is a reply with no body: a proxy's empty 200, not an answer about rights.
     projects/*) [[ "${GITCLEANER_ACCESS_LEVEL:-}" == none ]] && exit 0
                 id='"id":7,'; [[ -n "${GITCLEANER_NO_ID:-}" ]] && id=''
-                print -r -- "{${id}\"default_branch\":\"${GITCLEANER_RECORD_DEFAULT:-main}\",\"archived\":${GITCLEANER_ARCHIVED:-false},\"permissions\":{\"project_access\":null,\"group_access\":{\"access_level\":${GITCLEANER_ACCESS_LEVEL:-40}}}}" ;;
+                print -r -- "{${id}\"default_branch\":\"${GITCLEANER_RECORD_DEFAULT:-main}\",\"archived\":${GITCLEANER_ARCHIVED:-false},\"merge_requests_access_level\":\"${GITCLEANER_MR_ACCESS:-enabled}\",\"permissions\":{\"project_access\":null,\"group_access\":{\"access_level\":${GITCLEANER_ACCESS_LEVEL:-40}}}}" ;;
     # Open requests anywhere that are built on one branch name: the real query filters by that name too, and
     # with scope=created_by_me it leaves out a colleague's.
     merge_requests\?*)
@@ -76,6 +76,12 @@ if [[ "$1" == api ]]; then
   exit 0
 fi
 if [[ "$1" == mr && "$2" == list ]]; then
+  # What GitLab answers every request list of a project that refuses them: merge requests switched off there
+  # (GITCLEANER_MR_ACCESS=disabled), or not visible to this login.
+  if [[ -n "${GITCLEANER_MR_403:-}" ]]; then
+    print -r -- 'GET https://gitlab.com/api/v4/projects/test%2Frepo/merge_requests: 403 {message: 403 Forbidden}'
+    exit 1
+  fi
   # Every request of one branch: answered from a file per branch, so a test states exactly what the forge
   # knows about it, and a branch without a file has no request at all.
   if [[ "$*" == *--all* ]]; then
@@ -337,6 +343,26 @@ check "and deletes nothing at all" "$(branches_of "${ROOTS}")" \
   "abandoned in-review local-only main merged-branch squashed wt-branch "
 # Restore the well-behaved stubs for the suites that follow.
 write_forge_stubs
+
+print -r -- "── merge requests switched off: none, not a forge failure ─────────"
+build_fixture mroff; ROOTS="${FIXTURE_ROOTS}"
+# A project without merge requests answers every list with 403. It has none, so nothing a request vouches
+# for (squashed) goes, nothing a request left on the server is named, and what git proves landed still goes.
+OUT="$(GITCLEANER_MR_403=1 GITCLEANER_MR_ACCESS=disabled zsh "${CLEANER}" --repos-dir "${ROOTS}" < /dev/null 2>&1)"; RC=$?
+check "a project with merge requests switched off is cleaned, not skipped" "${RC}" "1"
+excludes "no request list fails" "${OUT}" "glab mr list failed"
+contains "a branch git proves merged is still reported" "${OUT}" "stale merged-branch"
+excludes "no request vouches for a squash merge" "${OUT}" "stale squashed"
+# A 403 from a project that has merge requests stays a failure.
+OUT="$(GITCLEANER_MR_403=1 zsh "${CLEANER}" --repos-dir "${ROOTS}" < /dev/null 2>&1)"; RC=$?
+check "any other 403 still skips the repo" "${RC}" "2"
+contains "and names the failure" "${OUT}" "glab mr list failed"
+
+print -r -- "── --max-depth a find cannot take ─────────────────────────────────"
+# find's refusal went to /dev/null and the sweep read "no repos here", exit 0.
+OUT="$(zsh "${CLEANER}" --repos-dir "${ROOTS}" --max-depth x < /dev/null 2>&1)"; RC=$?
+check "a --max-depth that is not a number exits 2" "${RC}" "2"
+contains "and says so" "${OUT}" "--max-depth needs a whole number"
 
 print -r -- "── --yes ──────────────────────────────────────────────────────────"
 build_fixture apply; ROOTS="${FIXTURE_ROOTS}"

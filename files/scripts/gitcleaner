@@ -220,9 +220,9 @@ gitscan_colors
 (( JSON )) && { C_RESET=""; C_RED=""; C_GREEN=""; C_YELLOW=""; C_CYAN=""; C_DIM="" }
 
 WORKDIR="$(mktemp -d)"
-trap 'rm -rf "${WORKDIR}"' EXIT
+trap 'rm -rf "${WORKDIR}" ${GITSCAN_SSH_DIR:+"${GITSCAN_SSH_DIR}"}' EXIT
 
-gitscan_ssh_mux "${WORKDIR}"
+gitscan_ssh_mux
 
 # Unlike gitchecker, worktrees are not swept as repos: deleting through one writes the parent's ref store.
 GITSCAN_SKIP_WORKTREES=1
