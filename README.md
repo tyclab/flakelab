@@ -728,7 +728,8 @@ switch, which
   tray's parent, so `wsl --shutdown` cannot end it;
 - removes the Run key value an earlier `--autostart on` left, since two
   starts would race for the tray's single-instance lock;
-- starts the tray when none runs.
+- starts the tray in the caller's Windows session when none runs. This keeps
+  the icon on the current desktop when the same user has an older session.
 
 `flakelab tray status` reports those facts and `flakelab doctor` shows them
 under Switcher; a tray that is gone comes back with `flakelab tray`. The task

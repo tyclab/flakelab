@@ -389,7 +389,7 @@ in
   report-stale-repos = suiteCheck "report-stale-repos";
   report-unswept-clones = suiteCheck "report-unswept-clones";
   nix-provision = suiteCheck "nix-provision";
-  nix-tycswap-tray = suiteCheck "nix-tycswap-tray";
+  nix-tycswap-tray = suiteCheckWith [ pkgs.powershell ] "nix-tycswap-tray";
   # The tycswap pin workflow's script: in .github/scripts, since files/scripts is
   # copied whole into every box and this one runs on GitHub only.
   tycswap-pin =

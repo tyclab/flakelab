@@ -23,7 +23,7 @@
     alone registers nothing, a registration for another reason keeps it off,
     and a start of the tray turns it on only for that start.
   - The tray runs: when no tycswap.exe from that path is running, the task is
-    started, which is the same start a logon gets.
+    started in the Windows session that called sync.
 
   -Mode status reports the three and changes nothing; it exits 1 when sync has
   work to do, which is what `flakelab doctor` reads. -DryRun with sync prints
@@ -68,6 +68,14 @@ function Running {
   @(Get-Process -Name tycswap -ErrorAction SilentlyContinue | Where-Object {
     try { $_.Path -eq $Dest } catch { $false }
   })
+}
+
+function Start-TrayTask($scheduler, [string]$name) {
+  $scheduler.Connect()
+  $registeredTask = $scheduler.GetFolder('\').GetTask($name)
+  $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+  $TASK_RUN_USE_SESSION_ID = 4
+  $null = $registeredTask.RunEx($null, $TASK_RUN_USE_SESSION_ID, $sessionId, $null)
 }
 
 # 1. The exe.
@@ -173,7 +181,7 @@ if ($procs.Count -gt 0) {
     # A turned-off task cannot be started; a tray it started keeps running once it is off again.
     if ($taskOff) { Enable-ScheduledTask -TaskName $TaskName | Out-Null }
     try {
-      Start-ScheduledTask -TaskName $TaskName
+      Start-TrayTask (New-Object -ComObject Schedule.Service) $TaskName
       $deadline = (Get-Date).AddSeconds(15)
       do { Start-Sleep -Milliseconds 500; $procs = @(Running) } while ($procs.Count -eq 0 -and (Get-Date) -lt $deadline)
     } finally {

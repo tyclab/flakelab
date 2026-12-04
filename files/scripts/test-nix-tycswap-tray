@@ -4,8 +4,7 @@ set -uo pipefail
 
 # Offline suite for nix-tycswap-tray, the WSL side of the Windows tray install:
 # the real script against stub `powershell.exe` and `wslpath` executables, so no
-# case needs WSL interop. What reaches PowerShell is the contract under test; the
-# .ps1 itself runs on Windows and is checked live by `flakelab doctor`.
+# case needs WSL interop. The PowerShell task-start test uses a fake scheduler.
 
 SCRIPT_DIR="${0:A:h}"
 SCRIPT="${SCRIPT_DIR}/nix-tycswap-tray"
@@ -158,6 +157,16 @@ contains "and is named" "${OUT}" "missing.exe"
 run_tray FAKE_PS_HANG=1 FLAKELAB_TRAY_TIMEOUT=1 -- status
 check "a PowerShell that hangs is cut off, exit 1" "${RC}" "1"
 contains "and says so" "${OUT}" "gave no answer within"
+
+if command -v pwsh >/dev/null; then
+  if pwsh -NoLogo -NoProfile -NonInteractive -File "${SCRIPT_DIR}/lib/test-tycswap-tray-session.ps1"; then
+    ok "the on-demand tray starts in the caller's Windows session"
+  else
+    bad "the on-demand tray starts in the caller's Windows session"
+  fi
+else
+  print -r -- "  skip (pwsh unavailable): tray task session"
+fi
 
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"
