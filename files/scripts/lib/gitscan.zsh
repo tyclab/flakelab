@@ -78,14 +78,12 @@ gitscan_ssh_mux() {
 
 # gitscan_discover <max-depth> <root>...: repos into GITSCAN_GITDIRS, roots at the same index in GITSCAN_GITDIR_ROOTS.
 # GITSCAN_SKIP_WORKTREES=1 drops worktrees: deleting from one writes the parent's ref store under a live checkout.
-# A depth find cannot take is a usage error: find's complaint went to /dev/null and the sweep read "no repos".
 # A repo under two of the roots (one inside the other) is found once, under the first.
 gitscan_discover() {
   local max_depth="$1"; shift
   local root gd
   typeset -A seen=()
   typeset -ga GITSCAN_GITDIRS=() GITSCAN_GITDIR_ROOTS=()
-  [[ "${max_depth}" == <1-> ]] || gitscan_die "--max-depth needs a whole number of at least 1, not: ${max_depth}"
   for root in "$@"; do
     while IFS= read -r gd || [[ -n "${gd}" ]]; do
       [[ -z "${gd}" ]] && continue
@@ -151,7 +149,7 @@ typeset -gi GITSCAN_GH_LIMIT=${GITSCAN_GH_LIMIT:-1000}
 # GITSCAN_FORGE_JSON; rc 1 with the reason in GITSCAN_FORGE_WHY. Paged to
 # exhaustion: gitcleaner's open-MR guard must not cover only the first page.
 gitscan_open_requests() {
-  local forge="$1" project="$2" body="" acc="[]"
+  local forge="$1" project="$2" body="" acc="[]" out why
   local -i page=1 n=0
   typeset -g GITSCAN_FORGE_JSON="" GITSCAN_FORGE_WHY=""
 
@@ -177,13 +175,15 @@ gitscan_open_requests() {
   while (( page <= GITSCAN_MAX_PAGES )); do
     if ! gitnet_retry glab mr list --repo "${project}" --output json \
         --per-page 100 --page "${page}"; then
-      # A project with merge requests switched off answers 403, not an empty list: it has none open.
-      if [[ "${GITNET_OUT}" == *" 403 "* ]] && gitscan_requests_off gitlab "${project}"; then
+      # A project with merge requests switched off answers 403, not an empty list: it has none open. Kept
+      # aside: asking the project record overwrites GITNET_OUT and GITNET_WHY.
+      out="${GITNET_OUT}" why="${GITNET_WHY}"
+      if [[ "${out}" == *" 403 "* ]] && gitscan_requests_off gitlab "${project}"; then
         GITSCAN_FORGE_JSON="[]"
         return 0
       fi
-      GITSCAN_FORGE_WHY="glab mr list failed (after retry, ${GITNET_WHY})"
-      GITSCAN_FORGE_JSON="${GITNET_OUT}"
+      GITSCAN_FORGE_WHY="glab mr list failed (after retry, ${why})"
+      GITSCAN_FORGE_JSON="${out}"
       return 1
     fi
     body="${GITNET_OUT}"
@@ -626,7 +626,8 @@ gitscan_ff_branch() {
   GITSCAN_FF_OUT=""
 
   if [[ "${branch}" != "${head_branch}" ]]; then
-    # The full name: beside a tag of the same name a short one is not this branch.
+    # The full name: fetch reads a destination starting with tags/, heads/, remotes/ or refs/ as that ref,
+    # so a branch named tags/v1 was fast-forwarded into the tag v1.
     if GITSCAN_FF_OUT="$(git -C "${repo}" fetch . "${upstream}:refs/heads/${branch}" 2>&1)"; then
       return 0
     fi

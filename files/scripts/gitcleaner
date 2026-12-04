@@ -171,6 +171,8 @@ while (( $# > 0 )); do
   esac
   shift
 done
+# find's refusal went to /dev/null and the sweep read "no repos here".
+[[ "${MAX_DEPTH}" == <1-> ]] || { print -r -u2 -- "--max-depth needs a whole number of at least 1"; usage >&2; exit 2 }
 
 (( JSON )) && GITSCAN_DIE_JSON=1
 if (( ${#WORKTREES[@]} )); then

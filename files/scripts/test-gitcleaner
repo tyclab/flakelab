@@ -360,16 +360,21 @@ check "a project with merge requests switched off is cleaned, not skipped" "${RC
 excludes "no request list fails" "${OUT}" "glab mr list failed"
 contains "a branch git proves merged is still reported" "${OUT}" "stale merged-branch"
 excludes "no request vouches for a squash merge" "${OUT}" "stale squashed"
-# A 403 from a project that has merge requests stays a failure.
-OUT="$(GITCLEANER_MR_403=1 zsh "${CLEANER}" --repos-dir "${ROOTS}" < /dev/null 2>&1)"; RC=$?
+# A 403 from a project that has merge requests stays a failure, named by the list's own answer, not by the
+# project record asked after it.
+OUT="$(GITCLEANER_MR_403=1 zsh "${CLEANER}" --repos-dir "${ROOTS}" < /dev/null 2>&1 >/dev/null)"; RC=$?
 check "any other 403 still skips the repo" "${RC}" "2"
-contains "and names the failure" "${OUT}" "glab mr list failed"
+check "and names the failure" "$(print -r -- "${OUT}" | grep -A1 '^gitcleaner: glab mr list')" \
+  "gitcleaner: glab mr list failed (after retry, rc 1) for test/repo — skipping ${ROOTS}/repo
+  GET https://gitlab.com/api/v4/projects/test%2Frepo/merge_requests: 403 {message: 403 Forbidden}"
 
 print -r -- "── --max-depth a find cannot take ─────────────────────────────────"
-# find's refusal went to /dev/null and the sweep read "no repos here", exit 0.
-OUT="$(zsh "${CLEANER}" --repos-dir "${ROOTS}" --max-depth x < /dev/null 2>&1)"; RC=$?
+# find's refusal went to /dev/null and the sweep read "no repos here", exit 0; with --repo it was not read.
+OUT="$(zsh "${CLEANER}" --repos-dir "${ROOTS}" --max-depth x < /dev/null 2>&1 >/dev/null)"; RC=$?
 check "a --max-depth that is not a number exits 2" "${RC}" "2"
-contains "and says so" "${OUT}" "--max-depth needs a whole number"
+check "and says so first" "${OUT%%$'\n'*}" "--max-depth needs a whole number of at least 1"
+OUT="$(zsh "${CLEANER}" --repo "${ROOTS}/repo" --max-depth x < /dev/null 2>&1 >/dev/null)"; RC=$?
+check "--repo with a --max-depth that is not a number exits 2 too" "${RC}" "2"
 
 print -r -- "── --yes ──────────────────────────────────────────────────────────"
 build_fixture apply; ROOTS="${FIXTURE_ROOTS}"
@@ -989,6 +994,19 @@ else
   print -r -- "  skip (no script(1) for a pty)"
 fi
 
+print -r -- "── server leftovers: merge requests switched off ───────────────────"
+# No request, so none vouches for a server branch or a squash merge: --yes deletes nothing on the server and,
+# locally, only what origin/main contains.
+build_leftovers mroffyes
+EXPECT_LOCAL=""
+for b in $(git -C "${ROOTS}/repo" for-each-ref --format='%(refname:short)' refs/heads/ | sort); do
+  [[ "${b}" != main ]] && git -C "${ROOTS}/repo" merge-base --is-ancestor "${b}" origin/main && continue
+  EXPECT_LOCAL+="${b} "
+done
+OUT="$(GITCLEANER_MR_403=1 GITCLEANER_MR_ACCESS=disabled zsh "${CLEANER}" --repos-dir "${ROOTS}" --yes --no-ff < /dev/null 2>&1)"; RC=$?
+check "--yes deletes no server branch of a project without merge requests" "$(remote_branches_of mroffyes)" "${ALL_REMOTE}"
+check "and locally only the branches origin/main contains" "$(branches_of "${ROOTS}")" "${EXPECT_LOCAL}"
+
 print -r -- "── server leftovers: GitHub ───────────────────────────────────────"
 build_leftovers leftgh
 {
@@ -1023,7 +1041,7 @@ write_own_list() {
 write_own_list
 OUT="$(zsh "${CLEANER}" --repo "${ROOTS}/repo" --json < /dev/null 2>/dev/null)"; RC=$?
 # A run that aborted before reading the repository names why; every check below would only say null.
-check "the GitHub plan is a report, not an abort" "$(print -r -- "${OUT}" | jq -r '.aborted.reason // "none"')" "none"
+check "the GitHub plan is a report, not an abort" "$(print -r -- "${OUT}" | jq -r '.aborted.reason // .repos[0].skipped // "none"')" "none"
 check "an admin's plan names the merged PR's branch, not the stacked base, the protected or a default one" \
   "$(print -r -- "${OUT}" | jq -r '[.repos[0].remote[].name] | join(",")')" "left-merged"
 # A ruleset that applies to the branch protects it as a branch protection rule does.
