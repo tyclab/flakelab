@@ -160,7 +160,7 @@
     }
     const sb = $("#sessions tbody"); sb.innerHTML = "";
     for (const s of (st.sessions || [])) {
-      const host = s.host ? (s.host.window || s.host.session) : "—";
+      const host = !s.host ? "—" : "herdr" in s.host ? "Herdr" : (s.host.window || s.host.session);
       const tr = document.createElement("tr");
       tr.innerHTML = `<td>${esc(s.tool)}</td><td>${esc(s.pid)}</td><td>${esc(s.age)}</td><td><code>${esc(s.session || "—")}</code></td><td>${esc(host)}</td><td class="wrap">${esc(s.dir || s.cwd)}</td>`;
       sb.appendChild(tr);
