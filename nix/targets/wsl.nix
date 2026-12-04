@@ -28,6 +28,9 @@ in
     };
   };
 
+  # A clicked file path in Claude Code is selected in Explorer.
+  services.dbus.packages = [ scripts.wsl-file-manager ];
+
   # The shim runs this before systemd: known-issues.md, "No user manager".
   system.activationScripts.flakelab-wsl-init-cgroup.text = "${scripts.wsl-init-cgroup}/bin/flakelab-wsl-init-cgroup";
 

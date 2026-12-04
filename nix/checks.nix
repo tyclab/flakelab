@@ -387,6 +387,11 @@ in
   switch-result = suiteCheck "switch-result";
   wsl-init-cgroup = suiteCheck "wsl-init-cgroup";
   xdg-open = suiteCheck "xdg-open";
+  # The real service on a private session bus.
+  wsl-file-manager = suiteCheckWith [
+    (pkgs.python3.withPackages (ps: [ ps.jeepney ]))
+    pkgs.dbus
+  ] "wsl-file-manager";
   # The hook installer drives `make install-hooks` where a repo has the target.
   activate-hooks = suiteCheckWith [ pkgs.gnumake ] "activate-hooks";
   report-stale-repos = suiteCheck "report-stale-repos";
@@ -1127,6 +1132,14 @@ in
     assert vm.flakelab.target == "proxmox-vm";
     assert !(vm ? wsl);
     assert !(hasPkg vm "xdg-open");
+    # The session bus offers the file-manager service on wsl only.
+    assert builtins.elem "org.freedesktop.FileManager1.service" (
+      map (p: p.name or "") wsl.services.dbus.packages
+    );
+    assert
+      !(builtins.elem "org.freedesktop.FileManager1.service" (
+        map (p: p.name or "") vm.services.dbus.packages
+      ));
     # The boot step that chooses systemd's cgroup exists on wsl only, and runs
     # the wrapper that pins its PATH.
     assert nixpkgs.lib.hasSuffix "/bin/flakelab-wsl-init-cgroup"
