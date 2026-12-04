@@ -467,6 +467,34 @@ class Sessions(unittest.TestCase):
         hs.layout(self.core, self.row)
         self.assertEqual(self.core.document, before)
 
+    def test_started_lead_is_reported_and_kept_when_its_tab_cannot_be_added(self):
+        # terminal.run has started the lane and its launcher holds the brief: a caller told
+        # the start failed would start a second lane.
+        args = SimpleNamespace(tool="claude", directory=str(self.base), prompt="the brief", prompt_file=None,
+                               model=None, effort=None, name=None, parent=None, trust=False)
+        original = self.core.call
+        failures = {"doc.get": OSError("document unreadable"),
+                    "doc.set": hs.RpcError({"data": {"kind": "invalid"}, "message": "document refused"})}
+        for method, error in failures.items():
+            def failing(name, params, method=method, error=error):
+                if name == method:
+                    raise error
+                return original(name, params)
+
+            runs = len([name for name, _ in self.core.calls if name == "terminal.run"])
+            with self.subTest(method=method), patch.object(hs, "Core", return_value=self.core), \
+                    patch.object(hs, "parent_record", return_value=None), \
+                    patch.object(self.core, "call", side_effect=failing), \
+                    patch("sys.stderr", new_callable=io.StringIO) as notes:
+                row = hs.start(args, self.store)
+                self.assertEqual(len([name for name, _ in self.core.calls if name == "terminal.run"]), runs + 1)
+                self.assertTrue(row["terminal"])
+                saved = self.store.find(row["key"])
+                self.assertEqual((saved["open"], saved["phase"], saved["terminal"], saved["initial_prompt"]),
+                                 (True, "created", row["terminal"], "the brief"))
+                self.assertIn(row["terminal"], notes.getvalue())
+                self.assertIn(str(error), notes.getvalue())
+
     def test_agent_environment_does_not_reuse_tycswap_start_link(self):
         with patch.dict(os.environ, {"TYCSWAP_START_HOLD": "old", "TYCSWAP_START_FAMILY": "old", "CLAUDECODE": "1",
                                      "CLAUDE_CONFIG_DIR": "/old/account", "CLAUDE_CODE_CHILD_SESSION": "1",
@@ -950,6 +978,24 @@ class Sessions(unittest.TestCase):
                 hs.dispatch(argv)
             legacy.assert_not_called()
         self.assertFalse(self.core.calls)
+
+    def test_close_force_and_archive_of_tmux_lanes_reach_tmux_and_herdr_records_stay_refused(self):
+        # A lane the box started in tmux before the switch keeps its tmux close flags.
+        for argv in (["--close", "--force", "@102"], ["--close", "@102", "--archive"],
+                     ["--close", "--force", "--archive", "@102", "@103"]):
+            with self.subTest(argv=argv), patch.object(hs, "Store", return_value=self.store), \
+                    patch.object(hs, "legacy", return_value=SimpleNamespace(returncode=2)) as legacy:
+                self.assertEqual(hs.dispatch(argv), 2)
+                legacy.assert_called_once_with(argv, self.store)
+        # A target that names a saved Herdr record by any of its names refuses the whole close.
+        for argv in (["--close", "--force", "@102", SID], ["--close", "--archive", "worker"],
+                     ["--close", "--force", "record-1"], ["--close", "--archive", "t2"]):
+            with self.subTest(argv=argv), patch.object(hs, "Store", return_value=self.store), \
+                    patch.object(hs, "legacy") as legacy, self.assertRaisesRegex(hs.Refusal, "not supported"):
+                hs.dispatch(argv)
+            legacy.assert_not_called()
+        self.assertFalse(self.core.calls)
+        self.assertTrue(self.store.find("record-1")["open"])
 
     def test_here_uses_existing_native_herdr_parent_when_clean_environment_has_no_agent_id(self):
         lead = self.store.update(self.row["key"], terminal="t1", parent=None, parent_key=None, name="lead")

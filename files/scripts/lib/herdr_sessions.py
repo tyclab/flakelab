@@ -352,7 +352,12 @@ def create(args, store, here=False):
             })
             tid = result["terminal"]["address"] if "terminal" in result else result["address"]
         row = store.update(key, terminal=tid)
-        layout(core, row)
+        # The terminal runs from here on: a caller told the start failed would start a second lane.
+        try:
+            layout(core, row)
+        except Exception as error:
+            print(f"note: terminal {tid} runs, but its tab in Agents was not added: {error}; "
+                  "flakelab sessions --open adds it", file=sys.stderr)
     return row
 
 
@@ -843,7 +848,12 @@ def dispatch(argv):
                 "--import-plan", "--import", "--help", "-h"):
         return main(argv)
     if flag == "--close" and any(argument.startswith("-") for argument in argv[1:]):
-        raise Refusal("Herdr close accepts exact targets only; --force and --archive are not supported. No session was changed.")
+        # Lanes the box started in tmux keep tmux's close flags; a Herdr record stays exact-only.
+        saved = {row.get(field) for row in store.read()["sessions"].values()
+                 for field in ("key", "session", "terminal", "name")}
+        if any(argument in saved for argument in argv[1:] if not argument.startswith("-")):
+            raise Refusal("Herdr close accepts exact targets only; --force and --archive are not supported. No session was changed.")
+        return legacy(argv, store).returncode
     if flag == "--close" and len(argv) > 2:
         failed = 0
         for target in argv[1:]:
