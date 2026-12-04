@@ -834,7 +834,8 @@ def wake_eligible(store, row):
 
 
 def legacy(argv, store, capture=False):
-    ids = [row["session"] for row in store.read()["sessions"].values() if row.get("session")]
+    # Only an open record holds a conversation in Herdr; one whose record is closed may run in tmux now.
+    ids = [row["session"] for row in store.read()["sessions"].values() if row["open"] and row.get("session")]
     env = {**os.environ, "FLAKELAB_SESSIONS_BACKEND": "tmux", "FLAKELAB_SESSIONS_EXCLUDE_IDS": ":".join(ids)}
     return subprocess.run(["zsh", str(LIB.parent / "claude-sessions"), *argv], env=env,
                           text=True, stdout=subprocess.PIPE if capture else None)
@@ -875,6 +876,8 @@ def dispatch(argv):
             previous = legacy(argv, store, True)
             if previous.returncode:
                 return previous.returncode
+            # Each row names its host, as the tmux rows do: the terminal it was read from, else null.
+            rows = [{**row, "host": {"herdr": row.get("herdr", {}).get("address")}} for row in rows]
             print(json.dumps([*json.loads(previous.stdout), *rows]))
             return 0
         if flag == "--resume":
