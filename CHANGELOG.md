@@ -54,6 +54,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Changed
 
+- Pin tycswap and its Windows tray to v0.30.3. **Fixed:** A new or resumed Claude conversation on Mythos now opens while every Mythos login is at its quota limit. It starts on a start login, whose sessions can change model freely, and the start line says when quota returns. The question that offered Opus instead is gone. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.30.3))
 - Pin tycswap and its Windows tray to v0.30.2. **Fixed:** The dashboard's Guide tab says what the README and `docs/reference.md` hold now: the daily commands, and the store, the environment and the exit codes. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.30.2))
 - Pin tycswap and its Windows tray to v0.30.1. **Fixed:** The Windows tray no longer quits when it starts before the taskbar exists, as a start at logon can. It stays and adds its icon once the notification area is ready. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.30.1))
 - Pin tycswap and its Windows tray to v0.30.0. The tray panel and menu list accounts in the dashboard's **Best** order, with the active Claude account first. Removed **Use for Fable** and **Use for Mythos** from the tray. The dashboard and CLI still offer both actions. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.30.0))
