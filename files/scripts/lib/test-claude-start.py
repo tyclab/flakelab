@@ -198,6 +198,35 @@ class LauncherFixture(unittest.TestCase):
 
 
 class HerdrHookTests(LauncherFixture):
+    def test_recovery_keeps_caller_settings_hooks_and_native_context(self):
+        self.herdr_terminal()
+        marker = self.root / "caller-hook"
+        command = shlex.join([sys.executable, "-c", f"from pathlib import Path; p=Path({str(marker)!r}); p.write_text(p.read_text()+'called\\n' if p.exists() else 'called\\n')"])
+        caller = {"permissions": {"defaultMode": "plan"}, "env": {"FIXTURE_SECRET": "private-test-value"},
+                  "statusLine": {"type": "command", "command": "printf caller"},
+                  "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": command}]}]}}
+        self.env["HOOK_EVENTS"] = json.dumps(self.events[:1])
+        proc = self.run_launcher("--settings", json.dumps(caller), "--setting-sources=user", "--model", "opus", "initial task")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        first = self.calls()[-1]
+        context = first["env"]["FLAKELAB_CLAUDE_CONTEXT"]
+        self.assertEqual(self.core.terminals[self.terminal]["labels"]["flakelab.claude-context"], context)
+        restored = subprocess.run([sys.executable, str(SCRIPTS / "lib/claude_lane.py"), "restore", context,
+                                   self.events[0][1], "claude-fable-5-2", "low", "--"],
+                                  cwd=self.cwd, env=self.env, capture_output=True, text=True)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        native = self.calls()[-1]
+        settings = json.loads(Path(native["argv"][1]).read_text())
+        self.assertEqual(settings["permissions"], caller["permissions"])
+        self.assertEqual(settings["env"], caller["env"])
+        descriptor = Path(shlex.split(settings["statusLine"]["command"])[-1])
+        self.assertEqual(json.loads(descriptor.read_text())["settings"]["statusLine"], caller["statusLine"])
+        self.assertEqual(marker.read_text(), "called\ncalled\n")
+        self.assertNotIn("initial task", native["argv"])
+        self.assertNotIn("private-test-value", str(native["argv"]))
+        self.assertEqual(native["argv"][2:], ["--setting-sources=user", "--resume", self.events[0][1],
+                                             "--model", "claude-fable-5-2", "--effort", "low"])
+
     def statusline_files(self):
         self.herdr_terminal()
         self.cwd = self.root / "project/sub"
@@ -280,6 +309,41 @@ class HerdrHookTests(LauncherFixture):
         _, native = self.assert_tools(["tycswap", "claude"])
         self.assertEqual(json.loads(Path(native["argv"][1]).read_text())["model"], "opus")
         self.assertEqual(native["argv"][2:], ["--", "--settings", "a literal prompt"])
+
+
+class NativeArgumentsTests(unittest.TestCase):
+    def test_current_native_commands_and_other_hosts_stay_in_the_calling_shell(self):
+        from claude_launch import interactive
+        for args in (["auth", "status"], ["agents", "list"], ["logs", "example"], ["auto-mode", "status"],
+                     ["attach", "example"], ["--model", "opus", "auth", "status"], ["--bg", "task"],
+                     ["--desktop"], ["--cloud", "task"], ["--worktree", "probe", "--tmux"], ["-p", "task"]):
+            with self.subTest(args=args):
+                self.assertFalse(interactive(args))
+        for args in ([], ["--model", "opus"], ["--resume", "example"], ["--", "--print"],
+                     ["--append-system-prompt", "auth", "task"], ["Tell me about auth"]):
+            with self.subTest(args=args):
+                self.assertTrue(interactive(args))
+
+    def test_recovery_replaces_start_selectors_and_never_resubmits_the_prompt(self):
+        import claude_launch
+        sid = "11111111-2222-4333-8444-555555555555"
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"FLAKELAB_CLAUDE_SELECTION_DIR": root + "/selection"}):
+            context = claude_launch.prepare(["--session-id", sid, "--model=opus", "--effort", "high", "--worktree", "probe",
+                                             "--add-dir", "/another", "--mcp-config", "servers.json", "--", "original prompt"], root)
+            restored = claude_launch.restore(context, sid, "fable", "low")
+            self.assertEqual(restored, ["--add-dir", "/another", "--mcp-config", root + "/servers.json", "--resume", sid,
+                                        "--model", "fable", "--effort", "low"])
+
+    def test_inline_mcp_credentials_are_materialized_privately(self):
+        import claude_launch
+        config = {"mcpServers": {"fixture": {"type": "http", "url": "http://127.0.0.1", "headers": {"Token": "fixture-secret"}}}}
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"FLAKELAB_CLAUDE_SELECTION_DIR": root + "/selection"}):
+            context = claude_launch.prepare(["--mcp-config=" + json.dumps(config)])
+            args = claude_launch.read(context)
+            self.assertNotIn("fixture-secret", str(args))
+            path = Path(args[1])
+            self.assertEqual(json.loads(path.read_text()), config)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
 class ClaudeStartTests(LauncherFixture):

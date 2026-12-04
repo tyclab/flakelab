@@ -13,6 +13,7 @@ from typing anything into the lead. Nothing here starts a core.
 """
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -146,6 +147,21 @@ def name_tab(core, tab, name, address):
                 raise
 
 
+@contextmanager
+def conversation_lock(core, tool, session):
+    """Keep a restore's binding check and creation together across callers."""
+    if not session:
+        yield
+        return
+    # Callers can have different XDG homes while addressing the same core.
+    directory = Path(core.socket).resolve().parent / "flakelab-open"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = hashlib.sha256((core.id + "\0" + tool + "\0" + session).encode()).hexdigest()
+    with (directory / (key + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def run(args):
     labels = {"flakelab.tool": args.tool, "flakelab.session": args.session or "", "flakelab.name": args.title}
     for key in ("model", "effort"):
@@ -158,7 +174,16 @@ def run(args):
     for key in args.env:
         if key in os.environ:
             env[key] = os.environ[key]
-    with Core() as core:
+    with Core() as core, conversation_lock(core, args.tool, args.session if args.reuse else None):
+        if args.reuse:
+            if not args.session or not UUID.fullmatch(args.session):
+                raise Refusal("reusing a conversation needs its native id")
+            existing = [info for info in live_terminals(core) if binding(info) == (args.tool, args.session)]
+            if len(existing) > 1:
+                raise Refusal(f"more than one live terminal hosts {args.session}; no terminal was started")
+            if existing:
+                print(existing[0]["address"])
+                return
         parent = None if args.lead else caller(core, args.parent)
         owner = None if args.lead else (args.parent or os.environ.get("CODEX_THREAD_ID")
                                        or os.environ.get("CLAUDE_CODE_SESSION_ID"))
@@ -428,8 +453,30 @@ def where(args):
         print(caller(core, args.parent) or "")
 
 
-def codex_selection(sid):
-    """model, effort of a Codex conversation's latest turn, from its own rollout."""
+def codex_current_selection(sid):
+    """Read configured settings without loading or resuming the conversation."""
+    from codex_threads import Deadline, Refusal as CodexRefusal, Server, read
+    server = None
+    try:
+        server = Server(deadline=Deadline(2))
+        thread = read(server, sid)
+        if isinstance(thread.get("model"), str) and thread["model"]:
+            return thread["model"], thread.get("reasoningEffort") or ""
+    except (OSError, ValueError, CodexRefusal):
+        pass
+    finally:
+        if server:
+            server.close()
+    return None
+
+
+def codex_selection(sid, saved=None):
+    """Current native settings, then observed settings, then the last saved turn."""
+    current = codex_current_selection(sid)
+    if current is not None:
+        return current
+    if saved is not None and saved[0]:
+        return saved
     path, found = codex_rollout(sid)
     if not path or found != sid:
         return "", ""
@@ -471,8 +518,10 @@ def recover(_args):
         return NO_BINDING
     model, effort = labels.get("flakelab.model", ""), labels.get("flakelab.effort", "")
     if tool == "codex":
-        native = codex_selection(sid)
-        model, effort = native[0] or model, native[1] or effort
+        saved = (model, effort) if labels.get("flakelab.identity-source") == "native" else None
+        native = codex_selection(sid, saved)
+        if native[0]:
+            model, effort = native
     if labels.get("flakelab.session-prefix"):
         # A restore can hold before the native client publishes another title.
         with Core(socket) as core:
@@ -494,6 +543,7 @@ def main(argv=None):
     p.add_argument("--effort")
     p.add_argument("--parent")
     p.add_argument("--lead", action="store_true")
+    p.add_argument("--reuse", action="store_true")
     p.add_argument("--set", action="append", default=[])
     p.add_argument("--env", action="append", default=[])
     p.add_argument("argv", nargs="+")

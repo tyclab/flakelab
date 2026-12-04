@@ -14,14 +14,24 @@ import tempfile
 import time
 import uuid
 
+import tomlkit
+
 from claude_lane import IDENTITY_KEYS, provider_key
 from herdr_core import Core, Refusal
 from herdr_host import binding, name_tab
 
 CORE_IDENTITY = IDENTITY_KEYS | {
     "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID",
+    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_REMOTE_SESSION_ID",
+    "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
+    "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS", "CLAUDE_CODE_RESUME_PROMPT",
+    "CLAUDE_CODE_RESUME_REASON", "CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS",
+    "CLAUDE_CODE_RESUME_SOURCE_ALIVE", "CLAUDE_CODE_RESUME_FROM_SESSION",
+    "CLAUDE_CODE_WORKER_EPOCH", "CLAUDE_CODE_SESSION_KIND",
+    "CLAUDE_BG_POST_CLEAR_RESPAWN", "CLAUDE_BG_CARRIED_PROMPTS_SHA256",
     "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+    "TYCSWAP_START_HOLD", "TYCSWAP_START_FAMILY", "FLAKELAB_CLAUDE_PROMPT_PID",
 }
 
 
@@ -53,6 +63,11 @@ def settings(root):
     }
 
 
+def user_zdotdir(config):
+    original = Path(os.environ.get("HERDR_LAB_USER_ZDOTDIR", os.environ.get("ZDOTDIR", str(Path.home()))))
+    return Path.home() if original == config["shell"] else original
+
+
 def prepare(config, workspace, runner):
     root = config["root"]
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -76,10 +91,10 @@ def prepare(config, workspace, runner):
     if not shared.exists():
         write_changed(shared, (workspace / "shared.json").read_text())
     command = [str(runner), "--root", str(root)]
-    write_changed(config["config"] / "herdr-core/config.toml",
-                  "socket = " + json.dumps(str(config["socket"])) + "\n"
-                  + "notes = false\n"
-                  + "shell = " + json.dumps([*command, "_recover"]) + "\n")
+    core_path = config["config"] / "herdr-core/config.toml"
+    core_settings = tomlkit.parse(core_path.read_text() if core_path.exists() else "")
+    core_settings.update(socket=str(config["socket"]), notes=False, shell=[*command, "_recover"])
+    write_changed(core_path, tomlkit.dumps(core_settings))
     programs_path = config["app"] / "programs.json"
     program_settings = json.loads(programs_path.read_text()) if programs_path.exists() else {}
     programs = program_settings.setdefault("programs", {})
@@ -89,28 +104,31 @@ def prepare(config, workspace, runner):
 
     # Each lab shell sources the person's ordinary shell setup, then selects the
     # lab's session entrypoints for interactive commands in that shell only.
-    original = Path(os.environ.get("HERDR_LAB_USER_ZDOTDIR", os.environ.get("ZDOTDIR", str(Path.home()))))
-    if original == config["shell"]:
-        original = Path.home()
+    original = shlex.quote(str(user_zdotdir(config)))
+    shell = shlex.quote(str(config["shell"]))
     for filename in (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"):
-        source = shlex.quote(str(original / filename))
-        content = f"[[ ! -r {source} ]] || source {source}\n"
+        # A user's .zshenv may relocate the remaining files, and those files may
+        # source helpers relative to ZDOTDIR. Keep their setting between stages,
+        # while zsh itself continues through the Lab startup wrappers.
+        content = f'''[[ -n "${{HERDR_LAB_USER_ZDOTDIR+x}}" ]] || HERDR_LAB_USER_ZDOTDIR={original}
+ZDOTDIR="$HERDR_LAB_USER_ZDOTDIR"
+[[ ! -r "$ZDOTDIR/{filename}" ]] || source "$ZDOTDIR/{filename}"
+export HERDR_LAB_USER_ZDOTDIR="${{ZDOTDIR-$HOME}}"
+export ZDOTDIR={shell}
+'''
         if filename == ".zshrc":
             content += "path=(" + shlex.quote(str(config["bin"])) + " $path)\n"
-            classifier = shlex.join([sys.executable, str(Path(__file__).with_name("tycsnap-codex.py")), "--tui"])
+            codex_classifier = shlex.join([sys.executable, str(Path(__file__).with_name("tycsnap-codex.py")), "--tui"])
+            claude_classifier = shlex.join([sys.executable, str(Path(__file__).with_name("claude_lane.py")), "tui"])
             content += '''_herdr_lab_agent() {
-  local tool="$1" arg interactive=true
+  local tool="$1" interactive=true
   shift
   [[ -t 0 && -t 1 ]] || interactive=false
   if [[ "$tool" == codex ]]; then
 '''
-            content += f'    {classifier} "$@" || interactive=false\n'
-            content += '''  else
-    for arg in "$@"; do
-      [[ "$arg" == (-p|--print|-v|--version|-h|--help) ]] && interactive=false
-    done
-    [[ "${1:-}" == (mcp|config|update|doctor|install|setup-token|plugin|migrate-installer) ]] && interactive=false
-  fi
+            content += f'    {codex_classifier} "$@" || interactive=false\n'
+            content += f'  else\n    {claude_classifier} "$@" || interactive=false\n'
+            content += '''  fi
   if $interactive && [[ -n "${HC_TERMINAL_ID:-}" && "${HC_TERMINAL_SOCKET:-}" == "${HC_SOCKET:-}" ]]; then
     exec flakelab sessions --here "$tool" -- "$@"
   fi
@@ -140,7 +158,7 @@ def environment(config):
         "FLAKELAB_SESSION_SCOPE": "host",
         "FLAKELAB_STATE_ROOT": str(config["root"] / "sessions"),
         "FLAKELAB_CLAUDE_SELECTION_DIR": str(config["root"] / "selection"),
-        "HERDR_LAB_USER_ZDOTDIR": env.get("HERDR_LAB_USER_ZDOTDIR", env.get("ZDOTDIR", str(Path.home()))),
+        "HERDR_LAB_USER_ZDOTDIR": str(user_zdotdir(config)),
         "ZDOTDIR": str(config["shell"]),
         "PATH": str(config["bin"]) + os.pathsep + env.get("PATH", ""),
     })

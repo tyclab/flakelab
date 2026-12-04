@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +37,9 @@ class LabTests(unittest.TestCase):
     def run_lab_shell(self, command):
         original = self.root / "user-shell"
         original.mkdir(exist_ok=True)
+        zshenv = original / ".zshenv"
+        if not zshenv.exists():
+            zshenv.write_text("setopt no_global_rcs\n")
         with patch.dict(os.environ, {"HERDR_LAB_USER_ZDOTDIR": str(original)}):
             lab.prepare(self.config, self.workspace, self.runner)
         calls = self.root / "shell-calls.jsonl"
@@ -47,13 +51,15 @@ class LabTests(unittest.TestCase):
                            f"with open({str(calls)!r}, 'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n")
         wrapper.chmod(0o700)
         environment = {"PATH": os.environ["PATH"], "HOME": str(original),
+                       "ZDOTDIR": str(self.config["shell"]),
+                       "__ETC_ZSHENV_SOURCED": "1", "__NIXOS_SET_ENVIRONMENT_DONE": "1",
                        "HC_SOCKET": "/test/core.sock", "HC_TERMINAL_SOCKET": "/test/core.sock",
                        "HC_TERMINAL_ID": "t1"}
-        script = "source " + shlex.quote(str(self.config["shell"] / ".zshrc")) + "\n" + command
+        script = command
         script += "\nprint continued > " + shlex.quote(str(after)) + "\n"
         master, slave = pty.openpty()
         try:
-            result = subprocess.run(["zsh", "-f", "-c", script], env=environment,
+            result = subprocess.run(["zsh", "-ilc", script], env=environment,
                                     stdin=slave, stdout=slave, stderr=slave, timeout=10)
         finally:
             os.close(slave)
@@ -75,6 +81,25 @@ class LabTests(unittest.TestCase):
                 calls, continued = self.run_lab_shell(tool)
                 self.assertFalse(continued)
                 self.assertEqual(calls, [["sessions", "--here", tool, "--"]])
+
+    def test_user_zshenv_can_relocate_startup_files_without_losing_lab_commands(self):
+        original = self.root / "user-shell"
+        relocated = self.root / "my zsh configuration"
+        original.mkdir()
+        relocated.mkdir()
+        events = self.root / "startup-events"
+        event_path = shlex.quote(str(events))
+        (original / ".zshenv").write_text(
+            "setopt no_global_rcs\nexport ZDOTDIR=" + shlex.quote(str(relocated)) + "\n")
+        (relocated / ".zprofile").write_text(f"print profile >> {event_path}\n")
+        (relocated / ".zshrc").write_text('source "$ZDOTDIR/helper.zsh"\n')
+        (relocated / "helper.zsh").write_text(f"print rc >> {event_path}\n")
+        (relocated / ".zlogin").write_text(f"print login >> {event_path}\n")
+        (relocated / ".zlogout").write_text(f"print logout >> {event_path}\n")
+        calls, continued = self.run_lab_shell("codex --version")
+        self.assertTrue(continued)
+        self.assertEqual(calls, [["sessions", "--tab-state", "codex", "--version"]])
+        self.assertEqual(events.read_text().splitlines(), ["profile", "rc", "login", "logout"])
 
     def test_lab_selects_its_own_core_desktop_and_snapshot_paths(self):
         with patch.dict(os.environ, {"HC_SOCKET": "/live/core.sock", "HC_SESSION": "default",
@@ -99,7 +124,6 @@ class LabTests(unittest.TestCase):
         programs_path.write_text(json.dumps(programs))
         lab.prepare(self.config, self.workspace, self.runner)
         self.assertEqual(json.loads(shared.read_text())["layout"], "chosen-later")
-        import tomllib
         core = tomllib.loads((self.config["config"] / "herdr-core/config.toml").read_text())
         self.assertEqual(core["shell"], [str(self.runner), "--root", str(self.config["root"]), "_recover"])
         self.assertEqual(core["socket"], str(self.config["socket"]))
@@ -109,15 +133,46 @@ class LabTests(unittest.TestCase):
         self.assertEqual(programs["codex"]["name"], "My Codex")
         self.assertEqual(programs["shell"]["run"], ["zsh"])
 
+    def test_core_configuration_preserves_user_settings_and_unicode_paths(self):
+        self.config = lab.settings(self.root / 'a lab; "🐙"')
+        lab.prepare(self.config, self.workspace, self.runner)
+        path = self.config["config"] / "herdr-core/config.toml"
+        path.write_text(path.read_text() + "\n# My typing pause\ndraft_wait = 120\n")
+        updated_runner = self.root / "updated runner 🐙"
+        lab.prepare(self.config, self.workspace, updated_runner)
+        content = path.read_text()
+        core = tomllib.loads(content)
+        self.assertIn("# My typing pause\ndraft_wait = 120", content)
+        self.assertEqual(core["draft_wait"], 120)
+        self.assertEqual(core["shell"], [str(updated_runner), "--root", str(self.config["root"]), "_recover"])
+
+    def test_invalid_user_core_configuration_is_not_replaced(self):
+        lab.prepare(self.config, self.workspace, self.runner)
+        path = self.config["config"] / "herdr-core/config.toml"
+        invalid = 'shell = ["unfinished"\n'
+        path.write_text(invalid)
+        with self.assertRaises(ValueError):
+            lab.prepare(self.config, self.workspace, self.runner)
+        self.assertEqual(path.read_text(), invalid)
+
     def test_core_does_not_inherit_the_calling_agent_or_provider(self):
         env = lab.environment(self.config)
         env.update(CODEX_THREAD_ID="outer", CLAUDE_CODE_SESSION_ID="outer", ANTHROPIC_API_KEY="test-value",
-                   HC_TERMINAL_ID="t1", WT_SESSION="outer", XDG_CONFIG_HOME="/user/config")
+                   HC_TERMINAL_ID="t1", WT_SESSION="outer", XDG_CONFIG_HOME="/user/config",
+                   CLAUDECODE="1", CLAUDE_CODE_ENTRYPOINT="cli", CLAUDE_CODE_CHILD_SESSION="1",
+                   CLAUDE_CODE_RESUME_PROMPT="outer turn", TYCSWAP_START_HOLD="outer hold",
+                   TYCSWAP_START_FAMILY="fable", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+                   CODEX_HOME="/user/codex", TYCSWAP_NO_PROMPT="1")
         with patch.object(lab.subprocess, "run") as run:
             lab.start_core(self.config, env)
         child = run.call_args.kwargs["env"]
-        for key in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "ANTHROPIC_API_KEY", "HC_TERMINAL_ID", "WT_SESSION"):
+        for key in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "ANTHROPIC_API_KEY", "HC_TERMINAL_ID", "WT_SESSION",
+                    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_CHILD_SESSION",
+                    "CLAUDE_CODE_RESUME_PROMPT", "TYCSWAP_START_HOLD", "TYCSWAP_START_FAMILY"):
             self.assertNotIn(key, child)
+        self.assertEqual(child["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+        self.assertEqual(child["TYCSWAP_NO_PROMPT"], "1")
+        self.assertEqual(child["CODEX_HOME"], "/user/codex")
         self.assertEqual(child["XDG_CONFIG_HOME"], str(self.config["config"]))
         restored = lab.agent_environment(child)
         self.assertEqual(restored["XDG_CONFIG_HOME"], "/user/config")

@@ -9,6 +9,7 @@ can reach the live core, the Codex server, tmux or the real process list.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import copy
 import importlib.util
@@ -718,6 +719,20 @@ class RecoverTest(Case):
         lead = self.core.add(labels={**codex(SID_A), "flakelab.model": "m1", "flakelab.effort": "high"})
         self.assertEqual(self.recover(lead).stdout, US.join(["codex", SID_A, "gpt-new", "xhigh"]) + "\n")
 
+    def test_native_selection_changed_after_the_last_turn_survives_server_loss(self):
+        self.rollout(SID_A, ("old-model", "low"))
+        lead = self.core.add(labels={**codex(SID_A), "flakelab.identity-source": "native",
+                                     "flakelab.model": "chosen-model", "flakelab.effort": "high"})
+        self.assertEqual(self.recover(lead).stdout, US.join(["codex", SID_A, "chosen-model", "high"]) + "\n")
+
+    def test_native_configured_selection_wins_over_observation_and_turn_history(self):
+        self.rollout(SID_A, ("old-model", "low"))
+        with self.environ(), mock.patch("codex_threads.Server") as server:
+            server.return_value.call.return_value = {"thread": {"model": "current-model", "reasoningEffort": None}}
+            server.return_value.need.side_effect = lambda value, key, *_: value[key]
+            self.assertEqual(herdr_host.codex_selection(SID_A, ("observed-model", "high")), ("current-model", ""))
+            server.return_value.call.assert_called_once_with("thread/read", {"threadId": SID_A, "includeTurns": False})
+
     def test_no_binding_exits_3_quietly(self):
         proc = self.recover(self.core.add())
         self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (3, "", ""))
@@ -826,15 +841,34 @@ class SessionsTest(Case):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         command = self.calls("terminal.run")[0]["argv"][2]
         self.assertIn("FLAKELAB_CLAUDE_PROMPT_PID=$PPID", command)
-        self.assertIn("/lib/claude_lane.py launch --", command)
+        self.assertIn("/lib/claude_lane.py launch-file --", command)
+        import shlex
+        self.assertEqual(json.loads(Path(shlex.split(command)[-1]).read_text())["args"], [])
 
     def test_interactive_claude_arguments_and_provider_reach_the_hook_launcher(self):
         proc = self.sessions("--start", "claude", str(self.work), "--detach", "--", "--model", "fable",
                              ANTHROPIC_API_KEY="fixture-only")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         started = self.calls("terminal.run")[0]
-        self.assertIn("/lib/claude_lane.py launch ANTHROPIC_API_KEY -- --model fable", started["argv"][2])
+        self.assertIn("/lib/claude_lane.py launch-file ANTHROPIC_API_KEY --", started["argv"][2])
+        import shlex
+        context = Path(shlex.split(started["argv"][2])[-1])
+        self.assertEqual(json.loads(context.read_text())["args"], ["--model", "fable"])
         self.assertEqual(started["env"]["ANTHROPIC_API_KEY"], "fixture-only")
+
+    def test_claude_inline_settings_never_enter_persisted_terminal_arguments(self):
+        value = {"env": {"FIXTURE_SECRET": "private-test-value"}, "permissions": {"defaultMode": "plan"}}
+        proc = self.sessions("--start", "claude", str(self.work), "--detach", "--", "--settings", json.dumps(value))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        started = self.calls("terminal.run")[0]
+        self.assertNotIn("private-test-value", json.dumps(started))
+        import shlex
+        context = Path(shlex.split(started["argv"][2])[-1])
+        args = json.loads(context.read_text())["args"]
+        settings = Path(args[args.index("--settings") + 1])
+        self.assertEqual(json.loads(settings.read_text()), value)
+        self.assertEqual((context.stat().st_mode & 0o777, settings.stat().st_mode & 0o777,
+                          context.parent.stat().st_mode & 0o777), (0o600, 0o600, 0o700))
 
     def test_recover_without_a_binding_opens_the_login_shell_on_the_saved_path(self):
         saved = f"{self.tmp}/herdr-path{os.pathsep}{SYSTEM_PATH}"
@@ -927,6 +961,39 @@ class SessionsTest(Case):
     def test_open_skips_a_session_a_live_terminal_holds(self):
         proc = self.open_saved()
         self.assertIn(f"codex {SID_D} already has a Herdr terminal", proc.stderr)
+
+    def test_open_rejoins_a_loaded_conversation_without_a_viewer(self):
+        rollout = self.rollout(SID_C, ("native-model", "high"))
+        proc = self.tmp / "proc/4242"
+        (proc / "fd").mkdir(parents=True)
+        (proc / "cwd").symlink_to(self.work)
+        (proc / "cmdline").write_bytes(b"codex\0app-server\0--listen\0unix://fixture\0")
+        (proc / "fd/8").symlink_to(rollout)
+        (self.bin / "pgrep").write_text("#!/usr/bin/env zsh\n[[ $* == *codex* ]] && print 4242\n")
+        opened = self.open_saved()
+        self.assertIn(f"codex {SID_C} resumed in Herdr terminal", opened.stdout)
+        self.assertEqual(len(self.calls("terminal.run")), 1)
+
+    def test_simultaneous_opens_reuse_one_terminal(self):
+        saved = self.tmp / "saved.txt"
+        saved.write_text(f"codex  {self.work}  {SID_C}\n")
+        gate = self.tmp / "gathered"
+        gate.mkdir()
+        # Both callers finish their original host snapshot before either creates
+        # a terminal. The creation path must recheck under one conversation lock.
+        (self.bin / "pgrep").write_text(
+            f"#!{sys.executable}\nimport os,time\nfrom pathlib import Path\n"
+            f"gate=Path({str(gate)!r}); (gate/str(os.getpid())).touch()\n"
+            "until=time.monotonic()+5\n"
+            "while len(list(gate.iterdir())) < 2 and time.monotonic() < until: time.sleep(.01)\n")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            answers = list(pool.map(lambda i: self.sessions("--open", str(saved),
+                                                           XDG_STATE_HOME=str(self.tmp / f"caller-{i}")), range(2)))
+        for answer in answers:
+            self.assertEqual(answer.returncode, 0, answer.stderr)
+        self.assertEqual(len(self.calls("terminal.run")), 1)
+        addresses = [re.search(r"resumed in Herdr terminal (t\d+)", answer.stdout)[1] for answer in answers]
+        self.assertEqual(addresses[0], addresses[1])
 
     def claude_transcript(self):
         project = self.home / ".claude/projects/x"

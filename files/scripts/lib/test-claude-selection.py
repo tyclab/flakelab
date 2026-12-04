@@ -53,6 +53,13 @@ class SelectionTest(unittest.TestCase):
         self.assertTrue(selection.capture({key: value for key, value in PAYLOAD.items() if key != "effort"}))
         self.assertEqual(selection.read(SID), ("claude-fable-5-2", ""))
 
+    def test_managed_session_keeps_only_the_private_launch_record_pointer(self):
+        with mock.patch.dict(os.environ, {"FLAKELAB_CLAUDE_CONTEXT": "/private/launch.json"}):
+            selection.capture(PAYLOAD)
+        self.assertEqual(json.loads(self.record().read_text())["launch_context"], "/private/launch.json")
+        selection.capture(PAYLOAD)
+        self.assertNotIn("launch_context", json.loads(self.record().read_text()))
+
     def test_what_names_no_valid_selection_is_not_recorded(self):
         for payload in ([], {**PAYLOAD, "session_id": "../outside"}, {**PAYLOAD, "session_id": SID.upper()},
                         {**PAYLOAD, "model": {"id": "--dangerously-skip-permissions"}},

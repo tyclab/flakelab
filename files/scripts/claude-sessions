@@ -141,7 +141,7 @@ WINDOW_HOST=tmux
 START_PARENT=""
 typeset -a HERE_ARGS=()
 # What new_window records on a Herdr terminal: its labels and placement.
-HOST_TOOL=""; HOST_SESSION=""; HOST_MODEL=""; HOST_EFFORT=""; HOST_LEAD=false; HOST_NAME=""
+HOST_TOOL=""; HOST_SESSION=""; HOST_MODEL=""; HOST_EFFORT=""; HOST_LEAD=false; HOST_NAME=""; HOST_REUSE=false
 # Seconds a lane's window must survive: a `codex resume` that cannot open its
 # conversation ended within 1.0 s in three runs. The env var is a test seam.
 LANE_SETTLE="${FLAKELAB_SESSIONS_SETTLE:-3}"
@@ -478,6 +478,16 @@ claude_window_environment() {
   done
 }
 
+# Only a private record's path enters Herdr's persisted command. Native settings
+# can contain provider credentials, and the same record supplies crash recovery.
+claude_launch_command() {
+  local dir="$1" context
+  shift
+  context="$({ if (( $# )); then printf '%s\0' "$@"; fi } | python3 "${SCRIPT_DIR}/lib/claude_lane.py" prepare --cwd "$dir")" || return $?
+  local -a command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch-file "${provider_keys[@]}" -- "$context")
+  print -r -- "exec ${(j: :)${(@q)command}}"
+}
+
 tmux_window() {
   if (( ${#PRIVATE_WINDOW_ENV} )); then
     python3 "${SCRIPT_DIR}/lib/claude_lane.py" window "${PRIVATE_WINDOW_ENV[@]}" -- "$@"
@@ -508,6 +518,7 @@ new_window() {
     [[ -n "$HOST_EFFORT" ]] && run+=(--effort "$HOST_EFFORT")
     [[ -n "$START_PARENT" ]] && run+=(--parent "$START_PARENT")
     $HOST_LEAD && run+=(--lead)
+    $HOST_REUSE && run+=(--reuse)
     # tmux's -e pairs; private values go by name and travel over the core's socket.
     for pair in "${WINDOW_ENV[@]}"; do [[ "$pair" == -e ]] || run+=(--set "$pair"); done
     for pair in "${PRIVATE_WINDOW_ENV[@]}"; do run+=(--env "$pair"); done
@@ -985,8 +996,7 @@ herdr_view() {
   if [[ "$tool" == codex ]]; then
     python3 "${SCRIPT_DIR}/lib/tycsnap-codex.py" --tui "$@" || interactive=false
   else
-    for arg in "$@"; do [[ "$arg" == (-p|--print|-v|--version|-h|--help) ]] && interactive=false; done
-    [[ "${1:-}" == (mcp|config|update|doctor|install|setup-token|plugin|migrate-installer) ]] && interactive=false
+    python3 "${SCRIPT_DIR}/lib/claude_lane.py" tui "$@" || interactive=false
   fi
   if ! $interactive; then
     [[ "$tool" == claude ]] && exec claude "$@"
@@ -998,8 +1008,7 @@ herdr_view() {
     [[ -z "${CODEX_HOME:-}" ]] || WINDOW_ENV=(-e "CODEX_HOME=${CODEX_HOME}")
   else
     claude_window_environment || return $?
-    command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- "$@")
-    cmd="exec ${(j: :)${(@q)command}}"
+    cmd="$(claude_launch_command "$PWD" "$@")" || return $?
     # A bare `claude` keeps the launcher's model prompt, which asks only when
     # its parent process is the marked one: the terminal's parent, after exec.
     (( $# == 0 )) && [[ -t 0 && -t 1 ]] && cmd='export FLAKELAB_CLAUDE_PROMPT_PID=$PPID; '"$cmd"
@@ -1163,7 +1172,13 @@ resume_command() {
     claude_selection "$sid"
     [[ -n "$model" ]] && selection+=(--model "$model")
     [[ -n "$effort" ]] && selection+=(--effort "$effort")
-    command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- --resume "$sid" "${selection[@]}")
+    local context
+    context="$(python3 "${SCRIPT_DIR}/lib/claude_lane.py" context "$sid" "${HC_TERMINAL_ID:-}")" || return $?
+    if [[ -n "$context" ]]; then
+      command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" restore "$context" "$sid" "$model" "$effort" -- "${provider_keys[@]}")
+    else
+      command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- --resume "$sid" "${selection[@]}")
+    fi
     cmd="exec ${(j: :)${(@q)command}}"
     mark="claude:${sid}"
   elif [[ "$WINDOW_HOST" == herdr ]]; then
@@ -1195,6 +1210,7 @@ mark_restored() {
 
 resume_window() {
   local tool="$1" name="$2" dir="$3" sid="$4" group="$5" profile="$6" model="${7:-}" effort="${8:-}" cmd wid mark
+  local HOST_REUSE=true
   local -a WINDOW_ENV=() PRIVATE_WINDOW_ENV=() provider_keys=()
   resume_command "$tool" "$sid" "$group" "$profile" || return $?
   HOST_TOOL="$tool" HOST_SESSION="$sid" HOST_MODEL="$model" HOST_EFFORT="$effort" HOST_LEAD=true
@@ -1342,12 +1358,19 @@ open_tabs() {
 # resumes nothing: a core that starts later recovers its kept terminals itself.
 open_herdr() {
   local pair tool cwd sid group profile row p age wid wname dir mark n=0
+  local -a args=()
   local -A running=() bound=()
   collect_pairs || return 1
   herdr_host windows >/dev/null || { print -ru2 -- "Error: Herdr is not reachable; nothing was resumed"; return 1 }
   gather 2>/dev/null
   for row in "${ROWS[@]}"; do
     IFS="$US" read -r tool p age sid cwd wid wname group profile <<<"$row"
+    # A shared-server rollout is a loaded conversation, not a foreground view.
+    # A previous /new conversation needs a new viewer even while it stays loaded.
+    if [[ "$tool" == codex ]]; then
+      args=( "${(@0)$(<"${PROC_ROOT}/${p}/cmdline")}" ) 2>/dev/null
+      (( ${args[(Ie)app-server]} > 0 )) && continue
+    fi
     [[ -n "$sid" ]] && running[$sid]="$p"
   done
   for mark in "${(v)WINDOW_SESSION[@]}"; do bound[${mark#claude:}]=1; done
@@ -1482,13 +1505,20 @@ start_claude_lane() {
   local -a provider_keys=()
   local helper="${SCRIPT_DIR}/lib/claude_lane.py"
   claude_window_environment || return $?
-  local -a command=(python3 "$helper" launch "${provider_keys[@]}" -- "${args[@]}" --)
-  cmd="exec ${(j: :)${(@q)command}}"
-  if [[ -n "$LANE_PROMPT_FILE" ]]; then
-    # Only the file name is stored in tmux's pane_start_command.
-    cmd+=' "$(cat -- '${(q)${LANE_PROMPT_FILE:a}}')"'
+  if [[ "$WINDOW_HOST" == herdr ]]; then
+    local prompt="$LANE_PROMPT"
+    if [[ -n "$LANE_PROMPT_FILE" ]]; then
+      prompt="$(cat -- "$LANE_PROMPT_FILE")" || return $?
+    fi
+    cmd="$(claude_launch_command "$dir" "${args[@]}" -- "$prompt")" || return $?
   else
-    cmd+=" ${(q)LANE_PROMPT}"
+    local -a command=(python3 "$helper" launch "${provider_keys[@]}" -- "${args[@]}" --)
+    cmd="exec ${(j: :)${(@q)command}}"
+    if [[ -n "$LANE_PROMPT_FILE" ]]; then
+      cmd+=' "$(cat -- '${(q)${LANE_PROMPT_FILE:a}}')"'
+    else
+      cmd+=" ${(q)LANE_PROMPT}"
+    fi
   fi
   HOST_TOOL=claude HOST_SESSION="$sid" HOST_MODEL="$LANE_MODEL" HOST_EFFORT="$LANE_EFFORT" HOST_NAME="$LANE_NAME"
   wid="$(new_window "$name" "$dir" "$cmd")" || return 1
@@ -2116,8 +2146,7 @@ start_session() {
     if [[ "$START_TOOL" == claude ]]; then
       local -a provider_keys=() command=()
       claude_window_environment || return $?
-      command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- "${START_ARGS[@]}")
-      cmd="exec ${(j: :)${(@q)command}}"
+      cmd="$(claude_launch_command "$dir" "${START_ARGS[@]}")" || return $?
       (( ${#START_ARGS} == 0 )) && cmd='export FLAKELAB_CLAUDE_PROMPT_PID=$PPID; '"$cmd"
     else
       cmd="$(codex_wrapped_command "${START_ARGS[@]}")"

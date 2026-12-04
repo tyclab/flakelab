@@ -5,7 +5,10 @@
   workspace,
 }:
 let
-  python = pkgs.python3.withPackages (ps: [ ps.pyte ]);
+  python = pkgs.python3.withPackages (ps: [
+    ps.pyte
+    ps.tomlkit
+  ]);
   claudeLauncher = pkgs.runCommand "herdr-lab-claude" { } ''
     mkdir -p "$out/bin"
     substitute ${../files/scripts/claude-start-launcher} "$out/bin/claude" \

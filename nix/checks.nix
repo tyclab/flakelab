@@ -196,7 +196,7 @@ in
     (pkgs.python3.withPackages (ps: [ ps.pyte ]))
     pkgs.tmux
   ] "herdr-host";
-  herdr-lab = suiteCheckWith [ pkgs.python3 ] "herdr-lab";
+  herdr-lab = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-lab";
   herdr-lab-package = pkgs.runCommand "herdr-lab-package-check" { } ''
     ${self.packages.${system}.herdr-lab}/bin/herdr-lab --help > $out
   '';

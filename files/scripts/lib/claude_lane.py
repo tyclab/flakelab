@@ -150,6 +150,10 @@ def explicit_identity(keys):
 
 
 def launch(keys, args):
+    if os.environ.get("HC_TERMINAL_ID") and not os.environ.get("FLAKELAB_CLAUDE_CONTEXT"):
+        from claude_launch import CONTEXT_ENV, prepare, read
+        os.environ[CONTEXT_ENV] = prepare(args)
+        args = read(os.environ[CONTEXT_ENV])
     env = {k: v for k, v in os.environ.items() if not provider_key(k) or k in keys}
     # An explicit profile or authentication mode belongs to the caller. The
     # managed PATH launcher handles ordinary starts; a custom identity runs
@@ -165,8 +169,6 @@ def launch(keys, args):
 def session_settings(args):
     """Add the owned terminal's native identity hook to this launch's settings."""
     options = args[:args.index("--")] if "--" in args else args
-    if "--bare" in options:
-        return args
     address, socket = os.environ.get("HC_TERMINAL_ID"), os.environ.get("HC_TERMINAL_SOCKET")
     if not address or not socket:
         return args
@@ -174,6 +176,16 @@ def session_settings(args):
     with Core(socket) as core:
         terminal = core.call("terminal.get", {"terminal": address})
     if (terminal.get("labels") or {}).get("flakelab.tool") != "claude":
+        return args
+    from claude_launch import CONTEXT_ENV, CONTEXT_LABEL, prepare, read
+    path = os.environ.get(CONTEXT_ENV)
+    if not path:
+        path = prepare(args)
+        os.environ[CONTEXT_ENV] = path
+        args = read(path)
+    with Core(socket) as core:
+        core.call("terminal.label", {"terminal": address, "labels": {CONTEXT_LABEL: path}})
+    if "--bare" in options:
         return args
     result, settings_arg = [], None
     position = 0
@@ -373,7 +385,34 @@ def new_window(keys, args):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "turn":
+    if sys.argv[1] in ("tui", "prepare", "context", "launch-file", "restore"):
+        from herdr_core import Refusal
+        import claude_launch
+        try:
+            action, args = sys.argv[1], sys.argv[2:]
+            if action == "tui":
+                sys.exit(0 if claude_launch.interactive(args) else 1)
+            elif action == "prepare":
+                if len(args) != 2 or args[0] != "--cwd":
+                    raise Refusal("prepare needs --cwd and NUL-delimited arguments on stdin")
+                data = sys.stdin.buffer.read()
+                values = [os.fsdecode(value) for value in data.removesuffix(b"\0").split(b"\0")] if data else []
+                print(claude_launch.prepare(values, args[1]))
+            elif action == "context":
+                print(claude_launch.context(*args))
+            elif action == "launch-file":
+                boundary = args.index("--")
+                path = args[boundary + 1]
+                os.environ[claude_launch.CONTEXT_ENV] = path
+                launch(args[:boundary], claude_launch.read(path))
+            else:
+                boundary = args.index("--")
+                path, sid, model, effort = args[:boundary]
+                os.environ[claude_launch.CONTEXT_ENV] = path
+                launch(args[boundary + 1:], claude_launch.restore(path, sid, model, effort))
+        except (Refusal, OSError, ValueError) as error:
+            sys.exit(f"Claude launch context could not be prepared: {error}")
+    elif sys.argv[1] == "turn":
         print(last_turn(Path(sys.argv[2])))
     elif sys.argv[1] == "prompted":
         sys.exit(0 if prompted(Path(sys.argv[2]), float(sys.argv[3])) else 1)

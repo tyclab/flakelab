@@ -46,7 +46,10 @@ def capture(payload):
     try:
         with tempfile.NamedTemporaryFile("w", dir=base, prefix=".", suffix=".tmp", delete=False) as stream:
             name = stream.name
-            json.dump({"model": model, "effort": effort}, stream)
+            value = {"model": model, "effort": effort}
+            if os.environ.get("FLAKELAB_CLAUDE_CONTEXT"):
+                value["launch_context"] = os.environ["FLAKELAB_CLAUDE_CONTEXT"]
+            json.dump(value, stream)
         os.replace(name, path)
         name = None
     finally:
