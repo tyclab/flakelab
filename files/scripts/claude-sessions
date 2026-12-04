@@ -1060,6 +1060,9 @@ print_recent() {
     [[ -n "$(profile_group "$profile")" ]] && default_copy "$sid" && continue
     [[ -n "${live[claude${US}${sid}${US}${profile}]:-}" || -n "${seen[claude${US}${sid}${US}${profile}]:-}" ]] && continue
     seen[claude${US}${sid}${US}${profile}]=1
+    # Open in Herdr (the Herdr backend passes the ids): running, not stopped. Marked
+    # seen first, so the state root's copy below is skipped as a listed one's is.
+    [[ ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
     cwd="$(tail -n 50 "$f" | jq -R -r 'fromjson? | .cwd? // empty' 2>/dev/null | tail -n 1)"
     group="$(profile_group "$profile")"
     recent_add "$f" claude "$cwd" "$sid" "" "$group" "$profile"
@@ -1069,6 +1072,7 @@ print_recent() {
     [[ -n "$sid" ]] || continue
     [[ -n "${live[codex${US}${sid}${US}]:-}" ]] && continue
     seen[codex${US}${sid}${US}]=1
+    [[ ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
     cwd="$(head -n 5 "$f" | jq -R -r 'fromjson? | select(.type? == "session_meta") | .payload.cwd? // empty' 2>/dev/null | head -n 1)"
     recent_add "$f" codex "$cwd" "$sid"
   done
