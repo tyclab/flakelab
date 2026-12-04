@@ -2,259 +2,95 @@
 
 ## WSL mount guard fails to start on NixOS (worked around)
 
-WSL generates `wsl-mnt-guard.service` with `ExecStart=/bin/true`. That path
-does not exist on NixOS, so the guard fails with `203/EXEC` and
-`flakelab update` exits 4 even after activating the new generation.
-
-The WSL target supplies a systemd drop-in that resets only `ExecStart` to
-the Nix-store `true` executable. WSL still owns the mount condition,
-ordering and shutdown action, including its configured automount root.
-An already-active guard is not restarted during a switch: its `ExecStop`
-changes mount propagation and belongs at shutdown. The Proxmox target
-does not receive this drop-in.
-
-After updating, `systemctl status wsl-mnt-guard.service` should show
-`active (exited)` and `flakelab update` should finish successfully. No
-WSL shutdown is needed to apply the workaround. The generated unit comes
-from [WSL's init](https://github.com/microsoft/WSL/blob/master/src/linux/init/init.cpp).
+WSL generates `wsl-mnt-guard.service` with `ExecStart=/bin/true`, a path NixOS
+does not have, so the guard fails with `203/EXEC` and `flakelab update` exits 4.
+The WSL target ships a drop-in that points `ExecStart` at the Nix store's
+`true`. After an update `systemctl status wsl-mnt-guard.service` shows
+`active (exited)`; no WSL shutdown is needed. The workaround is still needed on
+WSL 3.0.3.
 
 ## WSL interop during provisioning
 
-On WSL 2.7.10 and 2.7.11, provisioning or stopping a systemd distro could remove
-`WSLInterop` from the VM-wide `binfmt_misc` registry. Windows executables then
-failed with `exec format error`; recovery required `wsl --shutdown` from Windows.
-Those observations describe the old releases, not a verified failure on WSL 3.
+Windows executables fail with `exec format error` when the `WSLInterop` entry
+is gone from the VM's `binfmt_misc` registry. WSL 2.7.10 and 2.7.11 lost it
+when a systemd distro was provisioned or stopped; WSL 3.0.3 protects it.
 
-Stable [WSL 3.0.3](https://github.com/microsoft/WSL/releases/tag/3.0.3) includes
-[the registry protection](https://github.com/microsoft/WSL/pull/40621) first
-shipped in the 2.9.3 prerelease. Its
-[writable shadow status file](https://github.com/microsoft/WSL/pull/41808) also
-fixes the earlier `systemd-binfmt` read-only startup failure: writes succeed
-without flushing the shared registry, and WSL restores its interpreter entry.
-There is no need to disable `protectBinfmt` for that old failure.
-
-On 2026-10-25 `flakelab test-provision` imported, verified and unregistered a
-sibling distro on WSL 3.0.3 from a running flakelab session; the `WSLInterop`
-entry kept its `PF` flags and Windows executables answered throughout. Keep
-provisioning tests in a disposable session anyway: `flakelab build-distro` and
-`flakelab test-provision` perform distro lifecycle operations, and
-`wsl --shutdown` still ends every active WSL session.
-
-A missing handler and a stale `WSL_INTEROP` socket are different failures.
-Check the handler and whether the inherited socket exists before assuming that
-Windows integration is unavailable. A successful command through a live socket
-proves interop works; it does not prove an authenticated browser connection.
-Do not manually replace WSL's VM-wide handler or disable its protection.
-
-The [mount-guard workaround](#wsl-mount-guard-fails-to-start-on-nixos-worked-around)
-remains necessary on 3.0.3: WSL still generates `ExecStart=/bin/true`, which this
-NixOS installation does not provide.
-
----
+- Recovery: `wsl --shutdown` from Windows. It ends every WSL session.
+- Run `flakelab build-distro` and `flakelab test-provision` in a disposable
+  session: they create and stop distros.
+- A missing handler and a stale `WSL_INTEROP` socket are different failures:
+  check both before deciding that Windows integration is down.
+- Never replace WSL's handler by hand or disable its protection.
 
 ## No user manager: `user@<uid>.service` fails with `Permission denied`
 
-### Symptom
+**Symptom.** On some starts no user unit runs: `ssh-add` prints
+`Error connecting to agent`, `systemctl --user` cannot connect, and the journal
+has `Failed to create /<cgroup>/user.slice/…/init.scope control group:
+Permission denied`. `cat /proc/1/cgroup` reads `0::/<cgroup>/init.scope`
+instead of `0::/init.scope`.
 
-On some starts of a distro and not others, no user unit runs. `ssh-add` prints
-`Error connecting to agent: No such file or directory`, `systemctl --user`
-cannot connect to the user scope bus, and the journal has, per login:
+**Cause.** WSL starts a distro in the cgroup of the process that launches it.
+Another program in the VM (seen with an endpoint-security agent) can put that
+launcher into a cgroup only root may enter, and the user manager cannot reach
+its own cgroup below it. Which distro starts first decides, so the same box
+works one day and not the next.
 
-```text
-systemd[…]: Failed to create /<cgroup>/user.slice/user-1000.slice/user@1000.service/init.scope control group: Permission denied
-systemd[…]: Failed to allocate manager object: Permission denied
-```
+**Fix.** `flakelab-wsl-init-cgroup` moves the distro into a cgroup of its own
+before systemd starts; `flakelab doctor` reports it under "systemd cgroup". A
+distro from before that fix: `flakelab update`, then `wsl --shutdown` from
+Windows.
 
-`cat /proc/1/cgroup` reads `0::/<cgroup>/init.scope`, not `0::/init.scope`, and
-`ls -ld /sys/fs/cgroup/<cgroup>` shows a directory only root may enter.
+If `/proc/1/comm` is not `systemd`, WSL started the distro without systemd:
+restore `[boot] systemd=true` in `/etc/wsl.conf`, then `wsl --shutdown`.
 
-A `/proc/1/comm` other than `systemd` is a different case that loses the same
-user units: WSL started the distro with its own init as PID 1, which it does unless
-`/etc/wsl.conf` carries `[boot] systemd=true` (NixOS-WSL writes it from
-`wsl.wslConf.boot.systemd`), so no unit runs at all. WSL reads the file when the
-distro starts: restore the setting, then `wsl --shutdown` from a Windows terminal.
-`flakelab doctor`'s "systemd cgroup" section fails on either and names PID 1's
-cgroup.
-
-### Root Cause
-
-Every distro in the WSL VM shares one cgroup hierarchy, and WSL starts a distro in
-the cgroup of the process that launches it. A program running inside the VM can
-move that launcher into a cgroup of its own; seen with an endpoint-security agent,
-whose 0700 cgroup at the top of the tree then holds the agent and every distro
-started once it is up. systemd roots its whole tree in the cgroup it starts in, so
-it builds `user.slice` below that directory, and a user manager, which runs as
-the user and must reach its own cgroup through every directory above it, cannot.
-A distro that started first, typically the one that booted the VM, stays at the
-top, and a running distro is never moved: whichever distro starts first decides
-the boot, which is why the same box works one day and not the next.
-
-### Fix (applied)
-
-`flakelab-wsl-init-cgroup` (files/scripts/wsl-init-cgroup) runs in the wsl
-target's activation, which the NixOS-WSL init shim runs before it execs systemd.
-When PID 1's cgroup, or one above it, denies other users search permission, it
-moves the distro's processes into `/flakelab-<id>/init.scope`, a top-level cgroup
-of its own named after the machine id, and systemd roots its tree there. Nothing else in the other
-cgroup is touched: a process outside the distro's PID namespace cannot even be
-named from inside it. The outcome is in `/run/flakelab/init-cgroup` and in
-`flakelab doctor`'s "systemd cgroup" section, which also names a move the kernel
-refused.
-
-A distro caught before it had this fix: `flakelab update`, then `wsl --shutdown`
-from a Windows terminal; its next start is moved.
-
-### What Does NOT Work
-
-- **Starting this distro first, or making it the default.** It holds only until
-  something else in the VM starts first.
-- **Changing the other cgroup's mode.** It belongs to the program that made it,
-  not to this flake.
-
----
+Starting this distro first, making it the default or changing the other
+cgroup's mode does not help.
 
 ## `user@<uid>.service` fails on the first switch of a fresh import
 
-### Symptom
-
-The first `nixos-rebuild switch` of a freshly imported distro (`setup-wsl-nix.ps1`
-`provision` or `bootstrap`, switch 1/2, or `flakelab build-distro`) activates its
-generation and then ends on:
-
-```text
-warning: the following units failed: user@1000.service
-... switch-to-configuration switch' returned non-zero exit status 4
-```
-
-`systemctl status user@1000.service` shows `Active: failed (Result: resources)`,
-and the journal has `Failed to spawn executor: Device or resource busy`.
-`setup-wsl-nix.ps1` prints `switch 1/2: activated, but units are not running:
-user@1000.service` and carries on.
-
-### Root Cause
-
-That switch creates the flakelab user, and NixOS-WSL gives the default user
-uid 1000, which the base image's `nixos` user held until then. Because the user
-lingers (`users.users.<name>.linger`, `nix/configuration.nix`), the activation
-starts its user manager at once, still under the `systemd-logind` of the base
-image's boot: a switch never restarts logind (nixpkgs sets
-`restartIfChanged = false` on it). That start is the one that fails; the same
-unit starts cleanly once the distro boots with the user in place.
-
-### Fix
-
-None needed: a fresh boot clears it. `setup-wsl-nix.ps1` runs
-`wsl --terminate` right after switch 1/2 and reads the restarted boot's own
-verdict before it seeds anything, and on that boot the user manager and its
-ssh-agent come up. Exit 4 is "a unit failed", not "the switch failed"
-([A switch's result](ARCHITECTURE.md#a-switchs-result)), so the provisioner,
-`flakelab update` and `flakelab build-distro` warn on it and carry on; units
-still failed when the run ends make it exit 4 rather than 0. `build-distro`
-does not restart the distro: it carries on into its verification and reads the
-units again at the end.
-
-If `user@<uid>.service` is still failed after the distro restarted, it is not
-this: read it with `systemctl --failed` and `journalctl -u user@<uid>.service`,
-and see [No user manager](#no-user-manager-useruidservice-fails-with-permission-denied)
-above.
-
----
+The first switch of a freshly imported distro ends with
+`warning: the following units failed: user@1000.service` and exit status 4.
+Nothing to do: the next boot clears it, and the provisioner restarts the distro
+right after that switch. Exit 4 means a unit failed, not that the switch failed
+([A switch's result](ARCHITECTURE.md#a-switchs-result)). If the unit is still
+failed after a restart, read `systemctl --failed` and
+`journalctl -u user@<uid>.service`, and see the entry above.
 
 ## Terminal Rendering Corruption (Null Bytes from wsl.exe)
 
-### Symptom
+`wsl.exe` writes UTF-16 null bytes. Sent to the terminal they stop it from
+showing new output until Enter or Ctrl+C. Rule for scripts that call
+`wsl.exe`: send its output to a file, or strip it with `tr -d '\0\r'` before
+it reaches the terminal (`wsl_clean` in the lifecycle scripts;
+``-replace "`0", ''`` in `setup-wsl-nix.ps1`).
 
-After `test-provision` calls `wsl.exe` (directly or via `powershell.exe`), subsequent zsh `print` calls produce output but the terminal stops rendering it. Output is buffered invisibly — pressing Enter or Ctrl+C flushes the buffered content. The script is NOT hung; it's running and producing output that the terminal doesn't display.
-
-### Root Cause
-
-`wsl.exe` emits UTF-16LE null bytes (`\0`) in its output stream. These null bytes corrupt the terminal's rendering layer, causing it to stop displaying new output. Diagnostics confirmed this is **not** a console mode flag change (`SetConsoleMode` flags remain unchanged) — it's the null bytes themselves that break rendering.
-
-### Fix (applied)
-
-**`flakelab build-distro` / `flakelab test-provision`:**
-
-1. **`setsid -w`** wraps the long `wsl.exe` calls that redirect to a log file (the `nixos-rebuild` step in `build-distro`). Creates a new session with no controlling terminal — null bytes are written to the log file and never reach the host terminal.
-2. **`tail -f` with `< /dev/null`** runs in the background reading from the log file (not a pipe). Provides real-time output. `< /dev/null` prevents stdin inheritance that could reintroduce pipe hangs.
-3. **`tr -d '\0\r'`** wherever `wsl.exe` output must go directly to the terminal: the `wsl_clean()` helper in both scripts, plus temp file + `tr` for the `--import` output. Strips null bytes and carriage returns before display.
-
-**setup-wsl-nix.ps1:**
-
-Strips the null bytes in-band (``-replace "`0", ''`` on captured `wsl.exe` output) and sends the final `wsl.exe --terminate` through `Out-Null`, so no UTF-16LE null bytes flow through PowerShell's stdout.
-
-### What Does NOT Work
-
-- **`stty sane`** — addresses terminal line discipline (echo, raw/cooked), not the rendering corruption caused by null bytes
-- **`< /dev/null` alone** — `wsl.exe` accesses the console directly, bypassing stdin redirection
-- **Pipe-based streaming** (`| tee`, `| Tee-Object`) — background processes (ssh-agent, dockerd) inherit pipe FDs and keep them open indefinitely
-
----
+`stty sane`, `< /dev/null` alone and piping through `tee` do not help.
 
 ## Non-TTY Hangs (SSH, Prompts, Pipes)
 
-### Symptom
+Anything that waits for input hangs forever without a terminal: no error, no
+output. Provisioning steps and test re-runs have no terminal and **no SSH
+agent with a loaded key**; never write one that assumes either.
 
-`test-provision` hangs indefinitely during re-runs (idempotency, toggle, defaults) or Ansible tasks that touch SSH/git. No error, no output — the process blocks forever.
+| Pattern                                  | Why it hangs                                                     |
+| ---------------------------------------- | ---------------------------------------------------------------- |
+| `zsh -ilc '…'`                           | the interactive shell's ssh-agent plugin asks for the passphrase |
+| `git+ssh://` in an unattended step       | no agent and no terminal for the passphrase                      |
+| `\| tee` or `\| Tee-Object` on `wsl.exe` | background processes keep the pipe open                          |
+| `read` in an alias, a tool that prompts  | blocks on stdin                                                  |
+| `sudo` with arguments outside sudoers    | password prompt                                                  |
+| `ssh -T git@host`                        | passphrase prompt                                                |
 
-### Root Cause
-
-Any operation that expects interactive input hangs when run without a TTY. The initial provisioning (`setup-wsl.ps1`) starts a temporary `ssh-agent` and loads the key via `SSH_ASKPASS` (no TTY needed). That agent **dies when the script exits**. All subsequent runs (idempotency, toggle, defaults) have no agent and no TTY for passphrase prompts.
-
-### Known Trigger Patterns
-
-| Pattern                                   | Why it hangs                                                          |
-| ----------------------------------------- | --------------------------------------------------------------------- |
-| `zsh -ilc 'flakelab update'` in test      | OMZ ssh-agent plugin calls `ssh-add` → passphrase prompt → no TTY     |
-| `git+ssh://` in Ansible (uv, git archive) | SSH needs key auth → no agent, no TTY for passphrase                  |
-| `\| tee` / `\| Tee-Object` with `wsl.exe` | ssh-agent inherits pipe FDs, keeps pipe open after main process exits |
-| `read -q` in aliases                      | Blocks on stdin when not a terminal                                   |
-| `sudo` with extra args not in sudoers     | Password prompt → no TTY                                              |
-| `ssh -T git@host` checks                  | SSH connection test prompts for passphrase                            |
-| CLI tools (claude, make) with prompts     | Interactive prompts in non-tty                                        |
-
-### Fix Patterns
-
-**For in-distro checks and re-runs:** invoke with non-interactive `zsh -lc` (as `flakelab test-provision` does throughout), never `zsh -ilc` — interactive shells load OMZ, whose ssh-agent plugin blocks on a passphrase prompt without a TTY.
-
-**For steps that reach `git+ssh://`** (plugin clones in `home.activation`, `flakelab clone`): keep them idempotent — guard on the artifact already existing so re-runs never touch SSH at all.
-
-**Do NOT use `GIT_SSH_COMMAND` with `-i` for passphrase-protected keys as if it
-replaced the agent** — it bypasses the agent and forces SSH to read the raw key
-file. Without a TTY it cannot prompt for the passphrase, so it does not hang: it
-fails outright with `Permission denied (publickey)`. The activation steps in
-`nix/home/claude.nix` that clone over SSH pass `-i`
-**and** point at the agent
-(`sshAgentPreamble`) for exactly that reason — the `-i` alone authenticates
-nothing.
-
-**For `home.activation` steps that reach SSH:** activation runs from the
-`home-manager-<user>.service` unit, which has no `SSH_AUTH_SOCK`, and the
-provisioned key is passphrase-encrypted — so those steps cannot authenticate on a
-fresh distro no matter how they are written. `sshAgentPreamble` therefore points
-`SSH_AUTH_SOCK` at `/run/user/<uid>/ssh-agent` (reachable from the unit: same
-UID, and `/run/user/<uid>` is 0700 and user-owned) and sets `_sshReady` from
-whether `ssh-add -l` finds a key there. When it does not, the step's failure is
-**deferred** (`sshDefer` → `flakelab-defer` → `activation-deferred`) rather than
-fatal: reported loudly, but it must not fail the rebuild — the alternative is a
-distro that cannot be rebuilt offline or before its first interactive login. The
-health check treats a post-condition that an already-recorded deferral explains
-as `[DEFER]`, not `[FAIL]`. What fills the agent is the TTY-gated `ssh-add` hook
-in `programs.zsh.initContent`, so the first `flakelab update` after an interactive
-login completes the deferred steps.
-
-**For interactive prompts:** guard with `[[ -t 0 ]]` before any `read` or interactive command.
-
-**For pipe hangs:** redirect to file instead of piping `wsl.exe` output. Background processes (ssh-agent, dockerd) inherit pipe FDs and keep them open.
-
-### Why This Keeps Regressing
-
-This bug class has been fixed and re-introduced **14 times**. The pattern is always:
-
-1. A fix avoids the non-tty path (e.g., `zsh -c` instead of `zsh -ilc`, or `GIT_SSH_COMMAND`)
-2. A later commit restores the interactive path because "the agent handles it" or "to mirror the real workflow"
-3. The test hangs again
-
-**The agent does NOT handle it in test distros.** Never assume an SSH agent is available in provisioning steps or test re-runs. Keep SSH-touching steps idempotent (skip when the artifact already exists). `services.ssh-agent` starts an agent but loads no key, and `addKeysToAgent` does not change that — `ssh_config(5)` adds a key only when ssh loads it from a file mid-connection, which for a passphrase-protected key needs a TTY prompt first. What actually fills the agent is the TTY-gated `ssh-add` hook in `programs.zsh.initContent`, so a populated agent exists only after an interactive login.
+- Run in-distro checks with `zsh -lc`, never `zsh -ilc`.
+- Make steps that reach SSH skip when their result already exists.
+- Guard prompts with `[[ -t 0 ]]`.
+- Send `wsl.exe` output to a file instead of a pipe.
+- `GIT_SSH_COMMAND` with `-i` does not replace the agent: with a
+  passphrase-protected key it fails with `Permission denied (publickey)`.
+- An activation step that needs SSH and finds no key in the agent is deferred,
+  not failed, and the health check shows it as `[DEFER]`. The first
+  `flakelab update` after an interactive login completes it.
 
 ## The WSL disk image grows until the operator compacts it
 
