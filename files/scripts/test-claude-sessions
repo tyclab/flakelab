@@ -2,6 +2,9 @@
 
 set -uo pipefail
 
+# This suite models tmux; never dispatch to the caller's live Herdr backend.
+export FLAKELAB_SESSIONS_BACKEND=tmux
+
 # The terminal cases need prompts, and this suite may itself run in an agent's
 # shell, where lib/prompt.zsh's prompt_tty says no to any terminal.
 unset CLAUDECODE CODEX_THREAD_ID ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
@@ -258,15 +261,17 @@ print -r -- ""
 print -r -- "--open: one Windows Terminal tab per session"
 # Recovery: nothing in the save is running, as after a restart.
 export WT_LOG="${BASE}/wt.log"
-# Windows sees only a token. Resolve that token to the same local request the
-# new shell will claim, including directories a Windows command cannot carry.
 wt_rows() {
-  local line token file
-  while IFS= read -r line; do
-    token="${line##*FLAKELAB_TYCSNAP_SOURCE=}"; token="${token%% *}"
-    file="${HOME}/.local/state/flakelab/sessions/${BOX}-autosave-${token%/*}.txt"
-    sed -n 's/^# tycsnap //p' "$file" | jq -r --arg id "${token#*/}"       '.launches[$id] | [.agent.tool,.cwd,.agent.session,(.tmux.view // "-"),(.agent.group // "")] | @tsv'
-  done < "$WT_LOG"
+  python3 - "$WT_LOG" <<'PYTHON'
+import ast
+import sys
+from pathlib import Path
+for line in Path(sys.argv[1]).read_text().splitlines():
+    body = ast.parse(bytes.fromhex(line.rsplit(" ", 1)[1]).decode()).body
+    cwd = ast.literal_eval(body[1].value.args[0])
+    argv = ast.literal_eval(body[2].value.args[1])
+    print("--cd", cwd, "--", *argv)
+PYTHON
 }
 run --open
 check "--open without a distro exits 2" "${RC}" "2"
@@ -274,9 +279,9 @@ export WSL_DISTRO_NAME=flakelab
 FAKE_PGREP_NONE=1 run --open
 check "--open exits 0" "${RC}" "0"
 check "--open calls wt.exe once per session" "$(wc -l < "${WT_LOG}")" "3"
-contains "--open starts a registered shell in this window and distro" "$(head -1 "$WT_LOG")" "-w 0 new-tab wsl.exe -d flakelab --shell-type login -- env FLAKELAB_TYCSNAP_SOURCE="
-contains "its saved request names the Claude directory and native ID" "$(wt_rows)" "claude"$'\t'"${WORK}"$'\t'"${SID_A}"
-contains "the Codex request carries its native ID" "$(wt_rows)" "codex"$'\t'"${BASE}/codex proj"$'\t'"${SID_X}"
+contains "--open uses the current window and distro with a login PATH" "$(head -1 "$WT_LOG")" "-w 0 new-tab wsl.exe -d flakelab --shell-type login -- python3 -c"
+contains "--open carries the directory and native ID" "$(wt_rows)" "--cd ${WORK} -- claude --resume ${SID_A}"
+contains "--open runs the Codex tab with its native ID" "$(wt_rows)" "-- codex resume ${SID_X}"
 contains "--open reports the count" "${ERR}" "opened 3 tab(s)"
 excludes "--open does not report a failure for the first tab" "${ERR}" "wt.exe failed"
 
@@ -500,7 +505,7 @@ excludes "--resume never cds into it" "${OUT}" "cd ${(q)GONE}"
 export WSL_DISTRO_NAME=flakelab
 : > "${WT_LOG}"
 FAKE_PGREP_NONE=1 run --open "${BASE}/elsewhere.txt"
-contains "--open starts that tab in the home directory" "$(wt_rows)" "claude"$'\t'"${HOME}"$'\t'"${SID_A}"
+contains "--open starts that tab in the home directory" "$(wt_rows)" "--cd ${HOME} -- claude --resume ${SID_A}"
 : > "${WT_LOG}"; : > "${TMUX_LOG}"
 FAKE_PGREP_NONE=1 run_tmux --open "${BASE}/elsewhere.txt"
 contains "--open with tmux starts that managed resume in the home directory" "$(<"${TMUX_LOG}")" "-c ${HOME} exec python3 ${(q)SCRIPT_DIR}/lib/claude_lane.py launch -- --resume ${SID_A}"
@@ -755,7 +760,7 @@ excludes "no resume goes through tycswap" "$OUT" 'tycswap run'
 export WSL_DISTRO_NAME=flakelab
 : > "$WT_LOG"
 FAKE_PGREP_NONE=1 with_stopped 310 320 -- run --open "${BASE}/groups.txt"
-contains "a direct tab carries the saved group into native resume selection" "$(wt_rows)" "${SID_M}"$'\t-\tfable'
+contains "direct tabs resume a group session on the default login" "$(wt_rows)" "-- claude --resume ${SID_M}"
 : > "$TMUX_LOG"
 FAKE_PGREP_NONE=1 with_stopped 310 320 -- run_tmux --open "${BASE}/groups.txt"
 contains "tmux resumes a retired group on the default login" "$(<"$TMUX_LOG")" "exec python3 ${(q)SCRIPT_DIR}/lib/claude_lane.py launch -- --resume ${SID_M}"
@@ -1574,7 +1579,7 @@ fi
 unset FAKE_TMUX_HAS FLAKELAB_SESSIONS_SETTLE
 rm -rf "${PROC}/8060" "${PROC}/8600" "${PROC}/8700"
 
-if python3 "${SCRIPT_DIR}/lib/test-tycsnap.py"; then ok "Windows Terminal pane registration and recovery"; else bad "TycSnap fixtures"; fi
+if python3 "${SCRIPT_DIR}/lib/test-sessions-open.py"; then ok "Native session opening and grouped close"; else bad "Session opening fixtures"; fi
 
 run --help
 check "--help exits 0" "${RC}" "0"
