@@ -1,0 +1,148 @@
+#!/usr/bin/env zsh
+
+set -uo pipefail
+
+# Offline suite for the WSL file-manager service: the real script on a private
+# session bus, started by bus activation as on a box, against stub `explorer.exe`
+# and `wslpath` executables, so no case needs WSL interop and none opens a window.
+
+SCRIPT_DIR="${0:A:h}"
+SERVICE="${SCRIPT_DIR}/wsl-file-manager"
+NAME="org.freedesktop.FileManager1"
+typeset -i PASS=0 FAIL=0
+
+# Both end in `return 0`: `(( PASS++ ))` yields the pre-increment value, so an
+# `&& ok || bad` chain would run both arms on the first call.
+ok()       { print -r -- "  ok   $1"; (( PASS++ )); return 0 }
+bad()      { print -r -u2 -- "  FAIL $1"; (( FAIL++ )); return 0 }
+check()    { [[ "$2" == "$3" ]] && ok "$1" || { bad "$1"; print -r -u2 -- "       expected: $3"; print -r -u2 -- "       actual:   $2" } }
+contains() { [[ "$2" == *"$3"* ]] && ok "$1" || { bad "$1"; print -r -u2 -- "       missing: $3"; print -r -u2 -- "       in:      $2" } }
+
+for tool in dbus-daemon dbus-send; do
+  command -v "${tool}" >/dev/null || { print -r -- "  skip (${tool} unavailable): file-manager service"; exit 0 }
+done
+python3 -c 'import jeepney' 2>/dev/null \
+  || { print -r -- "  skip (python3 has no jeepney): file-manager service"; exit 0 }
+
+BASE="$(mktemp -d)"
+BUS_PID=""
+trap '[[ -n "${BUS_PID}" ]] && kill "${BUS_PID}" 2>/dev/null; rm -rf "${BASE}"' EXIT
+
+# explorer.exe appends its argv one per line and a `--` after each call, then exits
+# 1 as the real one does on success; wslpath marks what it converted.
+STUBS="${BASE}/bin"
+CALLS="${BASE}/calls"
+FILES="${BASE}/files"
+mkdir -p "${STUBS}" "${FILES}" "${BASE}/services"
+write_explorer() {
+  cat > "${STUBS}/explorer.exe" <<STUB
+#!/usr/bin/env zsh
+print -rl -- "\$@" -- >> "${CALLS}"
+exit 1
+STUB
+  chmod +x "${STUBS}/explorer.exe"
+}
+write_explorer
+cat > "${STUBS}/wslpath" <<'STUB'
+#!/usr/bin/env zsh
+[[ "$1" == "-w" ]] || exit 1
+print -r -- "WIN:$2"
+STUB
+chmod +x "${STUBS}/wslpath"
+
+cat > "${BASE}/services/${NAME}.service" <<UNIT
+[D-BUS Service]
+Name=${NAME}
+Exec=${commands[python3]} ${SERVICE}
+UNIT
+cat > "${BASE}/bus.conf" <<CONF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=${BASE}/bus</listen>
+  <servicedir>${BASE}/services</servicedir>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+CONF
+
+# The service inherits the bus's environment, as it does from the user manager on a box.
+BUS_PID="$(PATH="${STUBS}:${PATH}" FLAKELAB_EXPLORER="${STUBS}/explorer.exe" \
+  dbus-daemon --config-file="${BASE}/bus.conf" --fork --print-pid)" \
+  || { print -r -u2 -- "test-wsl-file-manager: the private bus did not start"; exit 1 }
+export DBUS_SESSION_BUS_ADDRESS="unix:path=${BASE}/bus"
+
+# call <method> <uri...> — the call Claude Code makes for a clicked path, word for
+# word. Sets OUT (stdout+stderr), RC and ARGV (what explorer.exe got, empty when it
+# never ran).
+typeset -i RC=0
+OUT=""
+typeset -a ARGV=()
+call() {
+  local method="$1"; shift
+  rm -f "${CALLS}"
+  OUT="$(dbus-send --session --print-reply --dest="${NAME}" --type=method_call \
+    /org/freedesktop/FileManager1 "${NAME}.${method}" "array:string:${(j:,:)@}" string: 2>&1)"
+  RC=$?
+  ARGV=()
+  [[ -f "${CALLS}" ]] && ARGV=( "${(@f)$(<"${CALLS}")}" )
+  return 0
+}
+
+print -r -- "A clicked path is selected in Explorer"
+touch "${FILES}/pic ä.png" "${FILES}/notes.txt"
+call ShowItems "file://${FILES}/pic%20%C3%A4.png"
+check "the call succeeds although explorer.exe exits 1" "${RC}" "0"
+check "Explorer gets /select, and the Windows path as two arguments" \
+  "${(j:|:)ARGV}" "/select,|WIN:${FILES}/pic ä.png|--"
+
+call ShowItems "file://${FILES}/pic%20%C3%A4.png" "file://${FILES}/notes.txt"
+check "two files in one call are both shown" \
+  "${(j:|:)ARGV}" "/select,|WIN:${FILES}/pic ä.png|--|/select,|WIN:${FILES}/notes.txt|--"
+
+print -r -- "What Explorer cannot show is refused, and no window opens"
+call ShowItems "file://${FILES}/gone.png"
+check "a missing file fails" "${RC}" "1"
+contains "the error names the missing file" "${OUT}" "no such file: ${FILES}/gone.png"
+check "Explorer is not started for a missing file" "${#ARGV}" "0"
+
+# Explorer splits its command line at these; Claude Code refuses them on Windows too.
+for name in 'a,b.png' 'a=b.png' 'a"b.png'; do
+  touch "${FILES}/${name}"
+  call ShowItems "file://${FILES}/${${${name//,/%2C}//=/%3D}//\"/%22}"
+  check "${name} fails" "${RC}" "1"
+  contains "${name}: the error names the path" "${OUT}" "${FILES}/${name}"
+  check "Explorer is not started for ${name}" "${#ARGV}" "0"
+done
+
+call ShowItems "https://example.com/pic.png"
+check "a web link fails" "${RC}" "1"
+contains "the error says what was expected" "${OUT}" "not a file link: https://example.com/pic.png"
+check "Explorer is not started for a web link" "${#ARGV}" "0"
+
+rm -f "${STUBS}/explorer.exe"
+call ShowItems "file://${FILES}/notes.txt"
+check "an unreachable explorer.exe fails" "${RC}" "1"
+contains "the error points at WSL interop" "${OUT}" "${STUBS}/explorer.exe is unreachable (WSL interop down?"
+write_explorer
+
+print -r -- "The service keeps answering"
+call ShowFolders "file://${FILES}"
+check "a method it does not offer fails at once" "${RC}" "1"
+contains "the error is UnknownMethod" "${OUT}" "org.freedesktop.DBus.Error.UnknownMethod"
+check "Explorer is not started for it" "${#ARGV}" "0"
+
+call ShowItems "file://${FILES}/notes.txt"
+check "a path after the refusals is shown" "${(j:|:)ARGV}" "/select,|WIN:${FILES}/notes.txt|--"
+
+OUT="$(timeout 20 python3 "${SERVICE}" 2>&1)"
+check "a second instance exits" "$?" "1"
+contains "and says the name is taken" "${OUT}" "${NAME} is already owned"
+
+print -r -- ""
+print -r -- "${PASS} passed, ${FAIL} failed"
+(( FAIL == 0 ))
