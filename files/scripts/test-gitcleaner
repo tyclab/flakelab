@@ -177,8 +177,8 @@ chmod +x "${BASE}/bin/gh"
 write_forge_stubs
 export PATH="${BASE}/bin:${PATH}"
 
-# build_fixture <name> — a fresh repo tree; sets FIXTURE_ROOTS. Setup output is
-# swallowed wholesale: `git branch --track` and friends chatter on stdout, and a
+# build_fixture <name> — a fresh repo tree; sets FIXTURE_ROOTS. Setup output goes
+# to <name>/setup.log: `git branch --track` and friends chatter on stdout, and a
 # captured fixture path with git's chatter in it fails every later assertion.
 build_fixture() {
   local name="$1"
@@ -243,7 +243,14 @@ build_fixture() {
   git -C "${repo}" worktree add -q "${dir}/wt-gone" -b wt-branch >/dev/null 2>&1
   rm -rf "${dir}/wt-gone"
 
-  } >/dev/null 2>&1
+  } >"${dir}/setup.log" 2>&1
+  # Kept out of the captures, not thrown away: a setup step that failed leaves no clone, and every
+  # assertion on that fixture then fails without a reason.
+  if ! git -C "${repo}" rev-parse -q --verify refs/remotes/origin/main >/dev/null 2>&1; then
+    print -r -u2 -- "fixture ${name}: setup failed, no clone at ${repo}"
+    cat "${dir}/setup.log" >&2
+    exit 1
+  fi
   export GITCLEANER_MERGED_SHA="$(git -C "${seed}" rev-parse squashed)"
   FIXTURE_ROOTS="${dir}/roots"
 }
@@ -1015,6 +1022,8 @@ write_own_list() {
 }
 write_own_list
 OUT="$(zsh "${CLEANER}" --repo "${ROOTS}/repo" --json < /dev/null 2>/dev/null)"; RC=$?
+# A run that aborted before reading the repository names why; every check below would only say null.
+check "the GitHub plan is a report, not an abort" "$(print -r -- "${OUT}" | jq -r '.aborted.reason // "none"')" "none"
 check "an admin's plan names the merged PR's branch, not the stacked base, the protected or a default one" \
   "$(print -r -- "${OUT}" | jq -r '[.repos[0].remote[].name] | join(",")')" "left-merged"
 # A ruleset that applies to the branch protects it as a branch protection rule does.
