@@ -76,6 +76,8 @@ class SyncTests(unittest.TestCase):
         self.assertFalse(self.program.exists())
         self.run_sync()
         self.assertEqual((self.program / 'herdr-app.exe').read_bytes(), (self.pin / 'herdr-app.exe').read_bytes())
+        # Agents in the distro drive the window through it (`herdr-app.exe status`, `do`).
+        self.assertTrue(os.access(self.program / 'herdr-app.exe', os.X_OK))
         self.assertFalse((self.program / 'herdr-app.svg').exists())
         self.assertTrue(self.shortcut.is_file())
         self.assertFalse((self.dest / 'mods/sample/main.js').is_symlink())
