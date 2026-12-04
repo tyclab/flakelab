@@ -352,7 +352,12 @@ def create(args, store, here=False):
             })
             tid = result["terminal"]["address"] if "terminal" in result else result["address"]
         row = store.update(key, terminal=tid)
-        layout(core, row)
+        # The terminal runs from here on: a caller told the start failed would start a second lane.
+        try:
+            layout(core, row)
+        except Exception as error:
+            print(f"note: terminal {tid} runs, but its tab in Agents was not added: {error}; "
+                  "flakelab sessions --open adds it", file=sys.stderr)
     return row
 
 

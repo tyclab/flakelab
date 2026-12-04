@@ -467,6 +467,34 @@ class Sessions(unittest.TestCase):
         hs.layout(self.core, self.row)
         self.assertEqual(self.core.document, before)
 
+    def test_started_lead_is_reported_and_kept_when_its_tab_cannot_be_added(self):
+        # terminal.run has started the lane and its launcher holds the brief: a caller told
+        # the start failed would start a second lane.
+        args = SimpleNamespace(tool="claude", directory=str(self.base), prompt="the brief", prompt_file=None,
+                               model=None, effort=None, name=None, parent=None, trust=False)
+        original = self.core.call
+        failures = {"doc.get": OSError("document unreadable"),
+                    "doc.set": hs.RpcError({"data": {"kind": "invalid"}, "message": "document refused"})}
+        for method, error in failures.items():
+            def failing(name, params, method=method, error=error):
+                if name == method:
+                    raise error
+                return original(name, params)
+
+            runs = len([name for name, _ in self.core.calls if name == "terminal.run"])
+            with self.subTest(method=method), patch.object(hs, "Core", return_value=self.core), \
+                    patch.object(hs, "parent_record", return_value=None), \
+                    patch.object(self.core, "call", side_effect=failing), \
+                    patch("sys.stderr", new_callable=io.StringIO) as notes:
+                row = hs.start(args, self.store)
+                self.assertEqual(len([name for name, _ in self.core.calls if name == "terminal.run"]), runs + 1)
+                self.assertTrue(row["terminal"])
+                saved = self.store.find(row["key"])
+                self.assertEqual((saved["open"], saved["phase"], saved["terminal"], saved["initial_prompt"]),
+                                 (True, "created", row["terminal"], "the brief"))
+                self.assertIn(row["terminal"], notes.getvalue())
+                self.assertIn(str(error), notes.getvalue())
+
     def test_agent_environment_does_not_reuse_tycswap_start_link(self):
         with patch.dict(os.environ, {"TYCSWAP_START_HOLD": "old", "TYCSWAP_START_FAMILY": "old", "CLAUDECODE": "1",
                                      "CLAUDE_CONFIG_DIR": "/old/account", "CLAUDE_CODE_CHILD_SESSION": "1",
