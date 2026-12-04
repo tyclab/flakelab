@@ -63,6 +63,14 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
 
+    def test_not_configured_is_silent(self):
+        self.env['FLAKELAB_HERDR_WINDOWS_PACKAGE'] = ''
+        for args in [(), ('--dry-run',)]:
+            result = self.run_sync(*args)
+            self.assertEqual(result.stdout + result.stderr, '')
+        self.assertFalse(self.program.exists())
+        self.assertFalse((self.home / '.local/state/flakelab/herdr-windows.json').exists())
+
     def test_first_sync_and_dry_run(self):
         self.run_sync('--dry-run', code=1)
         self.assertFalse(self.program.exists())

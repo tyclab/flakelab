@@ -39,7 +39,6 @@ def main():
     old = read_json(state, {})
     package = os.environ.get('FLAKELAB_HERDR_WINDOWS_PACKAGE', '')
     if not package and not old:
-        print('herdr-windows: not configured')
         return 0
     if old:
         profile, local, roaming = map(Path, old['roots'])
