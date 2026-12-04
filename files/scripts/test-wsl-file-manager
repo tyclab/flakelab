@@ -139,8 +139,9 @@ call ShowItems "file:notes.txt"
 check "a relative file link fails" "${RC}" "1"
 check "Explorer is not started for a relative link" "${#ARGV}" "0"
 
-# Interop down: the binfmt entry is gone, so a Windows exe is a file the kernel cannot run.
-print -r -- 'MZ' > "${STUBS}/explorer.exe"
+# Interop down: with its binfmt entry gone, a Windows exe is a file the kernel cannot
+# run. Not "MZ": on a WSL host, sandbox or not, that entry would still run it.
+printf '\0\0\0\0' > "${STUBS}/explorer.exe"
 chmod +x "${STUBS}/explorer.exe"
 call ShowItems "file://${FILES}/notes.txt"
 check "an explorer.exe that cannot run fails" "${RC}" "1"
