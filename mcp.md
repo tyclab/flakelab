@@ -31,14 +31,6 @@ mcpShared = {
 | See which accounts have stored credentials       | `flakelab mcp status`                  |
 | Sign in (on a box with a desktop browser)        | `flakelab mcp login [account…]`        |
 | Sign in again after the provider revoked a grant | `flakelab mcp login --fresh <account>` |
-| Check credentials and client files               | `flakelab mcp doctor`                  |
-| Check after provisioning or rotating a key       | `flakelab mcp doctor --live`           |
-
-`doctor` checks a fresh invocation. Clients that already run keep the
-credentials they started with: restart them before retiring an old key, and
-check their real connections. `--live` initializes each endpoint and lists its
-tools without calling any; it refuses redirects, so a bearer token cannot be
-forwarded to another endpoint.
 
 ## Moving existing Codex grants
 
@@ -53,6 +45,19 @@ The import leaves a rollback copy of Codex's file beside it
 (`.credentials.json.before-shared-mcp`). **Never restore that copy while the
 shared adapter is in use**: the refresh token has one owner. Grants Codex keeps
 only in the OS keyring cannot be moved; those accounts need a login.
+
+## Native HTTPS servers
+
+`flakelab mcp doctor` does not check the shared accounts. It checks the native
+HTTPS servers in `codexSettings.mcp_servers` that authenticate with
+`bearer_token_env_var` or `http_headers_helper`: that the secrets source holds
+the token or the helper yields one, and their entries in the Claude and Codex
+client files. It checks a fresh invocation. Clients that already run keep the
+credentials they started with: restart them before retiring an old key, and
+check their real connections. After provisioning or rotating a key, `--live`
+also initializes each of those endpoints and lists its tools without calling
+any; it refuses redirects, so a bearer token cannot be forwarded to another
+endpoint.
 
 ## Headless browser
 
