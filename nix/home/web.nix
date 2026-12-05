@@ -1,4 +1,4 @@
-# The browser front end (remote-sessions.md): `flakelab web`, the dashboard
+# The browser dashboard (remote-sessions.md): `flakelab web`, the dashboard
 # over the tycswap logins and the sessions, and ttyd, a terminal in a browser tab
 # attached to the `agents` tmux session. Both are user services. The
 # dashboard binds the address flakelab.web.bind names (127.0.0.1 unless it

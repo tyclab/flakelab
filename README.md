@@ -134,6 +134,41 @@ there for scripts and carries PyYAML only.
 | `GRAFANA_SERVICE_ACCOUNT_TOKEN`                | Grafana MCP                         |
 | `NTFY_URL`, `NTFY_TOKEN`, `NOTIFY_WEBHOOK_URL` | `flakelab notify`                   |
 
+### Enrol a host in sops
+
+Enrol the host before its overlay sets `sopsSecretsFile`: a host that cannot
+decrypt the file fails its activation. Until then,
+`nix shell nixpkgs#sops nixpkgs#age` brings both tools; the option puts them on
+PATH. In the overlay:
+
+1. Create the host's identity at `sopsAgeKeyFile` (default
+   `/var/lib/sops-nix/key.txt`; an image-backed guest points it at a disk
+   excluded from backups). It prints the host's recipient, `age1…`:
+
+   ```sh
+   sudo mkdir -p /var/lib/sops-nix
+   sudo env PATH="$PATH" age-keygen -o /var/lib/sops-nix/key.txt
+   ```
+
+2. Add the recipient to `.sops.yaml` and run
+   `sops updatekeys secrets/secrets.env`. The first host writes the rule and
+   creates the file with `sops secrets/secrets.env` instead:
+
+   ```yaml
+   creation_rules:
+     - path_regex: secrets/secrets\.env$
+       age: age1…,age1…
+   ```
+
+3. The template `.gitignore` ignores every `secrets.env`: add
+   `!secrets/secrets.env` to it, or the ciphertext is never committed and the
+   flake does not see it.
+4. Set `sopsSecretsFile = ./secrets/secrets.env;` and run `flakelab update`.
+
+Rotation: `sops secrets/secrets.env` edits values; a recipient change is an
+edit of `.sops.yaml` and `sops updatekeys secrets/secrets.env`. Both need a key
+that can already decrypt the file (`SOPS_AGE_KEY_FILE`).
+
 ## Shared state between machines
 
 With `stateRoot` set in the overlay, `flakelab backup` also writes

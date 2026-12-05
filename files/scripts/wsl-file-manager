@@ -35,14 +35,21 @@ def run(argv, **kwargs):
 
 
 def windows_path(uri):
-    parts = urlsplit(uri)
+    try:
+        parts = urlsplit(uri)
+    except ValueError:  # an unclosed [ in the host, for one
+        raise Refusal(f"not a file link: {uri}") from None
     # An unencoded # or ? would cut the path short and select another file.
     if (parts.scheme != "file" or parts.netloc not in ("", "localhost") or parts.query
             or parts.fragment or not parts.path.startswith("/")):
         raise Refusal(f"not a file link: {uri}")
     path = unquote(parts.path)
-    if not os.path.exists(path):
-        raise Refusal(f"no such file: {path}")
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):  # ValueError: a NUL in the path
+        raise Refusal(f"no such file: {path}") from None
+    except OSError as error:  # /mnt/c answers EIO when its Windows side fails
+        raise Refusal(f"cannot read {path}: {error.strerror}") from None
     path = os.path.realpath(path)
     if UNSAFE.search(path):
         raise Refusal("Explorer cannot select a path with a comma, equals sign, quote or control "

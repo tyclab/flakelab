@@ -167,6 +167,39 @@ check "an unreachable explorer.exe fails" "${RC}" "1"
 contains "the error points at WSL interop" "${OUT}" "${STUBS}/explorer.exe is unreachable (WSL interop down?"
 write_explorer
 
+print -r -- "A link that cannot be parsed is refused, and the same instance answers the next call"
+call ShowItems "file://[abc/x"
+check "a malformed link fails" "${RC}" "1"
+contains "the error says it is no file link" "${OUT}" "not a file link: file://[abc/x"
+check "Explorer is not started for it" "${#ARGV}" "0"
+call ShowItems "file://${FILES}/notes.txt"
+check "the next path is shown" "${(j:|:)ARGV}" "/select,|WIN:${FILES}/notes.txt|--"
+check "by the instance that answered the first call" "$(owner)" "${FIRST_OWNER}"
+
+print -r -- "A path that cannot be read is refused with its own error, not as a missing file"
+ln -s loop "${FILES}/loop"
+call ShowItems "file://${FILES}/loop"
+check "a symlink loop fails" "${RC}" "1"
+contains "the error names the loop" "${OUT}" "cannot read ${FILES}/loop: Too many levels of symbolic links"
+check "Explorer is not started for it" "${#ARGV}" "0"
+# /mnt/c answers Input/output error when its Windows side fails; no fixture can make it,
+# so stat fails that way for the service's own code.
+OUT="$(python3 - "${SERVICE}" "${FILES}/notes.txt" 2>&1 <<'PY'
+import errno, importlib.machinery, importlib.util, os, sys
+loader = importlib.machinery.SourceFileLoader("wsl_file_manager", sys.argv[1])
+fm = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(fm)
+def stat(path, *args, **kwargs):
+    raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+os.stat = stat
+try:
+    print("converted:", fm.windows_path("file://" + sys.argv[2]))
+except fm.Refusal as refusal:
+    print(refusal)
+PY
+)"
+check "an I/O error is named" "${OUT}" "cannot read ${FILES}/notes.txt: Input/output error"
+
 print -r -- "The service keeps answering"
 call ShowFolders "file://${FILES}"
 check "a method it does not offer fails at once" "${RC}" "1"

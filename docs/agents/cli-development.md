@@ -50,8 +50,8 @@ rules and the measured behaviour the code does not show.
 
 ## tycswap glue
 
-- The tycswap pin in `flake.nix` is never bumped by hand: the pin workflow
-  moves it in a pull request that merges itself.
+- The pin workflow moves the tycswap pin in `flake.nix` in a pull request that
+  merges itself; pin by hand only a release it holds (`known-issues.md`).
 - `nix/home/claude.nix` puts a launcher ahead of native Claude on PATH that
   runs `tycswap start -- <real claude>` once; a nonzero start never retries.
   Never alias `claude` to `tycswap start -- claude`. Suite: `test-claude-start`.
