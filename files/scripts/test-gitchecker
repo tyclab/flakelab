@@ -1121,4 +1121,23 @@ pass_if "a sweep that cannot share ssh connections says so on stderr" [ "${(F)${
 pass_if "and still fetches" [ -s "${SSH_ARGS}" ]
 pass_if "without a ControlPath" [ -z "$(grep '^ControlPath=' "${SSH_ARGS}")" ]
 
+# A worker that dies (killed, out of memory, a zsh error) writes neither a record nor an abort file: its repo
+# was left out of a report that said ok, with exit 0. Here git kills its worker during b's status.
+DW="${TESTROOT}/roots/deadworker"
+for n in a b c; do mk_repo "${DW}" "${n}" gitlab.com "dw/${n}" >/dev/null; done
+write_stub glab 0 /dev/null
+REAL_GIT="${commands[git]}"
+print -rl -- '#!/usr/bin/env zsh' \
+  "[[ \"\$*\" == *${(q)DW}/b' status '* ]] && kill -9 \$PPID" \
+  "exec ${(q)REAL_GIT} \"\$@\"" > "${STUB_DIR}/git"
+chmod +x "${STUB_DIR}/git"
+GC_OUT="$("${GITCHECKER}" --repos-dir "${DW}" --json --no-ff 2>"${TESTROOT}/dw-err")"; GC_RC=$?
+DW_HUMAN="$("${GITCHECKER}" --repos-dir "${DW}" --no-ff 2>&1 >/dev/null)"; DW_HUMAN_RC=$?
+rm -f "${STUB_DIR}/git"
+pass_if "a repo whose worker died fails the run" [ "${GC_RC}" -eq 2 ]
+pass_if "and the answer names it" [ "$(print -r -- "${GC_OUT}" | jq -c '{ok, aborted, repos}')" = \
+  "$(jq -nc --arg repo "${DW}/b" '{ok: false, aborted: {repo: $repo, reason: "its check ended without a result: the worker died", detail: ""}, repos: []}')" ]
+pass_if "the report fails too" [ "${DW_HUMAN_RC}" -eq 2 ]
+pass_if "naming it" [ "${DW_HUMAN}" = $'\n'"gitchecker: its check ended without a result: the worker died — aborting"$'\n'"  repo: ${DW}/b" ]
+
 finish

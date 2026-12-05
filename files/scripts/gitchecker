@@ -688,6 +688,19 @@ field() {
   return 1
 }
 
+# STATE is a record's last line. A worker that died (killed, out of memory, a zsh error) wrote neither it nor
+# an abort file, and its repo went missing from a report that said ok.
+typeset -a LOST=()
+for (( i = 1; i <= ${#GITDIRS[@]}; i++ )); do
+  printf -v rec '%s/rec.%04d' "${WORKDIR}" "${i}"
+  [[ -f "${rec}" ]] && field "${rec}" STATE >/dev/null || LOST+=("${GITDIRS[i]:h}")
+done
+if (( ${#LOST} )); then
+  abort_run "${LOST[1]}" "its check ended without a result: the worker died" \
+    "${LOST[2,-1]:+no result either: ${(j:, :)LOST[2,-1]}}"
+  check_abort
+fi
+
 # Asks the dirty-tree questions the workers could not, in the foreground, only of a person at a terminal.
 ask_dirty_behind() {
   local rec k kind b up behind dirty repo new_mark ok
