@@ -17,7 +17,8 @@ def model_name(value):
     return value.strip() if isinstance(value, str) else ""
 
 
-def configured_model():
+def configured_model(resume):
+    """The model a start runs on, or for a resume the one applied over the session's own."""
     if model := model_name(os.getenv("ANTHROPIC_MODEL")):
         return model
     model = ""
@@ -34,7 +35,7 @@ def configured_model():
             if isinstance(env, dict) and (override := model_name(env.get("ANTHROPIC_MODEL"))):
                 return override
             model = model or model_name(settings.get("model"))
-    return model
+    return "" if resume else model
 
 
 def discard_escape_tail(fd):
@@ -56,13 +57,14 @@ def discard_escape_tail(fd):
             return
 
 
-def choose(terminal):
-    model = configured_model()
+def choose(terminal, resume):
+    model = configured_model(resume)
     families = {"mythos", "fable", "opus", "sonnet", "haiku"}.intersection(
         re.findall(r"[a-z0-9]+", model.lower())
     )
     choices = {name[0]: name for name in ("mythos", "fable", "opus") if families != {name}}
-    label = model or "Claude default"
+    # Enter starts a resume without a model, so it reopens on the session's own.
+    label = model or ("keep the session's model" if resume else "Claude default")
     if not label.isprintable():
         label = ascii(label)
     options = " ".join(f"[{key}] {name.title()}" for key, name in choices.items())
@@ -82,17 +84,17 @@ def choose(terminal):
     return choices.get(key, "default")
 
 
-def start_choice():
+def start_choice(resume):
     request = subprocess.run(["tycswap", "start", "--next", "show"], stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL)
     if request.returncode == 0 and request.stdout in (b"none\n", b"none"):
         with os.fdopen(3, "w") as terminal:
-            return choose(terminal)
+            return choose(terminal, resume)
     return "default"
 
 
 if __name__ == "__main__":
     try:
-        print(start_choice())
+        print(start_choice(sys.argv[1:] == ["resume"]))
     except KeyboardInterrupt:
         print("cancel")
