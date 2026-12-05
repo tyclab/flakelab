@@ -55,6 +55,14 @@ rules and the measured behaviour the code does not show.
 - `nix/home/claude.nix` puts a launcher ahead of native Claude on PATH that
   runs `tycswap start -- <real claude>` once; a nonzero start never retries.
   Never alias `claude` to `tycswap start -- claude`. Suite: `test-claude-start`.
+- Only `claude` typed alone at an interactive zsh prompt, or with a resume or
+  continue flag and neither `--model` nor print mode, asks for the model
+  (`lib/claude-model-prompt.zsh` marks the line, `lib/claude-model-picker.py`
+  reads the key). On a bare start, Enter passes a settings file's `model` the
+  line showed as `--model`: Claude Code rewrites `settings.json` whenever any
+  session picks a model. On a resume, Enter keeps the session's model and a key
+  adds `--model mythos|fable|opus`; tycswap owns the Mythos model id, so
+  flakelab names no Claude model id.
 
 ## Questions and notifications
 
