@@ -49,6 +49,15 @@ def main():
         cmd = shutil.which('cmd.exe') or '/mnt/c/Windows/System32/cmd.exe'
         profile, local, roaming = [Path(wslpath('-u', command(cmd, '/c', 'echo', '%' + key + '%')))
                                    for key in ['USERPROFILE', 'LOCALAPPDATA', 'APPDATA']]
+    # Unmounted, /mnt/c answers for no path under it: neither a removal nor a write may read that as gone or empty.
+    unreachable = next((root for root in [profile, local, roaming]
+                        if not root.is_dir() and not (root.is_relative_to(profile) and profile.is_dir())), None)
+    if unreachable:
+        print(f'herdr-windows: {unreachable} is unreachable, so ' + (
+            'nothing was synced; retry flakelab herdr-windows once it is reachable.' if package else
+            'the managed files could not be removed; the ownership record is kept, and the next run removes them.'),
+            file=sys.stderr)
+        return 1
     source, dest = home / '.config/herdr-app', profile / '.config/herdr-app'
     program = local / 'Programs/herdr-app-flakelab'
     shortcut = roaming / 'Microsoft/Windows/Start Menu/Programs/Herdr Windows (flakelab).lnk'

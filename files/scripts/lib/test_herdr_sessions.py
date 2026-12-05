@@ -495,6 +495,30 @@ class Sessions(unittest.TestCase):
                 self.assertIn(row["terminal"], notes.getvalue())
                 self.assertIn(str(error), notes.getvalue())
 
+    def test_start_passes_arguments_after_double_dash_to_the_first_launch_only(self):
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs, "parent_record", return_value=None), \
+                patch.object(hs, "Store", return_value=self.store), patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(hs.main(["--dispatch", "--start", "claude", str(self.base), "--",
+                                      "--permission-mode", "plan", "two words"]), 0)
+        row = self.store.find(json.loads(out.getvalue())["key"])
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": row["terminal"]}), patch.object(hs, "for_record", return_value=self.core), \
+                patch.object(hs.subprocess, "Popen", return_value=SimpleNamespace(wait=lambda: -9)) as popen:
+            hs.launch(self.store, row["key"], initial=True)
+            first = popen.call_args.args[0]
+            hs.launch(self.store, row["key"], initial=False)
+            again = popen.call_args.args[0]
+        self.assertEqual(first, ["claude", "--session-id", row["session"], "--permission-mode", "plan", "two words"])
+        self.assertEqual(again, ["claude", "--resume", row["session"], "--model", "claude-fable-5-2", "--effort", "xhigh"],
+                         "a recovery resumes as tmux does: without them")
+
+    def test_start_refuses_arguments_after_double_dash_beside_a_lane_flag_as_tmux_does(self):
+        for flag in (["--prompt", "the brief"], ["--model", "m"], ["--name", "n"], ["--trust"]):
+            with self.subTest(flag=flag), patch.object(hs, "Core", return_value=self.core) as core, \
+                    patch.object(hs, "Store", return_value=self.store), \
+                    self.assertRaisesRegex(hs.Refusal, f"^{flag[0]} cannot be combined with -- args$"):
+                hs.main(["--dispatch", "--start", "codex", str(self.base), *flag, "--", "--foo"])
+            core.assert_not_called()
+
     def test_agent_environment_does_not_reuse_tycswap_start_link(self):
         with patch.dict(os.environ, {"TYCSWAP_START_HOLD": "old", "TYCSWAP_START_FAMILY": "old", "CLAUDECODE": "1",
                                      "CLAUDE_CONFIG_DIR": "/old/account", "CLAUDE_CODE_CHILD_SESSION": "1",

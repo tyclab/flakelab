@@ -952,15 +952,20 @@ print_resume() {
 
 # Windows Terminal splits semicolons and embedded quotes even inside argv.
 # Carry this explicit one-shot launch as hex; no pane state or shell hook is needed.
+# open_tab_command <title> <dir> <argv...>: the title loses what wt.exe would misread (; " \ control
+# characters, and a leading - that reads as an option); an empty one sets none.
 open_tab_command() {
-  local payload
+  local title="${1//[;\"\\[:cntrl:]]/_}" payload
+  local -a titled=()
+  shift
+  [[ -n "$title" ]] && titled=(--title "${title/#-/_}")
   payload="$(python3 - "$@" <<'PYTHON'
 import sys
 cwd, *argv = sys.argv[1:]
 print(("import os\nos.chdir(%r)\nos.execvp(%r, %r)" % (cwd, argv[0], argv)).encode().hex())
 PYTHON
 )" || return 1
-  wt.exe -w 0 new-tab wsl.exe -d "$WSL_DISTRO_NAME" --shell-type login -- python3 -c "exec(bytes.fromhex(__import__('sys').argv[1]))" "$payload"
+  wt.exe -w 0 new-tab "${titled[@]}" wsl.exe -d "$WSL_DISTRO_NAME" --shell-type login -- python3 -c "exec(bytes.fromhex(__import__('sys').argv[1]))" "$payload"
 }
 
 # `-w 0` targets this shell's terminal window; with interop off there is no wt.exe and --resume is the answer.
@@ -1012,7 +1017,7 @@ open_tabs() {
       fi
       view="$(new_view "$wid")" || { print -ru2 -- "tmux could not open a view on ${wid}"; continue }
       shown[$wid]=1
-      if open_tab_command "$tab_cwd" tmux attach-session -t "$view" </dev/null >/dev/null 2>&1; then
+      if open_tab_command "${cwd:t}" "$tab_cwd" tmux attach-session -t "$view" </dev/null >/dev/null 2>&1; then
         (( ++n ))
       else
         tmux kill-session -t "$view"
@@ -1020,7 +1025,7 @@ open_tabs() {
       fi
     else
       resume_args "$tool" "$sid" "$group" "$profile"
-      open_tab_command "$tab_cwd" "${RESUME_ARGS[@]}" </dev/null >/dev/null 2>&1 &&
+      open_tab_command "${cwd:t}" "$tab_cwd" "${RESUME_ARGS[@]}" </dev/null >/dev/null 2>&1 &&
         (( ++n )) || print -ru2 -- "wt.exe failed for ${cwd} ${sid}"
     fi
   done

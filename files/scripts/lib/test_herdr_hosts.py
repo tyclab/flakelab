@@ -208,6 +208,85 @@ class Hosts(unittest.TestCase):
                  for backend in ("tmux", "herdr")}
         self.assertEqual(sorted(flags["tmux"] - flags["herdr"]), [])
 
+    def test_help_on_herdr_names_no_internal_entry_and_they_still_work(self):
+        internal = ["--launch", "--restore", "--wake-screen", "--wake-send", "--wake-list", "--recover-terminal"]
+        shown = self.sessions("herdr", "--help")
+        self.assertEqual([flag for flag in internal if flag in shown], [])
+        self.assertIn("--start <tool> [dir] -- <args>", shown)
+        # claude-wake-parked calls the script itself, as the launcher and recovery do.
+        direct = subprocess.run([sys.executable, str(SELF.with_name("herdr_sessions.py")), "--wake-list"],
+                                capture_output=True, text=True, timeout=60, env=self.env)
+        self.assertEqual((direct.returncode, direct.stdout, direct.stderr), (0, "", ""), "a hidden entry still parses")
+
+    def call(self, backend, *args):
+        argv = [sys.executable, str(SELF), "--driver", *args] if backend == "herdr" else [str(CMD), *args]
+        return subprocess.run(argv, cwd=self.work, capture_output=True, text=True, timeout=60,
+                              env={**self.env, "FLAKELAB_SESSIONS_BACKEND": backend})
+
+    def closable_tmux_lane_with_a_closed_herdr_record(self):
+        """A, on tmux, as the tmux close needs Claude: an idle prompt box, its record and finished turn, and an
+        exit on /exit that ends its start ticks. A closed Herdr record names A too."""
+        stat = shlex.quote(str(self.proc))
+        self.stub("claude", f'printf "%s %s\\n" claude "$*" >> {shlex.quote(str(self.agent_log))}\n'
+                            "printf 'fixture reply\\n────\\n❯ \\n────\\n\\033[2A\\r\\033[2C'\n"
+                            f'IFS= read -r line; [ "$line" = /exit ] && rm -f {stat}/$$/stat')
+        self.stub("hc", f'echo "hc $*" >> {shlex.quote(str(self.base / "hc.log"))}; exit 99')
+        a, b, _ = self.one_on_each_host()
+        self.close_herdr_record_for(a)
+        window, pid = self.tmux("list-panes", "-a", "-F", "#{window_id} #{pane_pid} #{@flakelab_session}",
+                                "-f", f"#{{==:#{{@flakelab_session}},claude:{a}}}").split()[:2]
+        (self.registry / f"{pid}.json").write_text(json.dumps(
+            {"pid": int(pid), "sessionId": a, "cwd": str(self.work), "procStart": "0", "status": "idle"}))
+        (self.proc / pid / "environ").write_bytes(f"HOME={self.home}\0".encode())
+        transcript = self.home / ".claude/projects/-work" / f"{a}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text(json.dumps({"type": "assistant", "message": {"stop_reason": "end_turn"}}) + "\n")
+        deadline = time.monotonic() + 10
+        while "❯" not in self.tmux("capture-pane", "-p", "-t", window) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        return a, window
+
+    def lanes(self):
+        return self.tmux("list-windows", "-a", "-F", "#{window_id} #{@flakelab_session}")
+
+    def test_read_reaches_a_tmux_lane_whose_herdr_record_is_closed(self):
+        a, _ = self.closable_tmux_lane_with_a_closed_herdr_record()
+        read = self.call("herdr", "--read", a)
+        self.assertEqual((read.returncode, read.stderr), (0, ""))
+        self.assertIn("fixture reply", read.stdout, "the lane's own terminal, not the closed record")
+
+    def test_wait_reaches_a_tmux_lane_whose_herdr_record_is_closed(self):
+        a, _ = self.closable_tmux_lane_with_a_closed_herdr_record()
+        wait = self.call("herdr", "--wait", a, "--timeout", "0")
+        self.assertEqual((wait.returncode, wait.stdout.strip(), wait.stderr), (0, json.dumps({"session": a, "state": "idle"}, separators=(",", ":")), ""))
+
+    def test_attach_reaches_a_tmux_lane_whose_herdr_record_is_closed(self):
+        a, window = self.closable_tmux_lane_with_a_closed_herdr_record()
+        # No terminal here to attach: tmux's attach is recorded, and the view it would show is read.
+        self.stub("tmux", f'[ "$1" = attach-session ] && {{ echo "$*" >> {shlex.quote(str(self.base / "attach.log"))}; exit 0; }}\n'
+                          f'exec {shlex.quote(REAL_TMUX)} -f /dev/null -S {shlex.quote(str(self.base / "tmux.sock"))} "$@"')
+        attach = self.call("herdr", "--attach", a)
+        self.assertEqual((attach.returncode, attach.stderr), (0, ""))
+        view = (self.base / "attach.log").read_text().split()[-1]
+        self.assertEqual(self.tmux("display-message", "-p", "-t", view, "#{window_id}"), window)
+        self.assertFalse((self.base / "hc.log").exists(), "the closed record's terminal was asked")
+
+    def test_close_ends_a_tmux_lane_whose_herdr_record_is_closed(self):
+        a, window = self.closable_tmux_lane_with_a_closed_herdr_record()
+        forced = self.call("herdr", "--close", "--force", a)
+        self.assertEqual(forced.returncode, 1)
+        self.assertIn(f"claude:{a}", self.lanes(), "a refused force close leaves the lane")
+        named = forced.stderr.split("use ", 1)[1].split(" for ", 1)[0].split()
+        self.assertEqual(named, ["--close", a], forced.stderr)
+        close = self.call("herdr", *named)
+        self.assertEqual(close.returncode, 0, close.stdout + close.stderr)
+        self.assertIn(f"--resume {a}", close.stdout)
+        deadline = time.monotonic() + 10
+        while window in self.lanes() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertNotIn(window, self.lanes(), "the lane's window still runs")
+        self.assertFalse((self.base / "hc.log").exists())
+
     def test_json_rows_name_their_host(self):
         a, b, herdr_row = self.one_on_each_host()
         hosts = {row["session"]: row.get("host") for row in json.loads(self.sessions("herdr", "--json"))}

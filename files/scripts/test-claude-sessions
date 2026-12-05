@@ -279,7 +279,7 @@ export WSL_DISTRO_NAME=flakelab
 FAKE_PGREP_NONE=1 run --open
 check "--open exits 0" "${RC}" "0"
 check "--open calls wt.exe once per session" "$(wc -l < "${WT_LOG}")" "3"
-contains "--open uses the current window and distro with a login PATH" "$(head -1 "$WT_LOG")" "-w 0 new-tab wsl.exe -d flakelab --shell-type login -- python3 -c"
+contains "--open uses the current window, the directory as tab title, and the distro with a login PATH" "$(head -1 "$WT_LOG")" "-w 0 new-tab --title work dir wsl.exe -d flakelab --shell-type login -- python3 -c"
 contains "--open carries the directory and native ID" "$(wt_rows)" "--cd ${WORK} -- claude --resume ${SID_A}"
 contains "--open runs the Codex tab with its native ID" "$(wt_rows)" "-- codex resume ${SID_X}"
 contains "--open reports the count" "${ERR}" "opened 3 tab(s)"

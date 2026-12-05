@@ -559,7 +559,7 @@ if [[ "${FLAKELAB_TARGET:-}" == wsl ]]; then
     flakelab herdr-windows \
       || _say yellow "⚠ the Windows Herdr frontend was not synced: its error precedes this line — retry: flakelab herdr-windows"
   else
-    _say yellow "⚠ flakelab is not on PATH, so the Windows tray was not synced — from a new shell: flakelab tray"
+    _say yellow "⚠ flakelab is not on PATH, so the Windows tray was not synced and the Herdr Windows sync was skipped — from a new shell: flakelab tray; flakelab herdr-windows"
   fi
 fi
 
