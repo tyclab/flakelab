@@ -149,6 +149,46 @@ class SyncTests(unittest.TestCase):
         finally:
             self.program.chmod(0o755)
 
+    def unmount(self, read_only):
+        """The profile as an unmounted /mnt/c shows it: gone, and under a directory nobody may write if read_only."""
+        hidden = self.root / 'mounted'
+        self.profile.rename(hidden)
+        if read_only:
+            self.root.chmod(0o555)
+
+        def remount():
+            self.root.chmod(0o755)
+            hidden.rename(self.profile)
+        return remount
+
+    def test_option_off_while_windows_is_unreachable_keeps_the_record(self):
+        self.run_sync()
+        state = self.home / '.local/state/flakelab/herdr-windows.json'
+        record = state.read_text()
+        owned = json.loads(record)['files']
+        self.env['FLAKELAB_HERDR_WINDOWS_PACKAGE'] = ''
+        remount = self.unmount(read_only=False)
+        try:
+            result = self.run_sync(code=1)
+        finally:
+            remount()
+        self.assertEqual((result.stdout, result.stderr), ('', f'herdr-windows: {self.profile} is unreachable, so the managed '
+                         'files could not be removed; the ownership record is kept, and the next run removes them.\n'))
+        self.assertEqual(state.read_text(), record)
+        self.run_sync()
+        self.assertEqual([name for name in owned if Path(name).exists()], [])
+        self.assertFalse(state.exists() and json.loads(state.read_text()))
+
+    def test_option_on_while_windows_is_unreachable_names_the_path(self):
+        remount = self.unmount(read_only=True)
+        try:
+            result = self.run_sync(code=1)
+        finally:
+            remount()
+        self.assertEqual((result.stdout, result.stderr), ('', f'herdr-windows: {self.profile} is unreachable, so nothing '
+                         'was synced; retry flakelab herdr-windows once it is reachable.\n'))
+        self.assertFalse(self.program.exists())
+
 
 unittest.main()
 PY
