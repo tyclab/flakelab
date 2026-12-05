@@ -515,7 +515,7 @@ in
       description = "proxmox-vm only: programs.mosh, a mosh-server beside sshd for clients on a flaky link or a changing address (a phone over WireGuard). The NixOS module opens UDP 60000-61000; sshd itself is unchanged. Ignored on wsl.";
     };
 
-    # The browser front end (remote-sessions.md): the dashboard and, on top,
+    # The browser dashboard (remote-sessions.md): the dashboard and, on top,
     # a terminal in a browser tab. Both user services, both behind the one
     # token `flakelab web --print-token` shows.
     web = {

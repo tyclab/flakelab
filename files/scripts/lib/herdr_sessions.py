@@ -841,6 +841,19 @@ def legacy(argv, store, capture=False):
                           text=True, stdout=subprocess.PIPE if capture else None)
 
 
+FORWARDED = """\
+These work here too; where no Herdr record is meant, the tmux host answers:
+  --attach [id|window]  a Herdr conversation in its terminal (hc attach); any
+                        other id or window, or none, in tmux
+  --recent [hours]      sessions not running whose transcript changed in the
+                        last <hours> (default 24), with the command to resume each
+  --resume [file]       the resume commands: Herdr's open conversations, then
+                        the saved or running tmux sessions
+  --close [--force] [--archive] <window|session-id>...
+                        a lane started in tmux; a Herdr conversation takes
+                        exact targets only, without --force or --archive"""
+
+
 def dispatch(argv):
     store = Store()
     flag = argv[0] if argv else ""
@@ -906,7 +919,8 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--dispatch"]:
         return dispatch(argv[1:])
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="flakelab sessions", description=__doc__, epilog=FORWARDED,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--start", dest="tool", choices=("claude", "codex"))
     mode.add_argument("--here", dest="here", choices=("claude", "codex"))
