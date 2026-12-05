@@ -1099,9 +1099,26 @@ GC_OUT="$(env -u GIT_SSH_COMMAND TMPDIR="${LONG_TMP}" "${GITCHECKER}" --repo "${
 rm -f "${STUB_DIR}/ssh"
 CPATH="$(grep -m1 '^ControlPath=' "${SSH_ARGS}" 2>/dev/null)"
 CPATH="${CPATH#ControlPath=}"
-CPATH="${${${${CPATH//\%r/git}//\%h/gitlab.com}//\%p/22}//\%C/$(printf '%040d' 0)}"
 pass_if "ssh was reached" [ -s "${SSH_ARGS}" ]
+pass_if "with a socket in a directory of its own under /tmp, named by ssh's %C" \
+  [ "$([[ "${CPATH}" == /tmp/gitscan-ssh.??????/%C ]] && print yes || print -r -- "${CPATH:-none}")" = yes ]
+CPATH="${${${${CPATH//\%r/git}//\%h/gitlab.com}//\%p/22}//\%C/$(printf '%040d' 0)}"
 # ssh appends 17 characters to the socket name while it sets the master up.
 pass_if "under a long TMPDIR the ssh socket path stays within the limit" [ $(( ${#CPATH} + 17 )) -lt 104 ]
+
+# No directory for the sockets: the sweep goes on without sharing connections, and says so.
+REAL_MKTEMP="${commands[mktemp]}"
+print -rl -- '#!/usr/bin/env zsh' \
+  "[[ \"\$*\" == *gitscan-ssh.* ]] && { print -r -u2 -- 'mktemp: cannot create the directory'; exit 1 }" \
+  "exec ${(q)REAL_MKTEMP} \"\$@\"" > "${STUB_DIR}/mktemp"
+print -rl -- '#!/usr/bin/env zsh' "print -rl -- \"\$@\" >> ${(q)SSH_ARGS}" 'exit 255' > "${STUB_DIR}/ssh"
+chmod +x "${STUB_DIR}/mktemp" "${STUB_DIR}/ssh"
+rm -f "${SSH_ARGS}"
+GC_OUT="$(env -u GIT_SSH_COMMAND "${GITCHECKER}" --repo "${SSHW}" --no-ff 2>&1 >/dev/null)"; GC_RC=$?
+rm -f "${STUB_DIR}/mktemp" "${STUB_DIR}/ssh"
+# The fetch then fails on the ssh stand-in; the two lines before that abort are the report.
+pass_if "a sweep that cannot share ssh connections says so on stderr" [ "${(F)${(@f)GC_OUT}[1,2]}" = "mktemp: cannot create the directory"$'\n'"gitchecker: ssh connections are not shared (no socket directory in /tmp): each fetch opens its own" ]
+pass_if "and still fetches" [ -s "${SSH_ARGS}" ]
+pass_if "without a ControlPath" [ -z "$(grep '^ControlPath=' "${SSH_ARGS}")" ]
 
 finish
