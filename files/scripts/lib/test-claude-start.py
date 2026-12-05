@@ -214,6 +214,13 @@ class ClaudeStartTests(LauncherFixture):
 
 SHELL_PROMPT = b"fixture-shell> "
 QUERY = ["start", "--next", "show"]
+RESUME_PROMPT = "Model [Enter: keep the session's model] [m] Mythos [f] Fable [o] Opus: "
+# Typed resumes and continues, with the arguments the native client receives.
+RESUMES = (
+    ("claude --resume 'a b'", ["--resume", "a b"]), ("claude -r", ["-r"]),
+    ("claude --resume=a", ["--resume=a"]), ("claude --continue", ["--continue"]),
+    ("claude -c 'next turn'", ["-c", "next turn"]),
+)
 
 
 class PickerTests(LauncherFixture):
@@ -277,6 +284,12 @@ class PickerTests(LauncherFixture):
         os.write(self.fd, key)
         return line, self.wait_for(SHELL_PROMPT)
 
+    def resume_prompt(self, command, last_option="Opus"):
+        os.write(self.fd, command.encode() + b"\n")
+        echo, line = self.wait_for((last_option + ": ").encode()).decode().splitlines()
+        self.assertEqual(echo, command)
+        return line
+
     def assert_calls(self, swap_args, native_args):
         calls = self.calls()
         expected = [("tycswap", args) for args in swap_args]
@@ -292,12 +305,12 @@ class PickerTests(LauncherFixture):
 
     def test_one_key_or_enter_selects_once_and_rereads_the_configured_model(self):
         cases = [
-            ("opus", b"\r", self.normal_start(), []),
-            ("opus", b"o", self.normal_start(), []),
+            ("opus", b"\r", self.normal_start("--model", "opus"), ["--model", "opus"]),
+            ("opus", b"o", self.normal_start("--model", "opus"), ["--model", "opus"]),
             ("opus", b"m", ["start", "--mythos"], []),
             ("opus", b"f", self.normal_start("--model", "fable"), ["--model", "fable"]),
             ("claude-mythos-5-2", b"o", self.normal_start("--model", "opus"), ["--model", "opus"]),
-            ("fable", b"x", self.normal_start(), []),
+            ("fable", b"x", self.normal_start("--model", "fable"), ["--model", "fable"]),
         ]
         for model, key, invocation, native_args in cases:
             with self.subTest(model=model, key=key):
@@ -324,12 +337,44 @@ class PickerTests(LauncherFixture):
         self.command("cd project")
         (local / "settings.json").write_text('{"model":"fable"}')
         self.choose("fable", b"\r")
-        self.assert_calls([QUERY, self.normal_start()], [])
+        self.assert_calls([QUERY, self.normal_start("--model", "fable")], ["--model", "fable"])
         (local / "settings.local.json").write_text('{"env":{"ANTHROPIC_MODEL":"opus[1m]"}}')
         self.choose("opus[1m]", b"\r")
         self.assert_calls([QUERY, self.normal_start()], [])
         self.command("export ANTHROPIC_MODEL=claude-mythos-5-2")
         self.choose("claude-mythos-5-2", b"\r")
+        self.assert_calls([QUERY, self.normal_start()], [])
+
+    def test_enter_starts_the_model_the_line_showed_after_the_settings_change(self):
+        # Claude Code rewrites settings.json whenever a session picks a model.
+        local = self.home / ".claude/settings.local.json"
+        mythos = self.normal_start("--model", "claude-mythos-5-2")
+        for label, before, after, key, invocation in (
+            ("opus", {"model": "opus"}, {"model": "fable"}, b"\r", self.normal_start("--model", "opus")),
+            ("opus", {"model": "opus"}, {"model": "fable"}, b"x", self.normal_start("--model", "opus")),
+            ("claude-mythos-5-2", {"model": "claude-mythos-5-2"}, {"model": "opus"}, b"\r", mythos),
+            ("fable", {"model": "opus"}, {"model": "mythos"}, b"\r", self.normal_start("--model", "fable")),
+            ("opus[1m]", {"env": {"ANTHROPIC_MODEL": "opus[1m]"}}, {"model": "fable"}, b"\r",
+             self.normal_start()),
+            ("Claude default", {}, {"model": "fable"}, b"\r", self.normal_start()),
+        ):
+            with self.subTest(label=label, key=key):
+                self.settings.write_text(json.dumps(before))
+                if label == "fable":
+                    local.write_text('{"model":"fable"}')
+                line = self.wait_for_picker(label)
+                self.assertIn(f"[enter: {label.lower()}]", line)
+                self.settings.write_text(json.dumps(after))
+                local.unlink(missing_ok=True)
+                os.write(self.fd, key)
+                self.wait_for(SHELL_PROMPT)
+                self.assert_calls([QUERY, invocation], invocation[3:])
+        self.command("export ANTHROPIC_MODEL=fable")
+        self.settings.write_text('{"model":"opus"}')
+        self.wait_for_picker("fable")
+        self.settings.write_text('{"model":"claude-mythos-5-2"}')
+        os.write(self.fd, b"\r")
+        self.wait_for(SHELL_PROMPT)
         self.assert_calls([QUERY, self.normal_start()], [])
 
     def test_ctrl_c_starts_nothing_and_restores_the_terminal(self):
@@ -360,7 +405,7 @@ class PickerTests(LauncherFixture):
                 os.write(self.fd, b"first turn\r")
                 self.wait_for(SHELL_PROMPT)
                 self.assertEqual(received.read_bytes(), typed_ahead + b"first turn\n")
-                self.assert_calls([QUERY, self.normal_start()], [])
+                self.assert_calls([QUERY, self.normal_start("--model", "opus")], ["--model", "opus"])
 
     def test_invalid_picker_answer_or_failed_picker_uses_ordinary_start(self):
         picker = self.root / "fixture-picker.py"
@@ -370,26 +415,84 @@ class PickerTests(LauncherFixture):
             ("raises", "raise RuntimeError('fixture picker error')", True),
             ("empty", "", False),
             ("unknown", "print('other')", False),
+            ("empty model", "print('model ')", False),
             ("failed selection", "print('mythos'); raise SystemExit(2)", True),
             ("failed cancellation", "print('cancel'); raise SystemExit(2)", True),
         ):
-            with self.subTest(picker=label):
-                self.calls_file.unlink(missing_ok=True)
-                picker.write_text(script)
-                terminal = self.command("claude")
-                messages = terminal.removeprefix(b"claude\r\n").removesuffix(SHELL_PROMPT).splitlines()
-                if failure:
-                    self.assertEqual(len(messages), 1, terminal)
-                    self.assertTrue(messages[0].strip())
-                self.assertNotIn(b"Traceback", terminal)
-                self.assertEqual(self.command("print $?"), b"print $?\r\n37\r\n" + SHELL_PROMPT)
-                self.assert_calls([self.normal_start()], [])
+            for command, args, notice in (
+                ("claude", [], b"starting with the configured model."),
+                ("claude --resume 'a b'", ["--resume", "a b"], b"resuming without a model choice."),
+            ):
+                with self.subTest(picker=label, command=command):
+                    self.calls_file.unlink(missing_ok=True)
+                    picker.write_text(script)
+                    terminal = self.command(command)
+                    messages = terminal.removeprefix(command.encode() + b"\r\n").removesuffix(
+                        SHELL_PROMPT).splitlines()
+                    if failure:
+                        self.assertEqual(messages, [b"claude: model picker failed; " + notice])
+                    else:
+                        self.assertEqual(messages, [])
+                    self.assertEqual(self.command("print $?"), b"print $?\r\n37\r\n" + SHELL_PROMPT)
+                    self.assert_calls([self.normal_start(*args)], args)
 
     def test_refused_mythos_shows_the_reason_and_starts_nothing(self):
         self.command("export MYTHOS_REFUSED=1")
         _, rest = self.choose("opus", b"m")
         self.assertIn(b"fixture: no Mythos login", rest)
         self.assert_calls([QUERY, ["start", "--mythos"]], None)
+
+    def test_resume_asks_and_hands_the_choice_to_tycswap_start(self):
+        # The configured opus is no reason to leave Opus out: Enter keeps the session's model.
+        for command, args in RESUMES:
+            for key, model in ((b"\r", []), (b"m", ["--model", "mythos"]),
+                               (b"f", ["--model", "fable"]), (b"o", ["--model", "opus"])):
+                with self.subTest(command=command, key=key):
+                    self.assertEqual(self.resume_prompt(command), RESUME_PROMPT)
+                    os.write(self.fd, key)
+                    self.assertNotIn(b"Enter", self.wait_for(SHELL_PROMPT))
+                    self.assert_calls([QUERY, self.normal_start(*args, *model)], [*args, *model])
+
+    def test_resume_ctrl_c_starts_nothing_and_restores_the_terminal(self):
+        before = termios.tcgetattr(self.fd)
+        self.assertEqual(self.resume_prompt("claude --resume 'a b'"), RESUME_PROMPT)
+        os.write(self.fd, b"\x03")
+        self.wait_for(SHELL_PROMPT)
+        self.assertEqual(self.command("print $?"), b"print $?\r\n130\r\n" + SHELL_PROMPT)
+        self.assert_calls([QUERY], None)
+        self.assertEqual(termios.tcgetattr(self.fd), before)
+
+    def test_resume_names_a_model_the_client_applies_over_the_sessions(self):
+        self.command("export ANTHROPIC_MODEL=claude-mythos-5-2")
+        self.assertEqual(self.resume_prompt("claude -r"),
+                         "Model [Enter: claude-mythos-5-2] [f] Fable [o] Opus: ")
+        os.write(self.fd, b"\r")
+        self.wait_for(SHELL_PROMPT)
+        self.assert_calls([QUERY, self.normal_start("-r")], ["-r"])
+        self.command("unset ANTHROPIC_MODEL")
+        self.settings.write_text('{"model":"opus","env":{"ANTHROPIC_MODEL":"opus[1m]"}}')
+        self.assertEqual(self.resume_prompt("claude -c", "Fable"),
+                         "Model [Enter: opus[1m]] [m] Mythos [f] Fable: ")
+        os.write(self.fd, b"m")
+        self.wait_for(SHELL_PROMPT)
+        self.assert_calls([QUERY, self.normal_start("-c", "--model", "mythos")],
+                          ["-c", "--model", "mythos"])
+
+    def test_resume_with_a_model_print_mode_or_more_than_one_command_does_not_ask(self):
+        for command, args in [
+            ("claude -r --model fable", ["-r", "--model", "fable"]),
+            ("claude --model=opus --continue", ["--model=opus", "--continue"]),
+            ("claude -p -c", ["-p", "-c"]), ("claude --resume a --print hi", ["--resume", "a", "--print", "hi"]),
+            # After `--` an appended model would be a prompt, not an option.
+            ("claude -c -- next", ["-c", "--", "next"]), ("claude -- -r", ["--", "-r"]),
+            ("claude --session-id a", ["--session-id", "a"]), ("claude 'resume -r'", ["resume -r"]),
+            ("claude -r | cat", ["-r"]), ("print -r -- x | claude -r", ["-r"]),
+            ("claude -r; :", ["-r"]), ("claude -r && :", ["-r"]), ("claude -r </dev/null", ["-r"]),
+            ("zsh -fc 'claude -r'", ["-r"]), ("bash -c 'claude -c'", ["-c"]),
+        ]:
+            with self.subTest(command=command):
+                self.assertNotIn(b"Enter", self.command(command))
+                self.assert_calls([self.normal_start(*args)], args)
 
     def test_queued_unknown_unreadable_or_unsupported_query(self):
         for answer, status in (("mythos", 0), ("future", 0), ("", 0), ("none", 1), ("", 2)):
@@ -398,12 +501,13 @@ class PickerTests(LauncherFixture):
                 self.command(f"export NEXT_REPLY={shlex.quote(answer)} NEXT_ERROR={status}")
                 self.assertEqual(self.command("claude"), b"claude\r\n" + SHELL_PROMPT)
                 self.assert_calls([QUERY, self.normal_start()], [])
+                self.assertEqual(self.command("claude -r"), b"claude -r\r\n" + SHELL_PROMPT)
+                self.assert_calls([QUERY, self.normal_start("-r")], ["-r"])
 
     def test_arguments_pipes_redirections_and_other_shells(self):
         for command, args in [
             ("claude ''", [""]), ("claude --model fable", ["--model", "fable"]),
-            ("claude --resume 'a b'", ["--resume", "a b"]),
-            ("print -r -- fixture | claude", []), ("claude | cat", []),
+            ("claude mcp list", ["mcp", "list"]), ("print -r -- fixture | claude", []), ("claude | cat", []),
             ("claude </dev/null", []), ("claude >out", []), ("claude 2>err", []),
             ("zsh -fc claude", []), ("zsh -dic claude", []), ("bash -c claude", []),
             ("bash --noprofile --norc -ic claude", []),
@@ -419,6 +523,8 @@ class PickerTests(LauncherFixture):
             with self.subTest(redirect=redirect):
                 self.command(f"FLAKELAB_CLAUDE_PROMPT_PID=$$ claude {redirect}")
                 self.assert_calls([self.normal_start()], [])
+                self.command(f"FLAKELAB_CLAUDE_PROMPT_PID=$$ claude --resume 'a b' {redirect}")
+                self.assert_calls([self.normal_start("--resume", "a b")], ["--resume", "a b"])
         for path in ("out", "err"):
             self.assertEqual((self.home / path).read_bytes(), b"")
 
@@ -435,24 +541,32 @@ class PickerTests(LauncherFixture):
                 self.command(f"export {key}=fixture")
                 self.assertEqual(self.command("claude"), b"claude\r\n" + SHELL_PROMPT)
                 self.assert_calls([self.normal_start()], [])
+                self.assertEqual(self.command("claude -c"), b"claude -c\r\n" + SHELL_PROMPT)
+                self.assert_calls([self.normal_start("-c")], ["-c"])
                 self.command(f"unset {key}")
         self.command("CLAUDE_CONFIG_DIR=''")  # Even an empty, shell-local identity.
         self.command("claude")
         self.assert_calls([self.normal_start()], [])
+        self.command("claude -r")
+        self.assert_calls([self.normal_start("-r")], ["-r"])
 
     def test_alias_and_function_do_not_enter_the_picker(self):
         for define, remove in (("alias claude='command claude'", "unalias claude"),
                                ("alias -g claude='command claude'", "unalias claude"),
-                               ("claude() { command claude; }", "unfunction claude")):
+                               ("claude() { command claude \"$@\"; }", "unfunction claude")):
             self.command(define)
             self.assertEqual(self.command("claude"), b"claude\r\n" + SHELL_PROMPT)
             self.assert_calls([self.normal_start()], [])
+            self.assertEqual(self.command("claude -r"), b"claude -r\r\n" + SHELL_PROMPT)
+            self.assert_calls([self.normal_start("-r")], ["-r"])
             self.command(remove)
 
     def test_bare_without_tycswap_starts_native_once(self):
         (self.bin / "tycswap").unlink()
         self.assertEqual(self.command("claude"), b"claude\r\n" + SHELL_PROMPT)
         self.assert_calls([], [])
+        self.assertEqual(self.command("claude -r"), b"claude -r\r\n" + SHELL_PROMPT)
+        self.assert_calls([], ["-r"])
 
 
 if __name__ == "__main__":
