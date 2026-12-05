@@ -209,7 +209,11 @@ def parent_record(store, explicit=None):
         except Refusal:
             if explicit:
                 raise
-            if any(target in (row.get("session"), row["key"]) for row in store.read()["sessions"].values()):
+            rows = [row for row in store.read()["sessions"].values() if target in (row.get("session"), row["key"])]
+            # A conversation whose record is closed and that calls from outside Herdr was resumed in another
+            # terminal: its record is history, and it starts workers as any session outside Herdr does.
+            outside = not os.environ.get("HC_TERMINAL_ID") and not any(row["open"] for row in rows)
+            if rows and not outside:
                 raise Refusal(f"Saved parent conversation {target} is closed or ambiguous; no worker was started") from None
     tid = os.environ.get("HC_TERMINAL_ID")
     if tid:

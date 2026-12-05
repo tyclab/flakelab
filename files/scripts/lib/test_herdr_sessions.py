@@ -275,9 +275,19 @@ class Sessions(unittest.TestCase):
 
     def test_closed_implicit_parent_never_becomes_an_unparented_new_lead(self):
         self.store.update(self.row["key"], open=False, phase="closed")
-        with patch.dict(os.environ, {"CODEX_THREAD_ID": SID}):
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": SID, "HC_TERMINAL_ID": "t1"}):
             with self.assertRaisesRegex(hs.Refusal, "closed or ambiguous"):
                 hs.parent_record(self.store)
+        self.assertFalse(self.core.calls)
+
+    def test_conversation_resumed_outside_herdr_starts_workers_as_any_outside_session(self):
+        # Its Herdr record is closed and it runs in another terminal now (claude --resume): the record is history.
+        self.store.update(self.row["key"], open=False, phase="closed")
+        for variable in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+            with patch.dict(os.environ, {variable: SID}):
+                for other in ({"CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"} - {variable}) | {"HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"}:
+                    os.environ.pop(other, None)
+                self.assertIsNone(hs.parent_record(self.store))
         self.assertFalse(self.core.calls)
 
     def test_running_message_steers_only_observed_turn(self):
