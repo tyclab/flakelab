@@ -305,12 +305,12 @@ class PickerTests(LauncherFixture):
 
     def test_one_key_or_enter_selects_once_and_rereads_the_configured_model(self):
         cases = [
-            ("opus", b"\r", self.normal_start(), []),
-            ("opus", b"o", self.normal_start(), []),
+            ("opus", b"\r", self.normal_start("--model", "opus"), ["--model", "opus"]),
+            ("opus", b"o", self.normal_start("--model", "opus"), ["--model", "opus"]),
             ("opus", b"m", ["start", "--mythos"], []),
             ("opus", b"f", self.normal_start("--model", "fable"), ["--model", "fable"]),
             ("claude-mythos-5-2", b"o", self.normal_start("--model", "opus"), ["--model", "opus"]),
-            ("fable", b"x", self.normal_start(), []),
+            ("fable", b"x", self.normal_start("--model", "fable"), ["--model", "fable"]),
         ]
         for model, key, invocation, native_args in cases:
             with self.subTest(model=model, key=key):
@@ -337,12 +337,44 @@ class PickerTests(LauncherFixture):
         self.command("cd project")
         (local / "settings.json").write_text('{"model":"fable"}')
         self.choose("fable", b"\r")
-        self.assert_calls([QUERY, self.normal_start()], [])
+        self.assert_calls([QUERY, self.normal_start("--model", "fable")], ["--model", "fable"])
         (local / "settings.local.json").write_text('{"env":{"ANTHROPIC_MODEL":"opus[1m]"}}')
         self.choose("opus[1m]", b"\r")
         self.assert_calls([QUERY, self.normal_start()], [])
         self.command("export ANTHROPIC_MODEL=claude-mythos-5-2")
         self.choose("claude-mythos-5-2", b"\r")
+        self.assert_calls([QUERY, self.normal_start()], [])
+
+    def test_enter_starts_the_model_the_line_showed_after_the_settings_change(self):
+        # Claude Code rewrites settings.json whenever a session picks a model.
+        local = self.home / ".claude/settings.local.json"
+        mythos = self.normal_start("--model", "claude-mythos-5-2")
+        for label, before, after, key, invocation in (
+            ("opus", {"model": "opus"}, {"model": "fable"}, b"\r", self.normal_start("--model", "opus")),
+            ("opus", {"model": "opus"}, {"model": "fable"}, b"x", self.normal_start("--model", "opus")),
+            ("claude-mythos-5-2", {"model": "claude-mythos-5-2"}, {"model": "opus"}, b"\r", mythos),
+            ("fable", {"model": "opus"}, {"model": "mythos"}, b"\r", self.normal_start("--model", "fable")),
+            ("opus[1m]", {"env": {"ANTHROPIC_MODEL": "opus[1m]"}}, {"model": "fable"}, b"\r",
+             self.normal_start()),
+            ("Claude default", {}, {"model": "fable"}, b"\r", self.normal_start()),
+        ):
+            with self.subTest(label=label, key=key):
+                self.settings.write_text(json.dumps(before))
+                if label == "fable":
+                    local.write_text('{"model":"fable"}')
+                line = self.wait_for_picker(label)
+                self.assertIn(f"[enter: {label.lower()}]", line)
+                self.settings.write_text(json.dumps(after))
+                local.unlink(missing_ok=True)
+                os.write(self.fd, key)
+                self.wait_for(SHELL_PROMPT)
+                self.assert_calls([QUERY, invocation], invocation[3:])
+        self.command("export ANTHROPIC_MODEL=fable")
+        self.settings.write_text('{"model":"opus"}')
+        self.wait_for_picker("fable")
+        self.settings.write_text('{"model":"claude-mythos-5-2"}')
+        os.write(self.fd, b"\r")
+        self.wait_for(SHELL_PROMPT)
         self.assert_calls([QUERY, self.normal_start()], [])
 
     def test_ctrl_c_starts_nothing_and_restores_the_terminal(self):
@@ -373,7 +405,7 @@ class PickerTests(LauncherFixture):
                 os.write(self.fd, b"first turn\r")
                 self.wait_for(SHELL_PROMPT)
                 self.assertEqual(received.read_bytes(), typed_ahead + b"first turn\n")
-                self.assert_calls([QUERY, self.normal_start()], [])
+                self.assert_calls([QUERY, self.normal_start("--model", "opus")], ["--model", "opus"])
 
     def test_invalid_picker_answer_or_failed_picker_uses_ordinary_start(self):
         picker = self.root / "fixture-picker.py"
@@ -383,6 +415,7 @@ class PickerTests(LauncherFixture):
             ("raises", "raise RuntimeError('fixture picker error')", True),
             ("empty", "", False),
             ("unknown", "print('other')", False),
+            ("empty model", "print('model ')", False),
             ("failed selection", "print('mythos'); raise SystemExit(2)", True),
             ("failed cancellation", "print('cancel'); raise SystemExit(2)", True),
         ):

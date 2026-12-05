@@ -18,9 +18,10 @@ def model_name(value):
 
 
 def configured_model(resume):
-    """The model a start runs on, or for a resume the one applied over the session's own."""
+    """Return the model a start runs on (for a resume, one applied over the session's own) and
+    whether it is a settings file's `model`, which Claude Code rewrites when any session picks one."""
     if model := model_name(os.getenv("ANTHROPIC_MODEL")):
-        return model
+        return model, False
     model = ""
     for path in (Path(".claude/settings.local.json"), Path(".claude/settings.json"),
                  Path.home() / ".claude/settings.json"):
@@ -33,9 +34,9 @@ def configured_model(resume):
         if isinstance(settings, dict):
             env = settings.get("env")
             if isinstance(env, dict) and (override := model_name(env.get("ANTHROPIC_MODEL"))):
-                return override
+                return override, False
             model = model or model_name(settings.get("model"))
-    return "" if resume else model
+    return ("", False) if resume else (model, bool(model))
 
 
 def discard_escape_tail(fd):
@@ -58,7 +59,7 @@ def discard_escape_tail(fd):
 
 
 def choose(terminal, resume):
-    model = configured_model(resume)
+    model, from_settings = configured_model(resume)
     families = {"mythos", "fable", "opus", "sonnet", "haiku"}.intersection(
         re.findall(r"[a-z0-9]+", model.lower())
     )
@@ -81,7 +82,10 @@ def choose(terminal, resume):
     finally:
         termios.tcsetattr(fd, termios.TCSANOW, saved)
         print(file=terminal, flush=True)
-    return choices.get(key, "default")
+    if key in choices:
+        return choices[key]
+    # Name the model the line showed: the file may have changed since.
+    return f"model {model}" if from_settings else "default"
 
 
 def start_choice(resume):

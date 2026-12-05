@@ -45,11 +45,14 @@ if command -v tycswap >/dev/null 2>&1; then
         ! -v CI && ! -v CLAUDECODE && ! -v CODEX_THREAD_ID &&
         ! -v TYCSWAP_NO_PROMPT && ! -v FLAKELAB_NO_PROMPT ]]; then
     if [[ $# == 1 ]]; then
-      case "$(model_choice)" in
+      # The answer goes in $2: a variable could be one exported to the child.
+      set -- "$1" "$(model_choice)"
+      case $2 in
         mythos) exec tycswap start --mythos ;;
-        fable) set -- "$@" --model fable ;;
-        opus) set -- "$@" --model opus ;;
+        fable | opus) set -- "$1" --model "$2" ;;
+        "model "?*) set -- "$1" --model "${2#model }" ;;
         cancel) exit 130 ;;
+        *) set -- "$1" ;;
       esac
     elif resume_without_model "$@"; then
       # tycswap turns the family word mythos into the model id and its login.
