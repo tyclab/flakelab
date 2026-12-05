@@ -82,9 +82,23 @@ class SessionsOpen(unittest.TestCase):
         for arg in argv:
             self.assertNotIn(";", arg)
             self.assertNotIn(chr(34), arg)
-        self.assertEqual(argv[:9], ["-w", "0", "new-tab", "wsl.exe", "-d", "test", "--shell-type", "login", "--"])
-        subprocess.run(argv[9:], env=self.env, check=True)
+        # The directory's name is the tab's title, with what wt.exe cannot carry made harmless.
+        self.assertEqual(argv[:11], ["-w", "0", "new-tab", "--title", "a directory_ _quoted_",
+                                     "wsl.exe", "-d", "test", "--shell-type", "login", "--"])
+        subprocess.run(argv[11:], env=self.env, check=True)
         self.assertEqual((self.home / "claude-args").read_text().splitlines(), ["--resume", SID])
+
+    def test_explicit_open_titles_a_tab_wt_exe_would_misread(self):
+        self.stub("tmux", "exit 1")
+        self.stub("wt.exe", 'printf "%s\\n" "$@" >> "$HOME/wt-args"; echo "=== end of call" >> "$HOME/wt-args"')
+        dash = self.base / "-x\\y\x01"
+        dash.mkdir()
+        saved = self.base / "manual.txt"
+        saved.write_text(f"claude  {dash}  {SID}\nclaude  /  {SID.replace('d', 'e')}\n")
+        self.cli("--open", str(saved))
+        calls = (self.home / "wt-args").read_text().split("=== end of call\n")
+        self.assertEqual(calls[0].splitlines()[3:6], ["--title", "_x_y_", "wsl.exe"], "a leading - would read as an option")
+        self.assertEqual(calls[1].splitlines()[3], "wsl.exe", "/ has no name: no title")
 
     def test_close_resolves_a_grouped_window_in_its_owner_session(self):
         native = os.environ.get("FLAKELAB_TEST_TMUX") or shutil.which("tmux")
