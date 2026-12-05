@@ -1977,7 +1977,8 @@ in
         test "$(head -n1 "$got")" = '#!${pkgs.bash}/bin/bash'
         grep -q '${pkgs.coreutils}/bin/realpath' "$got"
         FLAKELAB_TEST_CLAUDE_LAUNCHER="$got" python3 ${self}/files/scripts/lib/test-claude-start.py \
-          PickerTests.test_one_key_or_enter_selects_once_and_rereads_the_configured_model
+          PickerTests.test_one_key_or_enter_selects_once_and_rereads_the_configured_model \
+          PickerTests.test_resume_asks_and_hands_the_choice_to_tycswap_start
         touch "$out"
       '';
 

@@ -17,9 +17,11 @@ def model_name(value):
     return value.strip() if isinstance(value, str) else ""
 
 
-def configured_model():
+def configured_model(resume):
+    """Return the model a start runs on (for a resume, one applied over the session's own) and
+    whether it is a settings file's `model`, which Claude Code rewrites when any session picks one."""
     if model := model_name(os.getenv("ANTHROPIC_MODEL")):
-        return model
+        return model, False
     model = ""
     for path in (Path(".claude/settings.local.json"), Path(".claude/settings.json"),
                  Path.home() / ".claude/settings.json"):
@@ -32,9 +34,9 @@ def configured_model():
         if isinstance(settings, dict):
             env = settings.get("env")
             if isinstance(env, dict) and (override := model_name(env.get("ANTHROPIC_MODEL"))):
-                return override
+                return override, False
             model = model or model_name(settings.get("model"))
-    return model
+    return ("", False) if resume else (model, bool(model))
 
 
 def discard_escape_tail(fd):
@@ -56,13 +58,14 @@ def discard_escape_tail(fd):
             return
 
 
-def choose(terminal):
-    model = configured_model()
+def choose(terminal, resume):
+    model, from_settings = configured_model(resume)
     families = {"mythos", "fable", "opus", "sonnet", "haiku"}.intersection(
         re.findall(r"[a-z0-9]+", model.lower())
     )
     choices = {name[0]: name for name in ("mythos", "fable", "opus") if families != {name}}
-    label = model or "Claude default"
+    # Enter starts a resume without a model, so it reopens on the session's own.
+    label = model or ("keep the session's model" if resume else "Claude default")
     if not label.isprintable():
         label = ascii(label)
     options = " ".join(f"[{key}] {name.title()}" for key, name in choices.items())
@@ -79,20 +82,23 @@ def choose(terminal):
     finally:
         termios.tcsetattr(fd, termios.TCSANOW, saved)
         print(file=terminal, flush=True)
-    return choices.get(key, "default")
+    if key in choices:
+        return choices[key]
+    # Name the model the line showed: the file may have changed since.
+    return f"model {model}" if from_settings else "default"
 
 
-def start_choice():
+def start_choice(resume):
     request = subprocess.run(["tycswap", "start", "--next", "show"], stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL)
     if request.returncode == 0 and request.stdout in (b"none\n", b"none"):
         with os.fdopen(3, "w") as terminal:
-            return choose(terminal)
+            return choose(terminal, resume)
     return "default"
 
 
 if __name__ == "__main__":
     try:
-        print(start_choice())
+        print(start_choice(sys.argv[1:] == ["resume"]))
     except KeyboardInterrupt:
         print("cancel")

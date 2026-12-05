@@ -1,5 +1,6 @@
-# Mark a bare command typed at an interactive prompt. A program in a tmux
-# window can have a tty too, so the PATH launcher cannot infer this on its own.
+# Mark a claude command typed at an interactive prompt as one simple command.
+# A program in a tmux window can have a tty too, so the PATH launcher cannot
+# infer this on its own; it decides from its arguments whether to ask.
 [[ -o interactive && -z ${ZSH_EXECUTION_STRING+x} ]] || return 0
 autoload -Uz add-zsh-hook
 
@@ -9,8 +10,16 @@ _flakelab_claude_clear() {
 
 _flakelab_claude_preexec() {
   _flakelab_claude_clear
-  if [[ $1 =~ '^[[:space:]]*claude[[:space:]]*$' ]] &&
-     (( ! ${+aliases[claude]} && ! ${+galiases[claude]} && ! ${+functions[claude]} )); then
+  local -a words=(${(z)1})
+  [[ $words[1] == claude ]] || return 0
+  local word
+  # A list, pipeline or background job is not one command typed for itself.
+  for word in $words[2,-1]; do
+    case $word in
+      ';' | ';;' | ';&' | ';|' | '&' | '&|' | '&&' | '|' | '||' | '|&') return 0 ;;
+    esac
+  done
+  if (( ! ${+aliases[claude]} && ! ${+galiases[claude]} && ! ${+functions[claude]} )); then
     # A shell configured for a particular provider or identity keeps it.
     local key
     for key in CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR CLAUDE_CODE_OAUTH_TOKEN \
