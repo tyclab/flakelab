@@ -515,7 +515,7 @@ in
       description = "proxmox-vm only: programs.mosh, a mosh-server beside sshd for clients on a flaky link or a changing address (a phone over WireGuard). The NixOS module opens UDP 60000-61000; sshd itself is unchanged. Ignored on wsl.";
     };
 
-    # The browser front end (remote-sessions.md): the dashboard and, on top,
+    # The browser dashboard (remote-sessions.md): the dashboard and, on top,
     # a terminal in a browser tab. Both user services, both behind the one
     # token `flakelab web --print-token` shows.
     web = {
@@ -622,7 +622,7 @@ in
     sopsAgeKeyFile = mkOption {
       type = types.str;
       default = "/var/lib/sops-nix/key.txt";
-      description = "Absolute path of this host's age identity (the ONE plaintext-at-rest sops leaves), read by sops-nix at activation; generate it with `age-keygen -o <path>` and enrol the printed recipient. The default sits on the root filesystem — fine for a box whose disk image is never captured whole; a guest that IS image-backed points this at its excluded secrets disk instead (say /var/lib/secrets/age.key on a second virtual disk with backup=false). Only read when `sopsSecretsFile` is set.";
+      description = "Absolute path of this host's age identity (the ONE plaintext-at-rest sops leaves), read by sops-nix at activation; generate it with `age-keygen -o <path>` and enrol the printed recipient (README \"Secrets\"). The default sits on the root filesystem — fine for a box whose disk image is never captured whole; a guest that IS image-backed points this at its excluded secrets disk instead (say /var/lib/secrets/age.key on a second virtual disk with backup=false). Only read when `sopsSecretsFile` is set.";
     };
 
     stateSyncInterval = mkOption {

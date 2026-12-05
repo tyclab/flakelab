@@ -3,17 +3,19 @@
 How to keep an agent session (Claude Code, Codex) running on this box and reach
 it from another window, another machine or a phone.
 
-| Need                              | Answer                                                                                     |
-| --------------------------------- | ------------------------------------------------------------------------------------------ |
-| a session outlives its terminal   | tmux: `flakelab sessions --start <tool> [dir]` puts it in a window of the `agents` session |
-| a flaky link, a changing address  | mosh over SSH (`flakelab.mosh.enable` on the VM)                                           |
-| a box without a public address    | the WireGuard tunnel                                                                       |
-| know that a session waits for you | the question tool or `flakelab notify`, below                                              |
-| no SSH app on the phone           | `flakelab web`, below                                                                      |
+| Need                              | Answer                                                                                                               |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| a session outlives its terminal   | `flakelab sessions --start <tool> [dir]`: a window of the `agents` tmux session, or a Herdr terminal on a Herdr host |
+| a flaky link, a changing address  | mosh over SSH (`flakelab.mosh.enable` on the VM)                                                                     |
+| a box without a public address    | the WireGuard tunnel                                                                                                 |
+| know that a session waits for you | the question tool or `flakelab notify`, below                                                                        |
+| no SSH app on the phone           | `flakelab web`, below                                                                                                |
 
 ## Sessions
 
-`flakelab sessions --help` lists the commands. The daily ones:
+A box hosts sessions in tmux, or in Herdr with `sessionsBackend = "herdr"`.
+`flakelab sessions --help` lists the commands that work on its host. The daily
+ones, on either:
 
 ```bash
 flakelab sessions                       # the running sessions
@@ -23,9 +25,9 @@ flakelab sessions --save                # before a restart
 flakelab sessions --open                # afterwards
 ```
 
-- The tmux server keeps the environment of the shell that started it, and every
-  later window inherits it. A server started from a shell without `secrets.env`
-  or the SSH agent lacks them until it is restarted.
+- On tmux, the server keeps the environment of the shell that started it, and
+  every later window inherits it. A server started from a shell without
+  `secrets.env` or the SSH agent lacks them until it is restarted.
 - Sessions started with the plain aliases (`c`, `cc`, `codex`) run without tmux
   and end with their terminal.
 - With a state root, `flakelab sessions --recent` also lists sessions another
@@ -62,7 +64,7 @@ run never fails its caller.
 ## The browser dashboard
 
 `flakelab web` serves the logins, the running sessions, a switch button and a
-form that starts a session in tmux.
+form that starts a session as `flakelab sessions --start` does.
 
 - It binds to 127.0.0.1:8321 unless told otherwise and refuses to bind to every
   interface. For a phone, name the box's WireGuard address in
@@ -71,8 +73,9 @@ form that starts a session in tmux.
   call needs the token in `~/.local/state/flakelab/web/token`
   (`flakelab web --print-token` shows it, `--rotate-token` replaces it and ends
   every terminal session).
-- `flakelab.web.terminal` adds a browser terminal on the `agents` tmux session.
-  It has no credential of its own; the dashboard's token is its only door.
+- `flakelab.web.terminal` adds a browser terminal on the `agents` tmux session;
+  a Herdr host's sessions are not in it. It has no credential of its own; the
+  dashboard's token is its only door.
 
 ```nix
 flakelab.web = {

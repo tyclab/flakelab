@@ -370,8 +370,9 @@ Each run's summary says what it decided. Where it can stop:
   that by hand until the workflow has a token that may.
 - **Held on purpose.** Closing the pin's pull request by hand, or reverting a
   merged pin on `main`, holds that release: the workflow opens no other pin
-  for it and pins the next release as usual. To take a held release after all,
-  reopen its pull request and turn auto-merge on again, or pin it by hand.
+  for it and pins the next release as usual. Pin by hand only a release it
+  holds: to take one after all, reopen its pull request and turn auto-merge on
+  again, or pin it by hand.
   Turning off auto-merge on an open pin pull request holds it too once its CI
   run has started; while that run waits for approval, the workflow arms the
   pull request again.

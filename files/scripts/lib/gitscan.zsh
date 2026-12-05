@@ -68,11 +68,16 @@ gitscan_colors() {
 # times out during banner exchange. An explicit GIT_SSH_COMMAND wins.
 # The sockets get a short directory of their own in GITSCAN_SSH_DIR, which the caller removes, and ssh's
 # fixed-length %C name: a socket path is capped near 104 bytes, and under a long TMPDIR every ssh fetch
-# failed and the sweep aborted as if the network were down.
+# failed and the sweep aborted as if the network were down. Without that directory it says so and returns 1;
+# the sweep goes on unshared.
 typeset -g GITSCAN_SSH_DIR=""
 gitscan_ssh_mux() {
   [[ -n "${GIT_SSH_COMMAND-}" ]] && return 0
-  GITSCAN_SSH_DIR="$(mktemp -d /tmp/gitscan-ssh.XXXXXX)" || return 1
+  if ! GITSCAN_SSH_DIR="$(mktemp -d /tmp/gitscan-ssh.XXXXXX)"; then
+    GITSCAN_SSH_DIR=""
+    print -r -u2 -- "${GITSCAN_PROG}: ssh connections are not shared (no socket directory in /tmp): each fetch opens its own"
+    return 1
+  fi
   export GIT_SSH_COMMAND="ssh ${GITNET_SSH_BASE} -o ControlMaster=auto -o ControlPath=${GITSCAN_SSH_DIR}/%C -o ControlPersist=60"
 }
 
