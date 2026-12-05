@@ -320,6 +320,48 @@ at_tty '' env CODEX_THREAD_ID=019a zsh -c "source ${(q)PLIB}; prompt_tty && prin
 contains "or Codex's" "${OUT}" "no"
 
 print -r -- ""
+print -r -- "a shell from before TycSnap's removal: its hook's calls are quiet, its codex alias runs Codex"
+# Such a shell calls `flakelab sessions --tab-state enter|update <dir>|exit` from its
+# prompt hooks and has `alias codex='command flakelab sessions --tab-state codex'`.
+# The sessions wrapper as nix/scripts.nix writes it: the backend and pins in front.
+OLDSHELL="${BASE}/oldshell"
+mkdir -p "${OLDSHELL}/dispatch" "${OLDSHELL}/bin" "${OLDSHELL}/home"
+cat > "${OLDSHELL}/dispatch/claude-sessions" <<STUB
+#!/usr/bin/env zsh
+export FLAKELAB_SESSIONS_BACKEND="\${OLD_BACKEND}" HOME=${(q)OLDSHELL}/home
+export PATH="/sessions-pins:\$PATH"
+exec zsh ${(q)SCRIPT_DIR}/claude-sessions "\$@"
+STUB
+cat > "${OLDSHELL}/bin/codex" <<'STUB'
+#!/usr/bin/env zsh
+print -r -- "ran:codex"
+for arg in "$@"; do print -r -- "argv-word: [$arg]"; done
+print -r -- "path=${PATH} backend=${FLAKELAB_SESSIONS_BACKEND:-unset}"
+exit 7
+STUB
+chmod +x "${OLDSHELL}/dispatch/claude-sessions" "${OLDSHELL}/bin/codex"
+OLDENV=(env -u FLAKELAB_SESSIONS_BACKEND HOME="${OLDSHELL}/home" ZDOTDIR="${OLDSHELL}/home"
+  FLAKELAB_DISPATCH_DIR="${OLDSHELL}/dispatch" FLAKELAB_TARGET=wsl PATH="${OLDSHELL}/bin:${PATH}")
+for backend in tmux herdr; do
+  for call in enter update exit; do
+    words=(--tab-state "${call}")
+    [[ "${call}" == update ]] && words+=("${OLDSHELL}/home")
+    OUT="$("${OLDENV[@]}" OLD_BACKEND="${backend}" "${ROUTER}" sessions "${words[@]}" 2>"${OLDSHELL}/stderr")"; RC=$?
+    check "${backend}: --tab-state ${call} exits 0, so the hook stops asking" "${RC}" "0"
+    check "${backend}: --tab-state ${call} prints nothing, so the hook sets no title" "${OUT}" ""
+    check "${backend}: --tab-state ${call} writes nothing to the terminal" "$(<"${OLDSHELL}/stderr")" ""
+  done
+  OUT="$("${OLDENV[@]}" OLD_BACKEND="${backend}" "${ROUTER}" sessions --tab-state codex resume --last "two words" "" 2>&1)"; RC=$?
+  check "${backend}: --tab-state codex runs the caller's codex with its arguments and environment" "${OUT}" \
+    "ran:codex"$'\n'"argv-word: [resume]"$'\n'"argv-word: [--last]"$'\n'"argv-word: [two words]"$'\n'"argv-word: []"$'\n'"path=${OLDSHELL}/bin:${PATH} backend=unset"
+  check "${backend}: and returns Codex's own exit status" "${RC}" "7"
+done
+# The router passes every other value on; the tmux script's own parser refuses it.
+OUT="$("${OLDENV[@]}" OLD_BACKEND=tmux "${ROUTER}" sessions --tab-state name x 2>&1)"; RC=$?
+check "any other --tab-state is still refused as a usage error" "${RC}" "2"
+contains "naming the option" "${OUT}" "Unknown option: --tab-state"
+
+print -r -- ""
 print -r -- "every command's own --help: exit 0, its help, and nothing run"
 # `clone --help` once started the whole sweep and `overlay-gen --help` ran itself
 # from its own usage text. Every tool a script could reach for is a stub that

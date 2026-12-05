@@ -19,7 +19,8 @@ set -uo pipefail
 #
 # This script deliberately calls NO external binary — only zsh builtins — so it
 # does not need a pinned PATH of its own and therefore cannot perturb the
-# environment the subcommand's own wrapper sets up.
+# environment the subcommand's own wrapper sets up. The one exception is the
+# old shells' codex alias below.
 #
 
 _self="${0:t}"
@@ -249,6 +250,18 @@ esac
 
 _cmd="$1"
 shift
+
+# A zsh started before TycSnap was removed (e6ab5c662) still runs its hooks and its
+# codex alias, which reach here before any backend: enter, update and exit exit 0
+# with no output, so the hook marks itself done and sets no title; codex runs with
+# the caller's environment, as typed in a new shell. Delete this once every distro
+# has restarted since 2026-12-04: no shell survives a restart.
+if [[ "$_cmd" == sessions && "${1:-}" == --tab-state ]]; then
+  case "${2:-}" in
+    enter|update|exit) exit 0 ;;
+    codex) shift 2; exec codex "$@" ;;
+  esac
+fi
 
 if [[ -z "${_bin[$_cmd]:-}" ]]; then
   print -ru2 -- "${_self}: unknown command: ${_cmd}"

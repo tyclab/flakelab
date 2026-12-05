@@ -8,6 +8,7 @@ are stand-ins that record their arguments.
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -200,6 +201,12 @@ class Hosts(unittest.TestCase):
     def autosave_lines(self):
         return [line for path in sorted((self.base / "state/claude/sessions").glob("*-autosave-*.txt"))
                 for line in path.read_text().splitlines() if not line.startswith("#")]
+
+    def test_help_on_herdr_lists_every_flag_the_tmux_host_takes(self):
+        # Dispatch answers each of them on a Herdr host, natively or through legacy().
+        flags = {backend: set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", self.sessions(backend, "--help")))
+                 for backend in ("tmux", "herdr")}
+        self.assertEqual(sorted(flags["tmux"] - flags["herdr"]), [])
 
     def test_json_rows_name_their_host(self):
         a, b, herdr_row = self.one_on_each_host()

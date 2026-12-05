@@ -1,4 +1,4 @@
-# Optional sops-nix: one age-encrypted dotenv decrypted into /run/secrets; the host identity is enrolled by runbook.
+# Optional sops-nix: one age-encrypted dotenv decrypted into /run/secrets; enrol the host identity as README "Secrets" says.
 {
   config,
   lib,
