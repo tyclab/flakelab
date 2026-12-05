@@ -355,10 +355,11 @@ for backend in tmux herdr; do
   check "${backend}: --tab-state codex runs the caller's codex with its arguments and environment" "${OUT}" \
     "ran:codex"$'\n'"argv-word: [resume]"$'\n'"argv-word: [--last]"$'\n'"argv-word: [two words]"$'\n'"argv-word: []"$'\n'"path=${OLDSHELL}/bin:${PATH} backend=unset"
   check "${backend}: and returns Codex's own exit status" "${RC}" "7"
-  OUT="$("${OLDENV[@]}" OLD_BACKEND="${backend}" "${ROUTER}" sessions --tab-state name x 2>&1)"; RC=$?
-  check "${backend}: any other --tab-state is still refused as a usage error" "${RC}" "2"
-  contains "${backend}: naming the option" "${OUT}" "Unknown option: --tab-state"
 done
+# The router passes every other value on; the tmux script's own parser refuses it.
+OUT="$("${OLDENV[@]}" OLD_BACKEND=tmux "${ROUTER}" sessions --tab-state name x 2>&1)"; RC=$?
+check "any other --tab-state is still refused as a usage error" "${RC}" "2"
+contains "naming the option" "${OUT}" "Unknown option: --tab-state"
 
 print -r -- ""
 print -r -- "every command's own --help: exit 0, its help, and nothing run"
