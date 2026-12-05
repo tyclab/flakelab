@@ -1321,6 +1321,8 @@ print -r -- "no flakelab on PATH after the switch is said, not skipped"
 FLAKELAB_TARGET=wsl run_update "${d}"
 check    "it exits 0"                  "${RC}" "0"
 contains "and warns"                    "${OUT}" "flakelab is not on PATH, so the Windows tray was not synced"
+contains "and that the Herdr Windows sync was skipped, with the command that runs it" "${OUT}" \
+  "flakelab is not on PATH, so the Windows tray was not synced and the Herdr Windows sync was skipped — from a new shell: flakelab tray; flakelab herdr-windows"
 
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"
