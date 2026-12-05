@@ -310,6 +310,8 @@ def create(args, store, here=False):
                "core": core.id, "socket": core.socket, "terminal": None, "open": True,
                "phase": "creating", "created": time.time()}
         row["core_name"] = row["name"] if re.fullmatch(r"[a-z0-9_.-]{1,32}", row["name"]) else args.tool + "-" + key[:8]
+        if getattr(args, "extra", None):
+            row["initial_args"] = list(args.extra)
         live = core.call("terminal.list", {})["terminals"]
         if any(item.get("name") == row["core_name"] for item in live):
             raise Refusal("A live Herdr terminal already has this name")
@@ -472,15 +474,18 @@ def launch(store, key, initial=False, leased=False):
             prompt = None
             if initial and row["phase"] == "created" and row["tool"] == "claude":
                 prompt = row.get("initial_prompt", "")
+            # The words after --start's --, as tmux passes them: to the first start, not to a resume.
+            extra = row.get("initial_args", []) if initial and row["phase"] == "created" else []
             with store.edit() as rows:
                 if not rows[key]["open"]:
                     raise Refusal("The conversation closed before native launch; nothing started")
                 rows[key].pop("initial_prompt", None)
+                rows[key].pop("initial_args", None)
                 rows[key]["phase"] = "running"
                 if initial and row["phase"] == "created":
                     rows[key]["wake_allowed"] = True
             # A consumed first brief is never repeated, even if exec fails.
-            args = native_argv(row, prompt, new=initial and row["phase"] == "created")
+            args = native_argv(row, prompt, new=initial and row["phase"] == "created") + extra
             if row.get("restore_hold"):
                 admission.report()
             child = subprocess.Popen(args, cwd=row["cwd"], env=clean_agent_env())
@@ -852,6 +857,11 @@ def legacy(argv, store, capture=False):
 
 
 FORWARDED = """\
+--start <tool> [dir] -- <args>
+                        hands <args> to the tool's first start, not to a resume
+                        (not with --prompt, --prompt-file, --model, --effort,
+                        --name or --trust)
+
 These work here too; where no Herdr record is meant, the tmux host answers:
   --attach [id|window]  a Herdr conversation in its terminal (hc attach); any
                         other id or window, or none, in tmux
@@ -932,6 +942,9 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--dispatch"]:
         return dispatch(argv[1:])
+    extra = []
+    if "--" in argv:
+        argv, extra = argv[:argv.index("--")], argv[argv.index("--") + 1:]
     parser = argparse.ArgumentParser(prog="flakelab sessions", description=__doc__, epilog=FORWARDED,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
@@ -939,10 +952,12 @@ def main(argv=None):
     mode.add_argument("--here", dest="here", choices=("claude", "codex"))
     mode.add_argument("--import-plan", metavar="FILE", help="check an explicit migration manifest without saving or launching")
     mode.add_argument("--import", dest="import_file", metavar="FILE", help="save a validated migration manifest; --open launches it separately")
+    # The launcher's, recovery's and claude-wake-parked's own entries: not for a person to type.
+    internal = ("launch", "restore", "wake-screen", "wake-send", "wake-list", "recover-terminal")
     for flag in ("state", "read", "send", "steer", "compact", "close", "wait", "launch", "restore", "wake-screen", "wake-send", "resume-held"):
-        mode.add_argument("--" + flag)
+        mode.add_argument("--" + flag, help=argparse.SUPPRESS if flag in internal else None)
     for flag in ("open", "save", "autosave", "json", "recover-terminal", "wake-list", "reconcile"):
-        mode.add_argument("--" + flag, action="store_true")
+        mode.add_argument("--" + flag, action="store_true", help=argparse.SUPPRESS if flag in internal else None)
     parser.add_argument("directory", nargs="?")
     prompts = parser.add_mutually_exclusive_group()
     prompts.add_argument("--prompt")
@@ -955,6 +970,14 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--lines", type=int, default=0)
     args = parser.parse_args(argv)
+    args.extra = extra
+    if extra:
+        lane = next((word.split("=")[0] for word in argv
+                     if word.split("=")[0] in ("--prompt", "--prompt-file", "--model", "--effort", "--name", "--trust")), None)
+        if not args.tool:
+            raise Refusal("-- args belong to --start <tool> [dir]")
+        if lane:
+            raise Refusal(f"{lane} cannot be combined with -- args")
     if args.expect_core and not (args.import_plan or args.import_file or args.reconcile):
         raise Refusal("--expect-core applies to --import-plan, --import and --reconcile")
     store = Store()

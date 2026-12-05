@@ -208,6 +208,16 @@ class Hosts(unittest.TestCase):
                  for backend in ("tmux", "herdr")}
         self.assertEqual(sorted(flags["tmux"] - flags["herdr"]), [])
 
+    def test_help_on_herdr_names_no_internal_entry_and_they_still_work(self):
+        internal = ["--launch", "--restore", "--wake-screen", "--wake-send", "--wake-list", "--recover-terminal"]
+        shown = self.sessions("herdr", "--help")
+        self.assertEqual([flag for flag in internal if flag in shown], [])
+        self.assertIn("--start <tool> [dir] -- <args>", shown)
+        # claude-wake-parked calls the script itself, as the launcher and recovery do.
+        direct = subprocess.run([sys.executable, str(SELF.with_name("herdr_sessions.py")), "--wake-list"],
+                                capture_output=True, text=True, timeout=60, env=self.env)
+        self.assertEqual((direct.returncode, direct.stdout, direct.stderr), (0, "", ""), "a hidden entry still parses")
+
     def call(self, backend, *args):
         argv = [sys.executable, str(SELF), "--driver", *args] if backend == "herdr" else [str(CMD), *args]
         return subprocess.run(argv, cwd=self.work, capture_output=True, text=True, timeout=60,
