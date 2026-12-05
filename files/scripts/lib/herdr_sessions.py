@@ -833,6 +833,16 @@ def wake_eligible(store, row):
     return row
 
 
+def tmux_lane(session):
+    """Whether a window of the tmux host's agents session is marked with this conversation."""
+    try:
+        marks = subprocess.run(["tmux", "list-windows", "-t", os.environ.get("FLAKELAB_TMUX_SESSION", "agents"),
+                                "-F", "#{@flakelab_session}"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return bool({session, "claude:" + session} & set(marks.splitlines()))
+
+
 def legacy(argv, store, capture=False):
     # Only an open record holds a conversation in Herdr; one whose record is closed may run in tmux now.
     ids = [row["session"] for row in store.read()["sessions"].values() if row["open"] and row.get("session")]
@@ -876,6 +886,9 @@ def dispatch(argv):
         try:
             row = store.find(argv[1])
         except Refusal:
+            return legacy(argv, store).returncode
+        # A closed record is history: a running lane the tmux host marks with this conversation is what is meant.
+        if not row["open"] and tmux_lane(argv[1]):
             return legacy(argv, store).returncode
         if flag == "--attach":
             with for_record(row) as core:
