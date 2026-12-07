@@ -92,6 +92,9 @@ git config --global user.name "test-nix-update"
 git config --global user.email "t@example.invalid"
 git config --global init.defaultBranch main
 export SUDO_LOG="${BASE}/sudo.log"
+# A wsl case asks Windows nothing: its cmd.exe does not exist unless a case names a stub (7c).
+export FLAKELAB_CMD_EXE="${BASE}/no-cmd.exe"
+unset FLAKELAB_OPENSSH_HOST_PS1 FLAKELAB_POWERSHELL_EXE
 
 typeset -i RC=0
 OUT=""
@@ -1323,6 +1326,65 @@ check    "it exits 0"                  "${RC}" "0"
 contains "and warns"                    "${OUT}" "flakelab is not on PATH, so the Windows tray was not synced"
 contains "and that the Herdr Windows sync was skipped, with the command that runs it" "${OUT}" \
   "flakelab is not on PATH, so the Windows tray was not synced and the Herdr Windows sync was skipped — from a new shell: flakelab tray; flakelab herdr-windows"
+
+# ---------------------------------------------------------------------------
+# 7c. The Windows host's OpenSSH Server at the end of a wsl update
+# ---------------------------------------------------------------------------
+# The check is test-nix-doctor's; here only that the update says it last and
+# never runs the fix. cmd.exe answers C:\ProgramData, wslpath maps C:\ to
+# ${WINC}, and a powershell.exe stub would log any call.
+WINC="${BASE}/c"
+SSHD_CFG="${WINC}/ProgramData/ssh/sshd_config"
+SSHD_BIN="${BASE}/sshd-bin"
+mkdir -p "${SSHD_BIN}" "${SSHD_CFG:h}"
+cat > "${SSHD_BIN}/cmd.exe" <<'STUB'
+#!/usr/bin/env zsh
+print -rn -- $'C:\\ProgramData\r\n'
+STUB
+cat > "${SSHD_BIN}/wslpath" <<'STUB'
+#!/usr/bin/env zsh
+case "$1" in
+  -u) p="${2//\\//}"; print -r -- "${FAKE_WINC}/${p#C:/}" ;;
+  -w) print -r -- "\\\\wsl.localhost\\NixOS${2//\//\\}" ;;
+esac
+STUB
+cat > "${SSHD_BIN}/powershell.exe" <<'STUB'
+#!/usr/bin/env zsh
+print -r -- "$*" >> "${PS_LOG}"
+STUB
+chmod +x "${SSHD_BIN}"/*
+export PS_LOG="${BASE}/powershell.log" FAKE_WINC="${WINC}"
+: > "${PS_LOG}"
+SSHD_FIXTURES="${SCRIPT_DIR}/lib/testdata/windows-sshd"
+d="$(mk_local sshd)"
+
+print -r -- "a wsl update whose host still takes passwords says so last, with the remedy"
+sed 's/$/\r/' "${SSHD_FIXTURES}/old-script" > "${SSHD_CFG}"
+FLAKELAB_TARGET=wsl FLAKELAB_CMD_EXE="${SSHD_BIN}/cmd.exe" RUN_PATH="${SSHD_BIN}" run_update "${d}"
+check    "it exits 0"                    "${RC}" "0"
+contains "it names the finding"          "${OUT}" "⚠ the Windows host's OpenSSH Server accepts passwords from accounts outside the administrators group, also listed by flakelab doctor:"
+contains "and the evidence, indented"    "${OUT}" "    ${SSHD_CFG} sets no PasswordAuthentication above its first Match line"
+contains "the remedy is the last line"   "${OUT##*$'\n'}" "Start-Process powershell.exe -Verb RunAs"
+contains "the store path survives print" "${OUT##*$'\n'}" '\\wsl.localhost\NixOS\'
+check    "the update never runs the fix" "$(grep -c . "${PS_LOG}")" "0"
+
+print -r -- "a host whose sshd_config is fixed, or absent, adds nothing"
+sed 's/$/\r/' "${SSHD_FIXTURES}/fixed" > "${SSHD_CFG}"
+FLAKELAB_TARGET=wsl FLAKELAB_CMD_EXE="${SSHD_BIN}/cmd.exe" RUN_PATH="${SSHD_BIN}" run_update "${d}"
+excludes "fixed: no line"                "${OUT}" "OpenSSH"
+rm -f "${SSHD_CFG}"
+FLAKELAB_TARGET=wsl FLAKELAB_CMD_EXE="${SSHD_BIN}/cmd.exe" RUN_PATH="${SSHD_BIN}" run_update "${d}"
+excludes "absent: no line"               "${OUT}" "OpenSSH"
+
+print -r -- "Windows giving no answer is said in one line"
+FLAKELAB_TARGET=wsl run_update "${d}"
+check    "it exits 0"                    "${RC}" "0"
+contains "it warns, the last line"       "${OUT##*$'\n'}" "⚠ Windows did not say where ProgramData is (cmd.exe over WSL interop), so its OpenSSH Server's sshd_config is unchecked; flakelab doctor lists it too"
+
+print -r -- "another target asks Windows nothing"
+sed 's/$/\r/' "${SSHD_FIXTURES}/old-script" > "${SSHD_CFG}"
+FLAKELAB_TARGET=proxmox-vm FLAKELAB_CMD_EXE="${SSHD_BIN}/cmd.exe" RUN_PATH="${SSHD_BIN}" run_update "${d}"
+excludes "proxmox-vm: no line"           "${OUT}" "OpenSSH"
 
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"

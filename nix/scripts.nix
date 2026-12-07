@@ -47,6 +47,11 @@ let
       "/run/secrets/flakelab-env"
     else
       ''"$HOME/.config/flakelab/secrets.env"'';
+  # The setup script the remedy for a Windows OpenSSH Server that accepts passwords copies to
+  # Windows and runs elevated (files/scripts/lib/windows-sshd.zsh); only the wsl target has one.
+  opensshHostEnv = lib.optionalString (
+    cfg.target == "wsl"
+  ) "export FLAKELAB_OPENSSH_HOST_PS1=${../files/config/windows/enable-openssh-host.ps1}";
   # Where a key is added, for messages: the render is not edited, its ciphertext is.
   secretsName =
     if cfg.sopsSecretsFile != null then
@@ -425,6 +430,7 @@ rec {
     export FLAKELAB_REPO_ROOT=${cfg.repoPath}
     export FLAKELAB_FLAKE_ATTR=${cfg.flakeAttr}
     export FLAKELAB_TARGET=${cfg.target}
+    ${opensshHostEnv}
     export FLAKELAB_OVERLAY_GITIGNORE=${overlayGitignore}
     export FLAKELAB_CLAUDE_MARKETPLACES=${
       lib.escapeShellArg (lib.concatMapStringsSep " " (m: m.name) cfg.claudePluginMarketplaces)
@@ -449,6 +455,7 @@ rec {
     export FLAKELAB_REPO_ROOT=${cfg.repoPath}
     export FLAKELAB_FLAKE_ATTR=${cfg.flakeAttr}
     export FLAKELAB_TARGET=${cfg.target}
+    ${opensshHostEnv}
     export FLAKELAB_OVERLAY_GITIGNORE=${overlayGitignore}
     export FLAKELAB_CLAUDE_MARKETPLACES=${
       lib.escapeShellArg (lib.concatMapStringsSep " " (m: m.name) cfg.claudePluginMarketplaces)
@@ -540,6 +547,7 @@ rec {
     export FLAKELAB_MCP_CONFIG=${(import ./mcp-clients.nix { inherit pkgs cfg; }).settings}
     export FLAKELAB_REPO_ROOT=${cfg.repoPath}
     export FLAKELAB_TARGET=${cfg.target}
+    ${opensshHostEnv}
     export FLAKELAB_OVERLAY_GITIGNORE=${overlayGitignore}
     ${lib.optionalString (cfg.stateRoot != null) ''
       export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}

@@ -46,9 +46,11 @@ while (( $# > 0 )); do
       echo "which git config file wins, secrets.env (mode + CRLF), the mode of the GitHub"
       echo "token rendered for nix,"
       echo "glab config modes (global and repo-local), glab auth, the ssh-agent and its"
-      echo "keys, GitLab SSH, cloned repos, and a writable npm prefix."
+      echo "keys, GitLab SSH, cloned repos, a writable npm prefix and, on WSL, a Windows"
+      echo "OpenSSH Server whose sshd_config still accepts passwords (none set up: no line)."
       echo ""
       echo "Non-blocking (WARN): deferred activation steps, a skip-healthcheck marker,"
+      echo "a Windows sshd_config that cannot be read,"
       echo "no GitHub token for nix, or one not rendered or out of date,"
       echo "run-time overrides of the auto-switch settings, Claude plugins installed,"
       echo "a claude in ~/.npm-global/bin that shadows the native one (reported, never"
@@ -735,6 +737,20 @@ if [[ "$TARGET" == wsl ]]; then
       print -r -- "${_herdr_out}"
       log_warn "Windows Herdr frontend needs sync: flakelab herdr-windows"
     fi
+  fi
+fi
+# The Windows host's OpenSSH Server, as flakelab update reports it too (lib/windows-sshd.zsh):
+# silent where it was never set up.
+if [[ "$TARGET" == wsl ]] && source "${0:A:h}/lib/windows-sshd.zsh"; then
+  winsshd_check
+  if [[ "${WINSSHD_STATE}" != absent ]]; then
+    log_head "Windows OpenSSH"
+    case "${WINSSHD_STATE}" in
+      pass) log_ok "${WINSSHD_SAY}" ;;
+      fail) log_fail "${WINSSHD_SAY}" ;;
+      *)    log_warn "${WINSSHD_SAY}" ;;
+    esac
+    for _sshd_hint in "${WINSSHD_HINTS[@]}"; do log_hint "${_sshd_hint}"; done
   fi
 fi
 # Dashboard — flakelab-web, the user unit `flakelab.web.enable` declares.

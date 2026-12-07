@@ -24,6 +24,7 @@ fi
 source "${0:A:h}/lib/git-net.zsh" || exit 1
 source "${0:A:h}/lib/overlay-git.zsh" || exit 1
 source "${0:A:h}/lib/prompt.zsh" || exit 1
+source "${0:A:h}/lib/windows-sshd.zsh" || exit 1
 
 _overlay_gitignore="${FLAKELAB_OVERLAY_GITIGNORE:-${0:A:h:h:h}/templates/overlay/.gitignore}"
 
@@ -468,6 +469,19 @@ _hm_before="$(_hm_stamp)"
 _fetched_log="$HOME/.local/state/flakelab/marketplaces-fetched"
 rm -f -- "${_fetched_log}"
 
+# The Windows host's OpenSSH Server as flakelab doctor checks it, said at the end and never fixed here: the fix asks
+# for elevation, and an update started remotely would hang on that prompt.
+_windows_sshd() {
+  [[ "${FLAKELAB_TARGET:-}" == wsl ]] || return 0
+  winsshd_check && return 0
+  if (( ${#WINSSHD_HINTS} )); then
+    _say yellow "⚠ ${WINSSHD_SAY}, also listed by flakelab doctor:"
+    print -rl -- "${WINSSHD_HINTS[@]/#/    }"
+  else
+    _say yellow "⚠ ${WINSSHD_SAY}; flakelab doctor lists it too"
+  fi
+}
+
 # `path:`, not a bare path: `git+file:` sees only tracked files and rewrites the lock as root.
 # The lock is taken back afterwards, failed or not: nix locks before it evaluates.
 # sudo and nixos-rebuild resolve from the caller's PATH: the running system's nixos-rebuild. Only the path is encoded.
@@ -475,6 +489,7 @@ rm -f -- "${_fetched_log}"
 # switch's output, and is a failure unless the switch's own status already is one.
 _finish() {
   local -i _rc="$1"
+  _windows_sshd
   if [[ -n "${_input_unchecked}" ]]; then
     _say red "✗ ${_input_unchecked}"
     (( _rc )) || _rc=1

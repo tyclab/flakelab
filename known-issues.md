@@ -381,10 +381,10 @@ Each run's summary says what it decided. Where it can stop:
   repository; one named like its branch is left alone, and the pin waits until
   that pull request is closed or `main` moves on.
 
-The merge commit of a pin gets no CI run on `main`, not even one held for
-approval (#450's got none): auto-merge merges with the token that armed it, the
-workflow's `GITHUB_TOKEN`, and its push starts no workflow. The pull request's
-head is the same tree, tested on an up-to-date branch.
+Without the App, the merge commit of a pin gets no CI run on `main`, not even
+one held for approval (#450's got none): auto-merge merges with the token that
+armed it, the workflow's `GITHUB_TOKEN`, and its push starts no workflow. The
+pull request's head is the same tree, tested on an up-to-date branch.
 
 ## Known limitations
 
@@ -403,17 +403,16 @@ Not bugs — things the flake does not do yet:
 
 ## Upgrading a box provisioned before the `wslnix` → `flakelab` rename
 
-The rename moved four on-disk names, and none of them migrate automatically.
+The rename moved three on-disk names, and none of them migrate automatically.
 Each is quiet when it is wrong, so a stale one looks like a healthy box.
 
 - **State directory** — `~/.local/state/wslnix/` became
   `~/.local/state/flakelab/` (`nix/home/default.nix` `stateDir`, read by
   `nix/home/health.nix` and the doctor). Activation `mkdir -p`s the new path,
-  so a `skip-healthcheck` marker or an `activation-failures` log left in the
-  old one is silently ignored rather than reported. Move the directory by
-  hand, or re-`touch` the marker under the new path.
-- **Defer unit** — `wslnix-defer` became `flakelab-defer`. The old unit
-  lingers until the box re-switches, while the doctor looks for the new name.
+  so a `skip-healthcheck` marker or an `activation-failures` or
+  `activation-deferred` log left in the old one is silently ignored rather than
+  reported. Move the directory by hand, or re-`touch` the marker under the new
+  path.
 - **Distro registration** — a distro registered as `wslnix` (or `NixOS` on the
   oldest generation) keeps that name. A default `provision` re-run would
   import a SECOND distro rather than update it, so pass `-DistroName` with the

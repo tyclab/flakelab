@@ -19,10 +19,10 @@ PowerShell:
 git clone https://github.com/tyclab/flakelab; cd flakelab; .\setup-wsl-nix.cmd provision -Shutdown
 ```
 
-It asks four questions (Linux user, git name, git mail, profiles), writes your
-private overlay next door (`..\flakelab-config`), imports the `flakelab` distro
-and applies the overlay. No token or key is needed; steps that want one are
-deferred and say so.
+It asks five questions (Linux user, git name, git mail, profiles, extra repos),
+writes your private overlay next door (`..\flakelab-config`), imports the
+`flakelab` distro and applies the overlay. No token or key is needed; steps
+that want one are deferred and say so.
 
 - The run updates WSL first and may shut it down: **every open WSL session on
   the machine ends**. `-SkipWslUpdate` keeps the installed WSL; without

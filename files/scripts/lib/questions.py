@@ -23,8 +23,10 @@ INSTRUCTIONS = (
     "terminal dialog shows three lines (the question, then the numbered options); the "
     "phone and watch push shows the question and, for one or two options, one button "
     "each; context is shown in full only in the Home Assistant inbox record. So the "
-    "question's first line names the target and decision; any recommendation is brief "
-    "and optional. Keep nonessential validation details in context. Prefer "
+    "question's first line names the target and decision, and the question itself carries, "
+    "brief and on point, each option's pros and cons, the decision's impact including "
+    "downstream effects elsewhere, and a recommendation. Keep only nonessential validation "
+    "details in context. Prefer "
     "two action labels of 1-3 words, aiming for 20 characters or fewer; keep the target "
     "in the question, not repeated in each label. The first terminal or phone answer wins. "
     "Wait for it before dependent work, even if the call moves to the background. If unavailable, "
@@ -42,9 +44,10 @@ TOOL = {
             "question": {"type": "string", "minLength": 1, "maxLength": 12000,
                          "description": "One decision, answerable alone, without context or earlier messages. "
                                         "Its first line names the target and decision, e.g. 'Deploy the tested "
-                                        "release now?'; a collapsed phone push shows only that line. A "
-                                        "recommendation is optional and brief; nonessential validation details "
-                                        "belong in context."},
+                                        "release now?'; a collapsed phone push shows only that line. Then, "
+                                        "brief and on point, each option's pros and cons, the decision's impact "
+                                        "including downstream effects elsewhere, and a recommendation. Only "
+                                        "nonessential validation details belong in context."},
             "context": {"type": "string", "maxLength": 24000,
                         "description": "Optional background. The phone and watch never show it, the terminal at "
                                        "most its first line; only the inbox record shows it in full, so nothing "
