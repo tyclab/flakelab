@@ -5,7 +5,8 @@
 # and starts the tray only when it is not running. `flakelab update` runs `sync`
 # after every switch; `flakelab doctor` reads `status`. This side only gathers the
 # facts (exe, version, port, remote.token, distro) as Windows paths and hands them
-# to files/scripts/tycswap-tray.ps1, which PowerShell runs from the store.
+# to files/scripts/tycswap-tray.ps1, which PowerShell runs from a copy in
+# %LOCALAPPDATA%\Temp, removed after the run.
 set -uo pipefail
 _self="flakelab tray"
 die() { print -ru2 -- "${_self}: $*"; exit 1 }
@@ -79,10 +80,22 @@ _ps="${FLAKELAB_POWERSHELL_EXE:-$(command -v powershell.exe 2> /dev/null || prin
 [[ -x "${_ps}" ]] || die "powershell.exe not found - is /mnt/c mounted?"
 command -v wslpath > /dev/null 2>&1 || die "wslpath not found - not a WSL distro?"
 _w() { wslpath -w "$1" || die "wslpath -w failed for $1" }
-_win_ps1="$(_w "${_ps1}")" || exit 1
 _win_exe="$(_w "${_exe}")" || exit 1
 
 [[ -d /mnt/c ]] && cd /mnt/c
+# PowerShell counts \\wsl.localhost as a network share: where Group Policy sets the
+# execution policy, -ExecutionPolicy Bypass loses to it, and a non-interactive -File
+# there is refused. So the .ps1 runs from a copy on the Windows drive. cat, not cp:
+# the store copy's read-only mode would come along and Windows refuses to delete it.
+_cmd="$(command -v cmd.exe 2> /dev/null || print -- /mnt/c/Windows/System32/cmd.exe)"
+_win_lad="$(timeout 30 "${_cmd}" /c echo %LOCALAPPDATA% < /dev/null 2> /dev/null | tr -d '\r')"
+[[ -n "${_win_lad}" && "${_win_lad}" != *%* ]] || die "%LOCALAPPDATA% unreadable through ${_cmd}"
+_lad="$(wslpath -u "${_win_lad}")" || die "wslpath -u failed for ${_win_lad}"
+_copy="${_lad}/Temp/flakelab-tycswap-tray-$$.ps1"
+trap 'rm -f -- "${_copy}"' EXIT
+mkdir -p -- "${_copy:h}" && cat -- "${_ps1}" > "${_copy}" || die "could not copy the tray script to ${_copy}"
+_win_ps1="$(_w "${_copy}")" || exit 1
+
 _args=(
   -NoProfile -NonInteractive -ExecutionPolicy Bypass
   -File "${_win_ps1}"
