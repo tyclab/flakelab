@@ -91,9 +91,15 @@ _cmd="$(command -v cmd.exe 2> /dev/null || print -- /mnt/c/Windows/System32/cmd.
 _win_lad="$(timeout 30 "${_cmd}" /c echo %LOCALAPPDATA% < /dev/null 2> /dev/null | tr -d '\r')"
 [[ -n "${_win_lad}" && "${_win_lad}" != *%* ]] || die "%LOCALAPPDATA% unreadable through ${_cmd}"
 _lad="$(wslpath -u "${_win_lad}")" || die "wslpath -u failed for ${_win_lad}"
-_copy="${_lad}/Temp/flakelab-tycswap-tray-$$.ps1"
-trap 'rm -f -- "${_copy}"' EXIT
-mkdir -p -- "${_copy:h}" && cat -- "${_ps1}" > "${_copy}" || die "could not copy the tray script to ${_copy}"
+# A random name: another distro's run (its own PIDs) may copy at the same moment.
+# zsh skips the EXIT trap on TERM, so a TERM (flakelab update stopped) exits through it.
+_copy=""
+trap 'rm -f -- ${_copy:+"${_copy}"}' EXIT
+trap 'exit 143' TERM
+mkdir -p -- "${_lad}/Temp" \
+  && _copy="$(mktemp --tmpdir="${_lad}/Temp" --suffix=.ps1 flakelab-tycswap-tray-XXXXXXXX)" \
+  && cat -- "${_ps1}" > "${_copy}" \
+  || die "could not copy the tray script to ${_lad}/Temp"
 _win_ps1="$(_w "${_copy}")" || exit 1
 
 _args=(

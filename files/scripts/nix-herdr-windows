@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 
 
 def read_json(path, default):
@@ -144,10 +146,13 @@ def main():
                     ps = os.environ.get('FLAKELAB_POWERSHELL_EXE') or shutil.which('powershell.exe') or '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
                     # PowerShell counts \\wsl.localhost as a network share: where Group Policy sets the execution
                     # policy, -ExecutionPolicy Bypass loses to it, and a non-interactive -File there is refused.
-                    script = local / 'Temp' / f'flakelab-herdr-windows-shortcut-{os.getpid()}.ps1'
-                    script.parent.mkdir(exist_ok=True)
-                    script.write_bytes(Path(__file__).with_name('herdr-windows-shortcut.ps1').read_bytes())
+                    # A random name: another distro's run (its own PIDs) may copy at the same moment.
+                    (local / 'Temp').mkdir(exist_ok=True)
+                    fd, name = tempfile.mkstemp(dir=local / 'Temp', prefix='flakelab-herdr-windows-shortcut-', suffix='.ps1')
+                    script = Path(name)
                     try:
+                        with os.fdopen(fd, 'wb') as copy:
+                            copy.write(Path(__file__).with_name('herdr-windows-shortcut.ps1').read_bytes())
                         command(ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', wslpath('-w', script),
                                 '-Shortcut', wslpath('-w', shortcut), '-Exe', wslpath('-w', program / 'herdr-app.exe'))
                     finally:
@@ -182,6 +187,9 @@ def main():
 
 
 if __name__ == '__main__':
+    # A TERM (flakelab update stopped) unwinds through the finally blocks: the ownership
+    # record is written and the shortcut script's copy removed.
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     try:
         sys.exit(main())
     except PermissionError as error:

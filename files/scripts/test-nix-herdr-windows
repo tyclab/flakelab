@@ -4,9 +4,11 @@ python3 - "${0:A:h}/nix-herdr-windows" <<'PY'
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = sys.argv.pop()
@@ -46,7 +48,8 @@ class SyncTests(unittest.TestCase):
         self.write(self.dest / 'view.json', {'app_written': True})
         stub = self.root / 'powershell'
         stub.write_text('#!' + sys.executable + '\nimport json,sys\nfrom pathlib import Path\na=sys.argv\np=Path(a[a.index("-Shortcut")+1]); p.parent.mkdir(parents=True,exist_ok=True)\np.write_text("shortcut:"+a[a.index("-Exe")+1])\n'
-                        'f=a[a.index("-File")+1]; Path(__file__).with_suffix(".call").write_text(json.dumps([f, Path(f).read_text()]))\n')
+                        'f=a[a.index("-File")+1]; Path(__file__).with_suffix(".call").write_text(json.dumps([f, Path(f).read_text()]))\n'
+                        'import os,time\nos.environ.get("FAKE_PS_HANG") and time.sleep(30)\n')
         stub.chmod(0o755)
         convert = self.root / 'wslpath'
         convert.write_text('#!' + sys.executable + '\nimport sys\nprint(sys.argv[2])\n')
@@ -137,6 +140,26 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(Path(copy).is_relative_to(self.profile / 'AppData/Local/Temp'), copy)
         self.assertEqual(text, Path(SCRIPT).with_name('herdr-windows-shortcut.ps1').read_text())
         self.assertFalse(Path(copy).exists())
+        # A random name: another distro's run (its own PIDs) may copy at the same moment.
+        self.assertRegex(Path(copy).name, r'^flakelab-herdr-windows-shortcut-[a-z0-9_]{8}\.ps1$')
+
+    def test_a_run_stopped_with_term_removes_the_copy(self):
+        # flakelab update stopped while PowerShell runs: the copy goes, the record is written.
+        self.env['FAKE_PS_HANG'] = '1'
+        call = self.root / 'powershell.call'
+        sync = subprocess.Popen([sys.executable, SCRIPT], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for _ in range(100):
+            if call.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(call.exists(), 'PowerShell never ran')
+        copy = Path(json.loads(call.read_text())[0])
+        sync.terminate()
+        out, _ = sync.communicate(timeout=20)
+        self.assertEqual(sync.returncode, 128 + signal.SIGTERM, out)
+        self.assertFalse(copy.exists())
+        self.assertEqual(list(copy.parent.glob('flakelab-herdr-windows-shortcut-*')), [])
+        self.assertTrue((self.home / '.local/state/flakelab/herdr-windows.json').exists())
 
     def test_failed_shortcut_still_records_copied_files_for_removal(self):
         self.env['FLAKELAB_POWERSHELL_EXE'] = str(self.root / 'absent-powershell')

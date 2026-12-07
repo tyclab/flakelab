@@ -32,6 +32,7 @@ cat > "${STUBS}/powershell.exe" <<STUB
 print -rl -- "\$@" > "${CALLS}"
 f="\${@[\${@[(i)-File]}+1]#WIN:}"; [[ -f "\$f" ]] && cat -- "\$f" > "${CALLS}.ps1"
 print -r -- "ps-stub: ran in \$PWD"\$'\r'
+print -r -- \$\$ > "${CALLS}.pid"
 [[ -n "\${FAKE_PS_HANG:-}" ]] && sleep 30
 exit "\${FAKE_PS_RC:-0}"
 STUB
@@ -61,13 +62,14 @@ mkdir -p "${BASE}/store"; : > "${EXE}"; print -r -- "# the tray script" > "${PS1
 typeset -i RC=0
 OUT=""
 typeset -a ARGV=()
+typeset -a TRAY_ENV=(
+  PATH="${STUBS}:${PATH}" HOME="${BASE}/home" WSL_DISTRO_NAME=flakelab
+  FLAKELAB_TYCSWAP_APP_PORT=7337 FLAKELAB_TYCSWAP_VERSION=0.8.2
+  FLAKELAB_TYCSWAP_TRAY_EXE="${EXE}" FLAKELAB_TYCSWAP_TRAY_PS1="${PS1_FILE}"
+  FLAKELAB_BINFMT_ROOT="${BINFMT}"
+)
 run_tray() {
-  local -a env=(
-    PATH="${STUBS}:${PATH}" HOME="${BASE}/home" WSL_DISTRO_NAME=flakelab
-    FLAKELAB_TYCSWAP_APP_PORT=7337 FLAKELAB_TYCSWAP_VERSION=0.8.2
-    FLAKELAB_TYCSWAP_TRAY_EXE="${EXE}" FLAKELAB_TYCSWAP_TRAY_PS1="${PS1_FILE}"
-    FLAKELAB_BINFMT_ROOT="${BINFMT}"
-  )
+  local -a env=( "${TRAY_ENV[@]}" )
   while (( $# )) && [[ "$1" != -- ]]; do env+=("$1"); shift; done
   [[ "${1:-}" == -- ]] && shift
   rm -f "${CALLS}" "${CALLS}.ps1"
@@ -111,7 +113,7 @@ run_tray -- sync
 check "exits 0" "${RC}" "0"
 check "powershell.exe is driven non-interactively" "${ARGV[1]} ${ARGV[2]} ${ARGV[3]} ${ARGV[4]}" "-NoProfile -NonInteractive -ExecutionPolicy Bypass"
 _file="${ARGV[${ARGV[(i)-File]}+1]}"
-[[ "${_file}" == "WIN:${LAD}/Temp/flakelab-tycswap-tray-"<->".ps1" ]] && ok "the .ps1 from a copy in %LOCALAPPDATA%\\Temp, by its Windows path (\\\\wsl.localhost is a network share to PowerShell)" || bad "the .ps1 from a copy in %LOCALAPPDATA%\\Temp: ${_file}"
+[[ "${_file}" == "WIN:${LAD}/Temp/flakelab-tycswap-tray-"????????".ps1" ]] && ok "the .ps1 from a copy in %LOCALAPPDATA%\\Temp under a random name (another distro's run has its own PIDs), by its Windows path (\\\\wsl.localhost is a network share to PowerShell)" || bad "the .ps1 from a copy in %LOCALAPPDATA%\\Temp: ${_file}"
 check "the copy holds the store's .ps1" "$(<"${CALLS}.ps1")" "$(<"${PS1_FILE}")"
 check "and is gone after the run" "$(leftovers)" "0"
 argv_has -Exe "WIN:${EXE}" && ok "the pinned exe by its Windows path" || bad "the pinned exe by its Windows path: ${ARGV[*]}"
@@ -175,6 +177,15 @@ contains "and says so" "${OUT}" "gave no answer within"
 check "and the copy is gone all the same" "$(leftovers)" "0"
 run_tray FAKE_PS_RC=3 -- sync
 check "a failed run removes the copy too" "$(leftovers)" "0"
+# flakelab update stopped while PowerShell runs: the copy goes all the same.
+rm -f "${CALLS}" "${CALLS}.pid"
+env -i "${TRAY_ENV[@]}" FAKE_PS_HANG=1 zsh "${SCRIPT}" status > /dev/null 2>&1 &
+_bg=$!
+for _i in {1..100}; do [[ -s "${CALLS}.pid" ]] && break; sleep 0.1; done
+kill -TERM "${_bg}"; wait "${_bg}"; RC=$?
+check "a run stopped with TERM exits 143" "${RC}" "143"
+check "and removes its copy" "$(leftovers)" "0"
+[[ -s "${CALLS}.pid" ]] && kill "$(<"${CALLS}.pid")" 2> /dev/null
 run_tray FAKE_CMD_LAD=%LOCALAPPDATA% -- sync
 check "an unset %LOCALAPPDATA% exits 1" "${RC}" "1"
 contains "and is named" "${OUT}" "%LOCALAPPDATA% unreadable"
