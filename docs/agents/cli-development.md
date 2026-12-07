@@ -12,8 +12,9 @@ rules and the measured behaviour the code does not show.
   script name is on PATH.
 - `gitchecker`, `gitcleaner` and `gitpublisher` stay standalone: other
   repositories and skills call them by name.
-- Exit codes: a usage error exits 2 on every command, failed work exits 1, and
-  the doctor's 1 is a failed check (`--strict` counts warnings as failures).
+- Exit codes: a usage error exits 2 on every command, failed work exits 1 (2 in
+  the three git tools, whose 1 asks for attention), and the doctor's 1 is a
+  failed check (`--strict` counts warnings as failures).
 - The scripts are zsh, not bash. In `${VAR:-word}` the word ends at the first
   unquoted `}` unless it closes a nested `${…}`, so a literal brace in a
   default truncates it: branch on the variable instead. Globs are zsh's

@@ -306,7 +306,7 @@ in
         # overlay to add it (the option replaces, it does not merge).
         environment = [ "$defaults" ];
       };
-      description = "Auto-mode classifier rules written to settings.autoMode, asserted on every activation alongside defaultMode = \"auto\". User scope is the only scope Claude reads these from, so a provisioner is the only place they can live and stay reproducible. The default is neutral: generic git/IaC guard tiers, no fleet topology. Override the whole attrset from the overlay to describe your environment — see the tiering note above first.";
+      description = "Auto-mode classifier rules written to settings.autoMode, asserted on every activation, whether or not claudeAgentDefaults sets defaultMode = \"auto\". User scope is the only scope Claude reads these from, so a provisioner is the only place they can live and stay reproducible. The default is neutral: generic git/IaC guard tiers, no fleet topology. Override the whole attrset from the overlay to describe your environment — see the tiering note above first.";
     };
 
     codexSettings = mkOption {

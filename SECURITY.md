@@ -14,7 +14,7 @@ been triaged.
 ## Scope and expectations
 
 This is a personal framework, published as a traceable reference rather than
-a supported product (see the README "About" section). There is no SLA and no
+a supported product (see the README "Credits" section). There is no SLA and no
 bug bounty. Reports are acknowledged on a best-effort basis, target within a
 week.
 
