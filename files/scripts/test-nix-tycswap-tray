@@ -19,31 +19,41 @@ lacks()    { [[ "$2" != *"$3"* ]] && ok "$1" || { bad "$1"; print -r -u2 -- "   
 BASE="$(mktemp -d)"
 trap 'rm -rf "${BASE}"' EXIT
 
-# powershell.exe records its argv one per line and exits as FAKE_PS_RC says;
-# wslpath marks what it converted, so an unconverted path is distinguishable.
+# powershell.exe records its argv one per line, and what the -File it got held,
+# and exits as FAKE_PS_RC says; wslpath marks what it converted, so an unconverted
+# path is distinguishable; cmd.exe answers %LOCALAPPDATA% as Windows does (CR LF),
+# and wslpath -u maps that to a directory the suite owns.
 STUBS="${BASE}/bin"
 CALLS="${BASE}/calls"
-mkdir -p "${STUBS}" "${BASE}/home"
+LAD="${BASE}/localappdata"
+mkdir -p "${STUBS}" "${BASE}/home" "${LAD}"
 cat > "${STUBS}/powershell.exe" <<STUB
 #!/usr/bin/env zsh
 print -rl -- "\$@" > "${CALLS}"
+f="\${@[\${@[(i)-File]}+1]#WIN:}"; [[ -f "\$f" ]] && cat -- "\$f" > "${CALLS}.ps1"
 print -r -- "ps-stub: ran in \$PWD"\$'\r'
 [[ -n "\${FAKE_PS_HANG:-}" ]] && sleep 30
 exit "\${FAKE_PS_RC:-0}"
 STUB
+cat > "${STUBS}/cmd.exe" <<'STUB'
+#!/usr/bin/env zsh
+[[ "$*" == "/c echo %LOCALAPPDATA%" ]] || exit 1
+print -r -- "${FAKE_CMD_LAD-C:\\Users\\u\\AppData\\Local}"$'\r'
+STUB
 # The interop handler the script checks for, under a root the suite owns.
 BINFMT="${BASE}/binfmt"; mkdir -p "${BINFMT}"; : > "${BINFMT}/WSLInterop"
-cat > "${STUBS}/wslpath" <<'STUB'
+cat > "${STUBS}/wslpath" <<STUB
 #!/usr/bin/env zsh
-[[ "$1" == "-w" ]] || exit 1
-print -r -- "WIN:$2"
+[[ "\$1" == -u && "\$2" == 'C:\\Users\\u\\AppData\\Local' ]] && { print -r -- "${LAD}"; exit 0 }
+[[ "\$1" == "-w" ]] || exit 1
+print -r -- "WIN:\$2"
 STUB
-chmod +x "${STUBS}/powershell.exe" "${STUBS}/wslpath"
+chmod +x "${STUBS}/powershell.exe" "${STUBS}/cmd.exe" "${STUBS}/wslpath"
 NOPS="${BASE}/nops"; mkdir -p "${NOPS}"; ln -s "${STUBS}/wslpath" "${NOPS}/wslpath"; ln -s "$(command -v zsh)" "${NOPS}/zsh"
 
 EXE="${BASE}/store/tycswap_v0.8.2_windows_amd64.exe"
 PS1_FILE="${BASE}/store/tycswap-tray.ps1"
-mkdir -p "${BASE}/store"; : > "${EXE}"; : > "${PS1_FILE}"
+mkdir -p "${BASE}/store"; : > "${EXE}"; print -r -- "# the tray script" > "${PS1_FILE}"; chmod 444 "${PS1_FILE}"
 
 # run_tray [VAR=value...] -- <args...>: the script under the stubs with the
 # wrapper's environment; sets OUT (stdout+stderr), RC and ARGV (what powershell.exe
@@ -60,13 +70,15 @@ run_tray() {
   )
   while (( $# )) && [[ "$1" != -- ]]; do env+=("$1"); shift; done
   [[ "${1:-}" == -- ]] && shift
-  rm -f "${CALLS}"
+  rm -f "${CALLS}" "${CALLS}.ps1"
   OUT="$(env -i "${env[@]}" zsh "${SCRIPT}" "$@" 2>&1)"
   RC=$?
   ARGV=()
   [[ -f "${CALLS}" ]] && ARGV=( "${(@f)$(<"${CALLS}")}" )
   return 0
 }
+# leftovers: how many files the runs left in %LOCALAPPDATA%\Temp.
+leftovers() { local -a f=( "${LAD}"/Temp/*(N) ); print -r -- ${#f} }
 # argv_has <flag> <value>: the flag and the value it carries, adjacent in ARGV.
 argv_has() {
   local -i i
@@ -98,7 +110,10 @@ print -r -- "sync hands the .ps1 everything it needs, as Windows paths"
 run_tray -- sync
 check "exits 0" "${RC}" "0"
 check "powershell.exe is driven non-interactively" "${ARGV[1]} ${ARGV[2]} ${ARGV[3]} ${ARGV[4]}" "-NoProfile -NonInteractive -ExecutionPolicy Bypass"
-argv_has -File "WIN:${PS1_FILE}" && ok "the .ps1 by its Windows path" || bad "the .ps1 by its Windows path: ${ARGV[*]}"
+_file="${ARGV[${ARGV[(i)-File]}+1]}"
+[[ "${_file}" == "WIN:${LAD}/Temp/flakelab-tycswap-tray-"<->".ps1" ]] && ok "the .ps1 from a copy in %LOCALAPPDATA%\\Temp, by its Windows path (\\\\wsl.localhost is a network share to PowerShell)" || bad "the .ps1 from a copy in %LOCALAPPDATA%\\Temp: ${_file}"
+check "the copy holds the store's .ps1" "$(<"${CALLS}.ps1")" "$(<"${PS1_FILE}")"
+check "and is gone after the run" "$(leftovers)" "0"
 argv_has -Exe "WIN:${EXE}" && ok "the pinned exe by its Windows path" || bad "the pinned exe by its Windows path: ${ARGV[*]}"
 argv_has -Version 0.8.2 && ok "the pinned version" || bad "the pinned version: ${ARGV[*]}"
 argv_has -Port 7337 && ok "the dashboard port" || bad "the dashboard port: ${ARGV[*]}"
@@ -157,6 +172,13 @@ contains "and is named" "${OUT}" "missing.exe"
 run_tray FAKE_PS_HANG=1 FLAKELAB_TRAY_TIMEOUT=1 -- status
 check "a PowerShell that hangs is cut off, exit 1" "${RC}" "1"
 contains "and says so" "${OUT}" "gave no answer within"
+check "and the copy is gone all the same" "$(leftovers)" "0"
+run_tray FAKE_PS_RC=3 -- sync
+check "a failed run removes the copy too" "$(leftovers)" "0"
+run_tray FAKE_CMD_LAD=%LOCALAPPDATA% -- sync
+check "an unset %LOCALAPPDATA% exits 1" "${RC}" "1"
+contains "and is named" "${OUT}" "%LOCALAPPDATA% unreadable"
+check "and powershell never ran" "${#ARGV}" "0"
 
 if command -v pwsh >/dev/null; then
   if pwsh -NoLogo -NoProfile -NonInteractive -File "${SCRIPT_DIR}/lib/test-tycswap-tray-session.ps1"; then

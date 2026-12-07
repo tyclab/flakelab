@@ -1,8 +1,9 @@
 #Requires -Version 5.1
 <#
   The Windows side of `flakelab tray` (files/scripts/nix-tycswap-tray), run by
-  PowerShell straight from the nix store over \\wsl.localhost, as the logged-in
-  user, without elevation. It owns three things, each read back before it is
+  PowerShell from a copy in %LOCALAPPDATA%\Temp (an execution policy set by
+  Group Policy refuses it over \\wsl.localhost), as the logged-in user, without
+  elevation. It owns three things, each read back before it is
   touched, so a second run changes nothing:
 
   - %LOCALAPPDATA%\Programs\tycswap\tycswap.exe is the exe the flake pins (-Exe),
