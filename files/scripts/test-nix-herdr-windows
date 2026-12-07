@@ -45,7 +45,8 @@ class SyncTests(unittest.TestCase):
         self.write(self.dest / 'programs.json', {'programs': {'claude': {'icon': 'mine'}, 'custom': {'run': ['mine']}}})
         self.write(self.dest / 'view.json', {'app_written': True})
         stub = self.root / 'powershell'
-        stub.write_text('#!' + sys.executable + '\nimport sys\nfrom pathlib import Path\na=sys.argv\np=Path(a[a.index("-Shortcut")+1]); p.parent.mkdir(parents=True,exist_ok=True)\np.write_text("shortcut:"+a[a.index("-Exe")+1])\n')
+        stub.write_text('#!' + sys.executable + '\nimport json,sys\nfrom pathlib import Path\na=sys.argv\np=Path(a[a.index("-Shortcut")+1]); p.parent.mkdir(parents=True,exist_ok=True)\np.write_text("shortcut:"+a[a.index("-Exe")+1])\n'
+                        'f=a[a.index("-File")+1]; Path(__file__).with_suffix(".call").write_text(json.dumps([f, Path(f).read_text()]))\n')
         stub.chmod(0o755)
         convert = self.root / 'wslpath'
         convert.write_text('#!' + sys.executable + '\nimport sys\nprint(sys.argv[2])\n')
@@ -127,6 +128,15 @@ class SyncTests(unittest.TestCase):
         result = self.run_sync(code=1)
         self.assertIn('codex', result.stderr)
         self.assertNotIn('Close the Windows app', result.stderr)
+
+    def test_shortcut_script_runs_from_a_copy_on_the_windows_drive(self):
+        # PowerShell counts \\wsl.localhost as a network share: where Group Policy sets the execution policy,
+        # -ExecutionPolicy Bypass loses to it, and a non-interactive -File there is refused.
+        self.run_sync()
+        copy, text = json.loads((self.root / 'powershell.call').read_text())
+        self.assertTrue(Path(copy).is_relative_to(self.profile / 'AppData/Local/Temp'), copy)
+        self.assertEqual(text, Path(SCRIPT).with_name('herdr-windows-shortcut.ps1').read_text())
+        self.assertFalse(Path(copy).exists())
 
     def test_failed_shortcut_still_records_copied_files_for_removal(self):
         self.env['FLAKELAB_POWERSHELL_EXE'] = str(self.root / 'absent-powershell')
