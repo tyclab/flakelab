@@ -47,11 +47,13 @@ chmod +x "${TOOLS}/nix-herdr-windows"
 # section <name> <VAR=value>...: the doctor's section <name>, from a run with only
 # that environment; piped, so without colour. NixOS's /etc/zshenv puts the system
 # profile, systemctl with it, on the PATH of every zsh it starts unless it has run
-# already; each run says it has.
+# already; each run says it has. A wsl run asks Windows nothing: its cmd.exe is
+# ${NOCMD}, which does not exist, unless a later argument names another.
+NOCMD="${BASE}/no-cmd.exe"
 section() {
   local name="$1" out
   shift
-  out="$(env -i __ETC_ZSHENV_SOURCED=1 "$@" zsh "${SECTION_DOCTOR:-${DOCTOR}}" 2>&1 < /dev/null)"
+  out="$(env -i __ETC_ZSHENV_SOURCED=1 FLAKELAB_CMD_EXE="${NOCMD}" "$@" zsh "${SECTION_DOCTOR:-${DOCTOR}}" 2>&1 < /dev/null)"
   out="${out#*==> ${name}$'\n'}"
   print -r -- "${out%%$'\n'==> *}"
 }
@@ -559,7 +561,7 @@ out="$(section 'Windows Herdr' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARG
 contains "the Windows frontend status is shown" "${out}" "herdr-windows: current"
 out="$(section 'Windows Herdr' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_HERDR_RC=1)"
 contains "Windows frontend drift warns" "${out}" "Windows Herdr frontend needs sync"
-out="$(env -i __ETC_ZSHENV_SOURCED=1 PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_HERDR_SILENT=1 zsh "${DOCTOR}" 2>&1 < /dev/null)"
+out="$(env -i __ETC_ZSHENV_SOURCED=1 PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FLAKELAB_CMD_EXE="${NOCMD}" FAKE_HERDR_SILENT=1 zsh "${DOCTOR}" 2>&1 < /dev/null)"
 lacks "a box without the Windows frontend shows no section" "${out}" "==> Windows Herdr"
 out="$(switcher_section FLAKELAB_TARGET=wsl FLAKELAB_TYCSWAP_APP_PORT=7337 FAKE_TRAY_OUT=$'tray: exe: tycswap 0.8.2 at C:\\x\\tycswap.exe\ntray: task: io.github.tyclab.tycswap.remote starts the distro and the tray at logon\ntray: run key: none (the task is the only start)\ntray: running: pid 7 since 2026-10-30 17:09:33')"
 contains "a clean status is three OK lines: the exe" "${out}" "[ OK ] tray exe: tycswap 0.8.2"
@@ -592,6 +594,118 @@ contains "another target is a note"                   "${out}" "[ OK ] note: tyc
 lacks    "and never runs the status"                  "${out}" "[WARN] tray"
 out="$(switcher_section)"
 lacks    "no port: no tray line at all"               "${out}" "tray"
+
+# The Windows host's OpenSSH Server. cmd.exe answers %ProgramData% as Windows does,
+# with CR LF; wslpath maps C:\ to ${WINC} and a distro path to \\wsl.localhost\NixOS.
+# sshd_fixture <name> and sshd_text <text> write ${WINC}/ProgramData/ssh/sshd_config,
+# CRLF as Windows writes it (sshd_lf: LF), then return the "Windows OpenSSH" section;
+# sshd_all returns the whole run, sshd_absent the same without the file. Later VAR=value
+# arguments win.
+WINC="${BASE}/c"
+SSHD_CFG="${WINC}/ProgramData/ssh/sshd_config"
+SSHD_FIXTURES="${SCRIPT_DIR}/lib/testdata/windows-sshd"
+SSHD_TOOLS="${BASE}/tools-sshd"
+mkdir -p "${SSHD_TOOLS}" "${SSHD_CFG:h}"
+for f in "${TOOLS}"/*(N); do ln -s "${f:A}" "${SSHD_TOOLS}/${f:t}"; done
+cat > "${SSHD_TOOLS}/cmd.exe" <<'STUB'
+#!/usr/bin/env zsh
+[[ "$*" == '/d /c echo %ProgramData%' ]] || exit 9
+print -rn -- $'C:\\ProgramData\r\n'
+STUB
+cat > "${SSHD_TOOLS}/wslpath" <<'STUB'
+#!/usr/bin/env zsh
+case "$1" in
+  -u) p="${2//\\//}"; print -r -- "${FAKE_WINC}/${p#C:/}" ;;
+  -w) print -r -- "\\\\wsl.localhost\\NixOS${2//\//\\}" ;;
+  *) exit 2 ;;
+esac
+STUB
+chmod +x "${SSHD_TOOLS}/cmd.exe" "${SSHD_TOOLS}/wslpath"
+SSHD_PS1="${BASE}/enable-openssh-host.ps1"
+: > "${SSHD_PS1}"
+sshd_env=(PATH="${SSHD_TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_WINC="${WINC}"
+  FLAKELAB_CMD_EXE="${SSHD_TOOLS}/cmd.exe" FLAKELAB_OPENSSH_HOST_PS1="${SSHD_PS1}")
+sshd_text() {
+  local text="$1"
+  shift
+  print -r -- "${text}" | sed 's/$/\r/' > "${SSHD_CFG}"
+  section 'Windows OpenSSH' "${sshd_env[@]}" "$@"
+}
+sshd_fixture() {
+  local name="$1"
+  shift
+  sshd_text "$(< "${SSHD_FIXTURES}/${name}")" "$@"
+}
+sshd_lf() {
+  cp "${SSHD_FIXTURES}/$1" "${SSHD_CFG}"
+  section 'Windows OpenSSH' "${sshd_env[@]}"
+}
+sshd_all() {
+  env -i __ETC_ZSHENV_SOURCED=1 "${sshd_env[@]}" "$@" zsh "${DOCTOR}" 2>&1 < /dev/null
+}
+sshd_absent() {
+  rm -f "${SSHD_CFG}"
+  sshd_all "$@"
+}
+SSHD_REMEDY="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command '\$f = \"\$env:TEMP\\flakelab-enable-openssh-host.ps1\"; Copy-Item -Force -LiteralPath \"\\\\wsl.localhost\\NixOS${SSHD_PS1//\//\\}\" -Destination \$f; Start-Process powershell.exe -Verb RunAs -ArgumentList \"-NoProfile -NoExit -ExecutionPolicy Bypass -File \`\"\$f\`\"\"'"
+
+print -r -- "Windows OpenSSH: the stock sshd_config takes passwords from every account"
+out="$(sshd_fixture stock)"
+contains "it fails"                         "${out}" "[FAIL] the Windows host's OpenSSH Server accepts passwords from every account"
+contains "it names the file and the default" "${out}" "${SSHD_CFG} sets no PasswordAuthentication above its first Match line, so sshd's default (yes) holds"
+contains "the remedy re-runs the script elevated, from a copy in %TEMP%" "${out}" "${SSHD_REMEDY}"
+contains "then checks again"                "${out}" "run the setup script again, which asks Windows for elevation, then: flakelab doctor"
+
+print -r -- "Windows OpenSSH: the old script's lines below Match Group administrators bind administrators only"
+out="$(sshd_fixture old-script)"
+contains "it fails"                         "${out}" "[FAIL] the Windows host's OpenSSH Server accepts passwords from accounts outside the administrators group"
+contains "the global part sets nothing"     "${out}" "sets no PasswordAuthentication above its first Match line"
+contains "and the remedy follows"           "${out}" "${SSHD_REMEDY}"
+contains "with LF endings too"              "$(sshd_lf old-script)" "[FAIL] the Windows host's OpenSSH Server accepts passwords from accounts outside the administrators group"
+
+print -r -- "Windows OpenSSH: the lines above the first Match pass"
+out="$(sshd_fixture fixed)"
+contains "it passes"                        "${out}" "[ OK ] the Windows host's OpenSSH Server takes keys only: PasswordAuthentication no above the first Match line (${SSHD_CFG})"
+lacks    "with no remedy"                   "${out}" "Start-Process"
+contains "with LF endings too"              "$(sshd_lf fixed)" "[ OK ] the Windows host's OpenSSH Server takes keys only"
+
+print -r -- "Windows OpenSSH: sshd keeps the first value, so yes above a later no fails"
+out="$(sshd_fixture yes-before-no)"
+contains "it fails"                         "${out}" "[FAIL] the Windows host's OpenSSH Server accepts passwords from every account"
+contains "it names the value sshd takes"    "${out}" "sets PasswordAuthentication yes above its first Match line, and sshd keeps a keyword's first value"
+
+print -r -- "Windows OpenSSH: keywords as sshd reads them"
+contains "any case, and '=' for the blank" "$(sshd_text $'passwordauthentication=No\nMatch Group administrators')" "[ OK ] the Windows host's OpenSSH Server takes keys only"
+contains "indented, a comment after it"     "$(sshd_text $'  PasswordAuthentication  no  # keys only\nMatch Group administrators')" "[ OK ] the Windows host's OpenSSH Server takes keys only"
+contains "a commented Match is no Match"    "$(sshd_text $'#Match User anoncvs\nPasswordAuthentication no')" "[ OK ] the Windows host's OpenSSH Server takes keys only"
+contains "a commented no is no no"          "$(sshd_text $'#PasswordAuthentication no\nMatch Group administrators')" "[FAIL] the Windows host's OpenSSH Server accepts passwords from every account"
+
+print -r -- "Windows OpenSSH: a file the account cannot read warns"
+sshd_fixture fixed > /dev/null
+chmod 000 "${SSHD_CFG}"
+if [[ -r "${SSHD_CFG}" ]]; then
+  ok "skipped: this account reads a mode-000 file"
+else
+  out="$(section 'Windows OpenSSH' "${sshd_env[@]}")"
+  contains "it warns"                       "${out}" "[WARN] cannot read ${SSHD_CFG}, so whether the Windows host's OpenSSH Server takes passwords is unchecked"
+  lacks    "it does not fail"               "${out}" "[FAIL]"
+  contains "the hint keeps its % signs"     "${out}" 'icacls %ProgramData%\ssh\sshd_config'
+fi
+chmod 644 "${SSHD_CFG}"
+
+print -r -- "Windows OpenSSH: no sshd_config is OpenSSH Server not set up, and says nothing"
+out="$(sshd_absent)"
+lacks    "no section"                       "${out}" "==> Windows OpenSSH"
+lacks    "no line about it"                 "${out}" "OpenSSH Server"
+
+print -r -- "Windows OpenSSH: Windows giving no answer warns"
+out="$(section 'Windows OpenSSH' "${sshd_env[@]}" FLAKELAB_CMD_EXE="${NOCMD}")"
+contains "it warns"                         "${out}" "[WARN] Windows did not say where ProgramData is (cmd.exe over WSL interop), so its OpenSSH Server's sshd_config is unchecked"
+
+print -r -- "Windows OpenSSH: only the wsl target has a Windows host"
+sshd_fixture stock > /dev/null
+lacks    "other: nothing, over the stock file" "$(sshd_all FLAKELAB_TARGET=other)" "OpenSSH"
+lacks    "proxmox-vm: nothing either"       "$(sshd_all FLAKELAB_TARGET=proxmox-vm)" "OpenSSH"
 
 # dashboard_section <systemctl show answer> [<cmdline word>...]: the doctor's
 # Dashboard section under a systemctl whose `show flakelab-web.service` prints the

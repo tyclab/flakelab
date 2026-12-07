@@ -39,6 +39,8 @@ flakelab sessions --open                # afterwards
 - WSL: `files/config/windows/enable-openssh-host.ps1` turns on OpenSSH Server on
   the Windows host, port 22 from the WireGuard subnet only, keys only, with the
   login landing in a Windows shell. Nothing is opened inside the distro.
+  `flakelab doctor` and `flakelab update` report a host whose `sshd_config`
+  still accepts passwords, with the command that runs the script again elevated.
 
 ## Questions and notifications
 
