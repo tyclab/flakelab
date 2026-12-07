@@ -804,11 +804,12 @@ in
   # A plugin's settings.json env follows the plugin however claudePlugins spells it:
   # gated on the bare name, `mcp-playwright@<m>` installed the plugin without the
   # env, and the server started a local chrome. The prune entry, run against a stub
-  # claude, removes an undeclared plugin the catalogue withdrew, never a declared one.
+  # claude, removes an undeclared plugin the catalogue withdrew, never a declared one,
+  # and a claudePluginsAbsent plugin only after an install step without a failure.
   claude-plugins =
     let
-      activation =
-        attrs: name:
+      hmOf =
+        attrs:
         let
           sys =
             (self.nixosConfigurations.default.extendModules {
@@ -823,7 +824,8 @@ in
               ];
             }).config;
         in
-        sys.home-manager.users.${sys.flakelab.username}.home.activation.${name}.data;
+        sys.home-manager.users.${sys.flakelab.username};
+      activation = attrs: name: (hmOf attrs).home.activation.${name}.data;
       market = [
         {
           name = "fixture-market";
@@ -847,7 +849,41 @@ in
           ];
         } "pruneClaudeMcpPlugins"
       );
+      absentList = [
+        "retired@other-market"
+        "dropped@other-market"
+      ];
+      # Both entries in one shell, as activation runs them.
+      absent = pkgs.writeText "claude-plugins-absent-activation" (
+        nixpkgs.lib.concatMapStringsSep "\n"
+          (activation {
+            claudePluginMarketplaces = market;
+            claudePlugins = [ "agents" ];
+            claudePluginsAbsent = absentList;
+          })
+          [
+            "installClaudePlugins"
+            "pruneClaudeMcpPlugins"
+          ]
+      );
+      # A box that declares no marketplace still removes the listed plugins.
+      absentOnly = pkgs.writeText "claude-plugins-absent-only-activation" (
+        activation { claudePluginsAbsent = absentList; } "pruneClaudeMcpPlugins"
+      );
+      claudeStub = pkgs.writeShellScript "claude-stub" ''
+        printf '%s\n' "$*" >> "$HOME/calls"
+        case "$*" in
+          "plugin marketplace list") echo fixture-market ;;
+          "plugin marketplace update "*) [ ! -e "$HOME/fail-update" ] ;;
+        esac
+      '';
     in
+    # Declared and kept absent at once would install and uninstall on every run.
+    assert nixpkgs.lib.any (a: !a.assertion && nixpkgs.lib.hasInfix "retired@other-market" a.message)
+      (hmOf {
+        claudePlugins = [ "retired@other-market" ];
+        claudePluginsAbsent = absentList;
+      }).assertions;
     assert playwright (settings [ "mcp-playwright" ]);
     assert playwright (settings [ "mcp-playwright@fixture-market" ]);
     assert !(playwright (settings [ "agents@fixture-market" ]));
@@ -870,6 +906,42 @@ in
       test "$(cat "$HOME/calls")" = "$(printf '%s\n' 'plugin uninstall mcp-old@fixture-market' 'plugin uninstall --scope user --keep-data gone@fixture-market')"
       grep -q 'uninstalled gone@fixture-market' out
       test ! -e "$HOME/.local/state/flakelab/activation-failures"
+
+      # absentHome <name>: a listed plugin installed in user scope, and an
+      # enabledPlugins key for a listed one that is not installed.
+      absentHome() {
+        export HOME="$TMPDIR/$1"
+        mkdir -p "$HOME/.local/bin" "$HOME/.ssh" "$HOME/.claude/plugins"
+        install -m755 ${claudeStub} "$HOME/.local/bin/claude"
+        touch "$HOME/.ssh/id_ed25519"
+        echo '{"version":2,"plugins":{"agents@fixture-market":[{"scope":"user"}],"retired@other-market":[{"scope":"user"}]}}' \
+          > "$HOME/.claude/plugins/installed_plugins.json"
+        echo '{"enabledPlugins":{"retired@other-market":true,"dropped@other-market":true,"kept@other-market":false}}' \
+          > "$HOME/.claude/settings.json"
+      }
+
+      echo "after an install step without a failure a listed plugin is uninstalled, a listed key without a plugin leaves enabledPlugins"
+      absentHome absent-clean
+      bash -euo pipefail ${absent} > out
+      grep -qx 'plugin uninstall --scope user retired@other-market' "$HOME/calls"
+      test "$(grep -c '^plugin uninstall' "$HOME/calls")" = 1
+      ${pkgs.jq}/bin/jq -e '.enabledPlugins == {"retired@other-market":true,"kept@other-market":false}' "$HOME/.claude/settings.json" > /dev/null
+      test ! -e "$HOME/.local/state/flakelab/activation-failures"
+      test ! -e "$HOME/.local/state/flakelab/activation-deferred"
+
+      echo "a failed marketplace update removes nothing on the list and says the removal is pending"
+      absentHome absent-failed
+      touch "$HOME/fail-update"
+      bash -euo pipefail ${absent} > out 2>&1
+      if grep -q '^plugin uninstall' "$HOME/calls"; then exit 1; fi
+      grep -q 'claudePluginsAbsent.*pending' "$HOME/.local/state/flakelab/activation-deferred"
+      ${pkgs.jq}/bin/jq -e '.enabledPlugins | has("dropped@other-market")' "$HOME/.claude/settings.json" > /dev/null
+
+      echo "a box without a declared marketplace still removes the listed plugins"
+      absentHome absent-only
+      bash -euo pipefail ${absentOnly} > out
+      test "$(cat "$HOME/calls")" = 'plugin uninstall --scope user retired@other-market'
+      ${pkgs.jq}/bin/jq -e '.enabledPlugins | has("dropped@other-market") | not' "$HOME/.claude/settings.json" > /dev/null
       touch $out
     '';
   # Remote Control follows claudeRemoteControl alone: the agent bundle writes
