@@ -13,7 +13,8 @@ a `deny` match short-circuits everything after it.
 | 3   | `permissions.allow`                    | claude-plugins `permissions/recommended-permissions.json` (asserted) | pre-approved                    |
 | 4   | `autoMode.{allow,soft_deny,hard_deny}` | flakelab `claudeAutoMode` (asserted whole)                           | `soft_deny` yes, `hard_deny` no |
 
-`autoMode.classifyAllShell = true` puts every shell command through layer 4,
+`autoMode.classifyAllShell = true`, which only an overlay's `claudeAutoMode`
+sets, puts every shell command through layer 4,
 which is what suspends layer 3 in auto mode — the basis of the 2026-09-01
 ruling that allowlists `git push`, `glab ci run` and `gitcleaner`. That
 suspension does not reach layers 1 and 2.

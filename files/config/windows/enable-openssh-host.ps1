@@ -1,6 +1,5 @@
 # Remote access via OpenSSH on the Windows host, WireGuard only: NixOS-WSL forces the distro firewall off.
 $WgSubnet = "10.66.0.0/24"   # the WireGuard network the host is on
-$Distro   = "NixOS"          # `flakelab distro-name` inside WSL prints it
 
 # 1. The server, started at boot.
 if ((Get-WindowsCapability -Online -Name 'OpenSSH.Server*').State -ne 'Installed') {
@@ -22,7 +21,9 @@ if (-not (Test-Path $AuthKeys)) { New-Item -ItemType File -Path $AuthKeys | Out-
 # Paste the phone's / laptop's public key into $AuthKeys, then:
 icacls $AuthKeys /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
 $Cfg = "$env:ProgramData\ssh\sshd_config"
+# Above the first Match block: the stock file ends in `Match Group administrators`, and a line after it binds only them.
 $Text = Get-Content $Cfg -Raw
-if ($Text -notmatch '(?m)^PasswordAuthentication no') { Add-Content $Cfg "`nPasswordAuthentication no" }
-if ($Text -notmatch '(?m)^PubkeyAuthentication yes')  { Add-Content $Cfg "`nPubkeyAuthentication yes" }
+$Global = ($Text -split '(?m)^[ \t]*Match[ \t]', 2)[0]
+$Lines = @('PasswordAuthentication no', 'PubkeyAuthentication yes') | Where-Object { $Global -notmatch "(?m)^$_\s*$" }
+if ($Lines) { Set-Content $Cfg (($Lines -join "`r`n") + "`r`n" + $Text) -NoNewline }
 Restart-Service sshd

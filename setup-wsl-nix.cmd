@@ -59,7 +59,7 @@ if exist "%~dp0..\wslnix-config\flake.nix" goto :run
 echo.
 echo No overlay flake next to this checkout ("%~dp0..\flakelab-config").
 echo One is generated now - from a user_data.yaml you already have (same schema
-echo as files\config\user_data.example.yaml), or from four questions asked next.
+echo as files\config\user_data.example.yaml), or from five questions asked next.
 echo.
 set "CFG="
 set /p "CFG=Path to your user_data.yaml (Enter = answer the questions instead): "

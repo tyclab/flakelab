@@ -18,7 +18,7 @@ Read for this topic; paths below are relative to the repository root unless stat
 
 ## Nested instructions
 
-Verified documentation for the installed Claude Code 2.1.310 and Codex 0.164.0:
+Documentation verified against Claude Code 2.1.310 and Codex 0.164.0:
 Claude Code's [AGENTS.md support](https://code.claude.com/docs/en/memory#when-claude-code-reads-agentsmd)
 loads ancestor instructions at startup and nested instructions when its Read tool
 opens files there, subject to its CLAUDE.md precedence and Project instructions setting.

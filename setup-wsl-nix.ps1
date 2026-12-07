@@ -145,7 +145,7 @@
 .EXAMPLE
     .\setup-wsl-nix.ps1 init                  # hand-written overlay: ..\flakelab-config
 .EXAMPLE
-    # Fresh PC, start to finish, no config yet: four questions, then everything.
+    # Fresh PC, start to finish, no config yet: five questions, then everything.
     .\setup-wsl-nix.ps1 provision -Shutdown
 .EXAMPLE
     # Fresh PC with a prepared config (unattended, second machine).
@@ -305,7 +305,7 @@ function Read-Answer([string]$prompt, [string]$default, [scriptblock]$valid, [st
 function ConvertTo-YamlQuoted([string]$s) { return "'" + ($s -replace "'", "''") + "'" }
 
 function Invoke-ConfigWizard([string]$target) {
-    Say "No overlay at $FlakeRefFull and no -Config. Four questions write one:" 'Green'
+    Say "No overlay at $FlakeRefFull and no -Config. Five questions write one:" 'Green'
     Write-Host "    Everything else (locale, aliases, MCP servers, plugins, tokens) is optional -" -ForegroundColor DarkGray
     Write-Host "    add it to $target afterwards and re-run with -Force." -ForegroundColor DarkGray
     $git = Get-Command git -ErrorAction SilentlyContinue
@@ -405,7 +405,7 @@ else {
         }
         throw ("no overlay flake at $FlakeRef, and '$Command' would apply this repo's PLACEHOLDER values " +
                "(user 'youruser', no keys, no MCP servers, no plugins). Three ways out: " +
-               "run  .\setup-wsl-nix.ps1 provision  from an interactive console and answer its four questions, " +
+               "run  .\setup-wsl-nix.ps1 provision  from an interactive console and answer its five questions, " +
                "generate an overlay from a config with  .\setup-wsl-nix.ps1 provision -Config <path to user_data.yaml>  " +
                "(see files\config\user_data.example.yaml; 'generate -Config' writes it without provisioning), " +
                "or point -FlakeRef at an overlay that already exists - the default is the sibling checkout " +

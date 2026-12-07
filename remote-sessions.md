@@ -38,7 +38,7 @@ flakelab sessions --open                # afterwards
 - VM: `flakelab.mosh.enable` adds a mosh server beside sshd (UDP 60000 to 61000).
 - WSL: `files/config/windows/enable-openssh-host.ps1` turns on OpenSSH Server on
   the Windows host, port 22 from the WireGuard subnet only, keys only, with the
-  login landing in the distro. Nothing is opened inside the distro.
+  login landing in a Windows shell. Nothing is opened inside the distro.
 
 ## Questions and notifications
 
