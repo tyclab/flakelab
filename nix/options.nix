@@ -463,6 +463,13 @@ in
       description = "Claude Code plugins to install. Bare names (\"agents\") resolve against the first marketplace; \"plugin@marketplace\" also works. An mcp-* plugin dropped from this list is uninstalled again, and so, with a note in the activation log, is a plugin this list does not name that its marketplace no longer offers (user scope).";
     };
 
+    claudePluginsAbsent = mkOption {
+      type = types.listOf (types.strMatching "[^@]+@[^@]+");
+      default = [ ];
+      example = [ "some-plugin@claude-plugins-official" ];
+      description = "Claude Code plugins, as \"plugin@marketplace\", kept uninstalled from user scope on every activation, whether installed by hand or by an earlier claudePlugins, from any marketplace: one installed is uninstalled, which also drops its enabledPlugins key, and a key left in enabledPlugins without an installed plugin is removed. Only in a run whose plugin install and update step reported no failure; otherwise the removal is reported as pending and runs at the next `flakelab update`. A name may not also be in claudePlugins.";
+    };
+
     # Opt-in bundle, not a default: it hands every session auto mode without the
     # consent prompt. An adopter who never asked for that must not get it from a
     # rebuild. Remote Control is claudeRemoteControl's decision, below.

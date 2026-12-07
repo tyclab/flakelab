@@ -64,6 +64,7 @@ let
     claudeCleanupPeriodDays
     claudeAutoMode
     claudePlugins
+    claudePluginsAbsent
     ;
 
   claudeOutputStyleJq = lib.optionalString (cfg.claudeOutputStyle != null) ''
@@ -355,6 +356,14 @@ let
   }:$PATH"'';
 in
 {
+  # Both lists at once would install and uninstall the plugin on every activation.
+  assertions = [
+    {
+      assertion = lib.intersectLists qualifiedClaudePlugins claudePluginsAbsent == [ ];
+      message = "flakelab.claudePlugins and flakelab.claudePluginsAbsent both name ${lib.concatStringsSep ", " (lib.intersectLists qualifiedClaudePlugins claudePluginsAbsent)}; drop it from one of them.";
+    }
+  ];
+
   home.file = lib.optionalAttrs startLauncher {
     ".local/share/flakelab/claude/bin/claude" = {
       executable = true;
@@ -414,11 +423,15 @@ in
   # is named once in marketplaces-fetched, which `flakelab update` clears before
   # its switch, so its replay after the switch skips exactly what this run
   # fetched. The record is never fatal: without it the replay fetches again.
+  # Any failure it reports sets _claudePluginsFailed, which holds back the
+  # claudePluginsAbsent removals of pruneClaudeMcpPlugins in the same shell.
   home.activation.installClaudePlugins =
     lib.hm.dag.entryAfter [ "writeBoundary" "flakelabWarnReset" "installClaudeCode" ]
       (
         lib.optionalString (installClaude && claudeMarketplaces != [ ]) ''
           _claude="$HOME/.local/bin/claude"
+          _claudePluginsFailed=0
+          _pluginsFailed() { _claudePluginsFailed=1; "$@"; }
           ${cloneKeyResolve}
           if [ -x "$_claude" ] && [ -n "$_cloneKey" ]; then
             export PATH="${
@@ -439,7 +452,7 @@ in
             if ! "$_claude" plugin marketplace list 2>/dev/null | grep -q ${lib.escapeShellArg m.name}; then
               "$_claude" plugin marketplace add ${lib.escapeShellArg m.url} \
                 && _marketplaceFetched ${lib.escapeShellArg m.name} || \
-                ${
+                _pluginsFailed ${
                   if lib.hasPrefix "git@" m.url then
                     sshDefer "claude marketplace ${m.name} not added: claude plugin marketplace add failed; its error precedes this line in the activation log. Retry: flakelab update"
                   else
@@ -449,37 +462,39 @@ in
               # A registered marketplace never re-fetches itself.
               "$_claude" plugin marketplace update ${lib.escapeShellArg m.name} >/dev/null 2>&1 \
                 && _marketplaceFetched ${lib.escapeShellArg m.name} || \
-                ${flakelabDefer} "claude marketplace ${m.name} not updated. Retry: flakelab update"
+                _pluginsFailed ${flakelabDefer} "claude marketplace ${m.name} not updated. Retry: flakelab update"
             fi'') claudeMarketplaces}
             for _p in ${lib.concatStringsSep " " qualifiedClaudePlugins}; do
               if "$_claude" plugin install "$_p" >/dev/null 2>&1; then
                 # install is a no-op on an installed plugin; only update moves it.
                 "$_claude" plugin update "$_p" >/dev/null 2>&1 || \
-                  ${flakelabWarn} "claude plugin $_p not updated."
+                  _pluginsFailed ${flakelabWarn} "claude plugin $_p not updated."
                 # Installed is not loaded; enable exits 1 when already enabled.
                 if ! _enabled="$("$_claude" plugin enable "$_p" 2>&1)"; then
                   case "$_enabled" in
                     *"already enabled"*) ;;
-                    *) ${flakelabWarn} "claude plugin $_p not enabled." ;;
+                    *) _pluginsFailed ${flakelabWarn} "claude plugin $_p not enabled." ;;
                   esac
                 fi
               else
-                ${flakelabDefer} "claude plugin $_p not installed: marketplace not fetched. Retry: flakelab update"
+                _pluginsFailed ${flakelabDefer} "claude plugin $_p not installed: marketplace not fetched. Retry: flakelab update"
               fi
             done
           elif [ -x "$_claude" ]; then
-            ${flakelabDefer} "claude marketplaces not installed: none of ~/.ssh/{${lib.concatStringsSep "," sshKeys}} exists yet. Retry: flakelab update"
+            _pluginsFailed ${flakelabDefer} "claude marketplaces not installed: none of ~/.ssh/{${lib.concatStringsSep "," sshKeys}} exists yet. Retry: flakelab update"
           fi
         ''
       );
 
   # Uninstalls an mcp-* plugin from our marketplaces that claudePlugins no longer
-  # names; </dev/null bounds any interactive prompt. Then claude-plugin-orphans:
-  # an undeclared plugin its marketplace withdrew, with a note, never a warning.
+  # names; </dev/null bounds any interactive prompt. Then the claudePluginsAbsent
+  # list, held back while installClaudePlugins reported a failure: a plugin it
+  # replaces may not be in place yet. Then claude-plugin-orphans: an undeclared
+  # plugin its marketplace withdrew, with a note, never a warning.
   home.activation.pruneClaudeMcpPlugins =
     lib.hm.dag.entryAfter [ "writeBoundary" "flakelabWarnReset" "installClaudePlugins" ]
       (
-        lib.optionalString (installClaude && claudeMarketplaces != [ ]) ''
+        lib.optionalString (installClaude && (claudeMarketplaces != [ ] || claudePluginsAbsent != [ ])) ''
           ${jqPath}
           _claude="$HOME/.local/bin/claude"
           _ip="$HOME/.claude/plugins/installed_plugins.json"
@@ -499,6 +514,38 @@ in
               done
             done
           fi
+          ${lib.optionalString (claudePluginsAbsent != [ ]) ''
+            _absent=${lib.escapeShellArg (builtins.toJSON claudePluginsAbsent)}
+            if [ "''${_claudePluginsFailed:-0}" != 0 ]; then
+              ${flakelabDefer} "claudePluginsAbsent: nothing uninstalled while the plugin install above reports a failure; the removal is pending. Retry: flakelab update"
+            elif [ -x "$_claude" ]; then
+              _absentInstalled=""
+              if [ -f "$_ip" ] && ! _absentInstalled="$(jq -r --argjson a "$_absent" '.plugins // {} | to_entries[] | select(.key | IN($a[]))
+                  | select(.value | if type == "array" then any(.[]; (.scope // "user") == "user") else true end) | .key' "$_ip" 2>/dev/null)"; then
+                ${flakelabWarn} "could not read $_ip; no plugin of claudePluginsAbsent uninstalled."
+              else
+                # uninstall also drops the plugin's enabledPlugins key.
+                for _key in $_absentInstalled; do
+                  "$_claude" plugin uninstall --scope user "$_key" </dev/null >/dev/null 2>&1 || \
+                    ${flakelabWarn} "could not uninstall $_key, which claudePluginsAbsent lists."
+                done
+                # A key without an installed plugin, which uninstall refuses.
+                _settings="$HOME/.claude/settings.json"
+                _stale="$(jq -c --argjson a "$_absent" --arg i "$_absentInstalled" \
+                  '[.enabledPlugins // {} | keys[] | select(IN($a[])) | select(IN($i | split("\n")[]) | not)]' "$_settings" 2>/dev/null)" || _stale='[]'
+                if [ "$_stale" != '[]' ]; then
+                  if jq --argjson s "$_stale" '.enabledPlugins |= with_entries(select(.key | IN($s[]) | not))' \
+                      "$_settings" > "$_settings.tmp" && mv "$_settings.tmp" "$_settings"; then
+                    # env carries MCP credentials, and the write replaces the inode.
+                    chmod 600 "$_settings"
+                  else
+                    rm -f "$_settings.tmp"
+                    ${flakelabWarn} "could not remove the claudePluginsAbsent keys $_stale from enabledPlugins in $_settings."
+                  fi
+                fi
+              fi
+            fi
+          ''}
           FLAKELAB_CLAUDE_MARKETPLACES=${
             lib.escapeShellArg (lib.concatMapStringsSep " " (m: m.name) claudeMarketplaces)
           } FLAKELAB_CLAUDE_PLUGINS=${lib.escapeShellArg (lib.concatStringsSep " " qualifiedClaudePlugins)} \
