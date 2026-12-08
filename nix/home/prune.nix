@@ -1,7 +1,8 @@
 # flakelab-prune: what grows without bound and nothing else trims — the Codex
 # releases its installer keeps, uv's and pre-commit's caches, the toolchain, model
-# and build caches a build fills and nothing reads between builds, and npx's package
-# folders. Docker's half is virtualisation.docker.autoPrune on the same pruneSchedule.
+# and build caches a build fills and nothing reads between builds, npx's package
+# folders, and the skill and plugin copies Claude Code replaced. Docker's half is
+# virtualisation.docker.autoPrune on the same pruneSchedule.
 {
   lib,
   pkgs,
@@ -11,7 +12,7 @@
 }:
 let
   cfg = osConfig.flakelab;
-  inherit (flakelab) installCodex neverRestartedByActivation;
+  inherit (flakelab) installClaude installCodex neverRestartedByActivation;
   prune = pkgs.writeShellScript "flakelab-prune" ''
     set -uo pipefail
     export PATH="${
@@ -19,6 +20,7 @@ let
         pkgs.coreutils
         pkgs.findutils
         pkgs.gnugrep
+        pkgs.procps
         pkgs.uv
         pkgs.pre-commit
       ]
@@ -48,6 +50,53 @@ let
           rm -rf -- "$rel"
         done
       done
+    ''}
+    ${lib.optionalString installClaude ''
+      # Claude Code keeps what it replaces where a search of ~/.claude finds it, so an
+      # agent can read an outdated or removed skill: a claude.ai skill a sync replaced
+      # goes to skills/.trash, and a plugin version an update replaced stays in the cache
+      # under an .orphaned_at marker for the sessions that loaded it. A trash entry goes
+      # after a day.
+      trash="$HOME/.claude/skills/.trash"
+      if [ -d "$trash" ]; then
+        while IFS= read -r -d "" entry; do
+          printf '%s\n' "$running" | grep -q -F -- "$entry/" && continue
+          if ! rm -rf -- "$entry"; then
+            failed=1
+            echo "flakelab-prune: cannot delete $entry" >&2
+          fi
+        done < <(find "$trash" -mindepth 1 -maxdepth 1 -mtime +0 -print0)
+      fi
+      # Only a session started before the update can have loaded a replaced version, so
+      # it goes once no claude process is older than its marker. A version the install
+      # list names stays whatever its marker says.
+      plugins="$HOME/.claude/plugins"
+      oldest=0
+      while read -r pid secs comm; do
+        case "$comm:$(readlink "/proc/$pid/exe" 2> /dev/null)" in
+          claude:* | *:"$HOME"/.local/share/claude/*) [ "$secs" -gt "$oldest" ] && oldest="$secs" ;;
+        esac
+      done < <(ps -eo pid=,etimes=,comm=)
+      now="$(date +%s)"
+      for marker in "$plugins"/cache/*/*/*/.orphaned_at; do
+        [ -f "$marker" ] || continue
+        ver="''${marker%/.orphaned_at}"
+        [ -L "$ver" ] && continue
+        [ "$oldest" -ge "$((now - $(stat -c %Y "$marker")))" ] && continue
+        grep -q -F -- "\"$ver\"" "$plugins/installed_plugins.json" 2> /dev/null && continue
+        printf '%s\n' "$running" | grep -q -F -- "$ver/" && continue
+        if ! rm -rf -- "$ver"; then
+          failed=1
+          echo "flakelab-prune: cannot delete $ver" >&2
+          continue
+        fi
+        # The plugin's and the marketplace's folders, once empty.
+        rmdir -- "''${ver%/*}" 2> /dev/null && rmdir -- "''${ver%/*/*}" 2> /dev/null
+      done
+      # The clone a failed marketplace update left behind.
+      if [ -d "$plugins/cache" ]; then
+        find "$plugins/cache" -mindepth 1 -maxdepth 1 -name 'temp_git_*' -mtime +0 -exec rm -rf -- {} +
+      fi
     ''}
     # PlatformIO toolchains and Hugging Face models: gigabytes a firmware build or an
     # embedding run downloads and nothing reads in between. Gone once nothing in them
@@ -110,7 +159,7 @@ let
 in
 lib.mkIf (cfg.pruneSchedule != null) {
   systemd.user.services.flakelab-prune = lib.recursiveUpdate neverRestartedByActivation {
-    Unit.Description = "flakelab: prune old Codex releases, the uv and pre-commit caches, stale toolchain, model and build caches and unused npx folders";
+    Unit.Description = "flakelab: prune old Codex releases, the uv and pre-commit caches, stale toolchain, model and build caches, unused npx folders and the skill and plugin copies Claude Code replaced";
     Service = {
       Type = "oneshot";
       Nice = 19;

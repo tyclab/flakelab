@@ -127,6 +127,14 @@ itself on its daily timers (`docker-prune` and `flakelab-prune` run on
   entries, `~/.platformio` and
   `~/.cache/huggingface` unwritten for 30 days, and npx's package folders under
   `~/.npm/_npx` unchanged for 7 days and used by no running process.
+- **Replaced skills and plugin versions.** Claude Code keeps what it replaces
+  under `~/.claude`, where an agent's search finds an outdated or removed skill:
+  a claude.ai skill a sync replaced in `skills/.trash`, and a plugin version an
+  update replaced in `plugins/cache`, marked `.orphaned_at`. `flakelab-prune`
+  deletes a trash entry after a day, and a marked version once no `claude`
+  process is older than its marker (only a session started before the update
+  can have loaded it); a version `installed_plugins.json` names stays. A
+  `temp_git_*` clone left in the cache goes after a day.
 - **Build cache.** PlatformIO's build cache in `~/.buildcache` (WLED's
   `platformio.ini` puts it there) is an SCons cache: a hit refreshes an entry's
   mtime, so `flakelab-prune` deletes entries unused for more than 7 days. The
