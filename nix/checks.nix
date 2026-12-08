@@ -2274,7 +2274,9 @@ in
   # flakelab-prune keeps the release `current` names, absolute or relative, and
   # leaves a package whose link dangles alone. A uv cache it cannot prune fails the
   # unit and names why: the process holding the cache's lock, or a folder it cannot
-  # write (root's __pycache__ on GamerTyc, 2026-11-20 to 22, behind `|| true`).
+  # write (root's __pycache__ on GamerTyc, 2026-11-20 to 22, behind `|| true`). Of what
+  # Claude Code replaced it takes a trashed skill after a day and a plugin version once
+  # no claude process is older than its marker.
   prune =
     let
       sys = self.nixosConfigurations.default.config;
@@ -2364,6 +2366,37 @@ in
       FLAKELAB_NOW=$(($(date +%s) + 8 * 86400)) ${prune}
       kill "$byArg" "$byCwd"
       expect "$(ls "$npx" | tr '\n' ' ')" "arg cwd " "a week on, the folders a process names or runs in"
+
+      echo "a skill Claude Code replaced goes after a day"
+      claude="$HOME/.claude"
+      mkdir -p "$claude/skills/.trash/old/skill" "$claude/skills/.trash/new/skill" "$claude/skills/synced/bucket/skill"
+      touch -d '2 days ago' "$claude/skills/.trash/old" "$claude/skills/synced/bucket"
+      echo "a replaced plugin version goes unless the install list names it, and a stale clone with it"
+      pc="$claude/plugins/cache"
+      mkdir -p "$pc/m/p/replaced" "$pc/m/p/current" "$pc/m/p/installed" "$pc/m/removed/1" "$pc/temp_git_old" "$pc/temp_git_new"
+      touch -d '2 days ago' "$pc/m/p/replaced/.orphaned_at" "$pc/m/p/installed/.orphaned_at" "$pc/m/removed/1/.orphaned_at" "$pc/temp_git_old"
+      printf '{"plugins":{"p@m":[{"installPath":"%s"}]}}\n' "$pc/m/p/installed" > "$claude/plugins/installed_plugins.json"
+      ${prune}
+      expect "$(ls "$claude/skills/.trash")" "new" "the skill trash"
+      expect "$(ls "$claude/skills/synced")" "bucket" "the synced skills"
+      expect "$(cd "$pc" && find . -mindepth 1 -maxdepth 3 -type d | sort | tr '\n' ' ')" "./m ./m/p ./m/p/current ./m/p/installed ./temp_git_new " "the plugin cache"
+
+      echo "a version replaced under a running session stays until that session ends"
+      # A copy of bash as the session's claude; `; :` keeps it from exec'ing sleep.
+      cp ${pkgs.bash}/bin/bash "$TMPDIR/claude"
+      "$TMPDIR/claude" -c 'sleep 60; :' &
+      session=$!
+      sleep 2
+      mkdir -p "$pc/m/p/loaded" "$pc/m/p/older"
+      touch "$pc/m/p/loaded/.orphaned_at"
+      touch -d '2 days ago' "$pc/m/p/older/.orphaned_at"
+      ${prune}
+      expect "$(ls "$pc/m/p" | tr '\n' ' ')" "current installed loaded " "with the session running"
+      kill "$session"
+      wait "$session" || true
+      sleep 2
+      ${prune}
+      expect "$(ls "$pc/m/p" | tr '\n' ' ')" "current installed " "with the session gone"
       touch "$out"
     '';
 
