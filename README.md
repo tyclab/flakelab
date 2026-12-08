@@ -106,7 +106,9 @@ from Start. `installHerdrApp` separately keeps the WSLg frontend available.
 `flakelab herdr-windows --dry-run` reports drift; omit `--dry-run` to sync.
 Close the Windows window before updating or removing its executable. To remove the managed
 copy, turn `installHerdrWindowsApp` off and run `flakelab update`; user files,
-edited copies and layout choices stay.
+edited copies and layout choices stay. `flakelab.herdrPrograms` adds further
+agents to the start menu of both frontends, for example
+`herdrPrograms.aider = [ "aider" ];`.
 
 There is no `pip`: install Python tooling with `uv`. The system `python3` is
 there for scripts and carries PyYAML only.

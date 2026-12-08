@@ -1152,7 +1152,8 @@ in
         (self.nixosConfigurations.default.extendModules {
           modules = [ { flakelab.installHerdrApp = true; } ];
         }).config;
-      # The Windows app alone (no WSLg app) still gets flakelab's Claude and Codex starts.
+      # The Windows app alone (no WSLg app) still gets flakelab's Claude and Codex starts,
+      # beside an agent the overlay names; a same-named entry of the overlay loses.
       herdrWindowsOn =
         (self.nixosConfigurations.default.extendModules {
           modules = [
@@ -1161,6 +1162,25 @@ in
                 sessionsBackend = "herdr";
                 installHerdrCore = true;
                 installHerdrWindowsApp = true;
+                herdrPrograms = {
+                  other-agent = [
+                    "other-agent"
+                    "--flag"
+                  ];
+                  codex = [ "mine" ];
+                };
+              };
+            }
+          ];
+        }).config;
+      # Without Herdr as the session host the overlay's agents are the only entries.
+      herdrProgramsOnly =
+        (self.nixosConfigurations.default.extendModules {
+          modules = [
+            {
+              flakelab = {
+                installHerdrApp = true;
+                herdrPrograms.other-agent = [ "other-agent" ];
               };
             }
           ];
@@ -1283,6 +1303,12 @@ in
     assert !(vm.system.activationScripts ? flakelab-herdr-launcher);
     assert nixpkgs.lib.hasInfix ''"--here","claude"''
       herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
+    assert nixpkgs.lib.hasInfix ''"other-agent":["other-agent","--flag"]''
+      herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
+    assert nixpkgs.lib.hasInfix ''"codex":["flakelab","sessions","--here","codex"]''
+      herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
+    assert nixpkgs.lib.hasInfix "'{\"other-agent\":[\"other-agent\"]}'"
+      herdrProgramsOnly.home-manager.users.${herdrProgramsOnly.flakelab.username}.home.activation.herdrSettings.data;
     # WSL links /etc/localtime to /usr/share/zoneinfo/<Windows zone>, which NixOS
     # keeps under /etc/zoneinfo; a time.timeZone the overlay sets wins.
     assert wsl.time.timeZone == null;
