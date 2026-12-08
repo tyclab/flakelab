@@ -77,20 +77,24 @@ let
       ${sessionPython}/bin/python3 ${../../files/scripts}/lib/herdr_sessions.py --reconcile
   '';
   coreSettings = lib.optionalAttrs native { shell = [ "${recovery}" ]; };
-  programRuns = lib.optionalAttrs (native && (cfg.installHerdrApp || cfg.installHerdrWindowsApp)) {
-    claude = [
-      "flakelab"
-      "sessions"
-      "--here"
-      "claude"
-    ];
-    codex = [
-      "flakelab"
-      "sessions"
-      "--here"
-      "codex"
-    ];
-  };
+  # The overlay's own agents first, so flakelab's Claude and Codex starts win a same name.
+  programRuns = lib.optionalAttrs (cfg.installHerdrApp || cfg.installHerdrWindowsApp) (
+    cfg.herdrPrograms
+    // lib.optionalAttrs native {
+      claude = [
+        "flakelab"
+        "sessions"
+        "--here"
+        "claude"
+      ];
+      codex = [
+        "flakelab"
+        "sessions"
+        "--here"
+        "codex"
+      ];
+    }
+  );
   coreRecord = renderedRecord "herdr-core" "herdr-core/config.toml" (builtins.attrNames coreSettings);
   programsRecord = renderedRecord "herdr-programs" "herdr-app/programs.json run fields" (
     builtins.attrNames programRuns

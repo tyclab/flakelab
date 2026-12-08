@@ -251,6 +251,15 @@ in
       description = "Sync the flake-pinned Windows Herdr frontend in WSL mode on flakelab update. Needs installHerdrCore or installHerdrApp in the distro. Installs no Windows core or PATH entry; disabling removes recorded managed files and preserves user edits.";
     };
 
+    herdrPrograms = mkOption {
+      type = types.attrsOf (types.listOf types.str);
+      default = { };
+      example = {
+        aider = [ "aider" ];
+      };
+      description = "Further agents for the Herdr app's start menu: a program name and the command that starts it, written as that program's `run` field in the app's programs.json and mirrored to the Windows app by installHerdrWindowsApp. Takes effect with installHerdrApp or installHerdrWindowsApp. Under sessionsBackend = herdr flakelab's own `claude` and `codex` entries win over a same name here. A name removed here loses the field again; every other field of programs.json stays the user's.";
+    };
+
     # The tiering is the whole point, and it is easy to get backwards:
     #   hard_deny  cannot be cleared by anything, including a direct operator
     #              instruction. Reserve it for boundaries that are never legitimate.
