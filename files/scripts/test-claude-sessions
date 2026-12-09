@@ -267,13 +267,11 @@ print -r -- "--open: one Windows Terminal tab per session"
 export WT_LOG="${BASE}/wt.log"
 wt_rows() {
   python3 - "$WT_LOG" <<'PYTHON'
-import ast
+import json
 import sys
 from pathlib import Path
 for line in Path(sys.argv[1]).read_text().splitlines():
-    body = ast.parse(bytes.fromhex(line.rsplit(" ", 1)[1]).decode()).body
-    cwd = ast.literal_eval(body[1].value.args[0])
-    argv = ast.literal_eval(body[2].value.args[1])
+    cwd, *argv = json.loads(bytes.fromhex(line.rsplit(" ", 1)[1]))
     print("--cd", cwd, "--", *argv)
 PYTHON
 }
@@ -283,7 +281,7 @@ export WSL_DISTRO_NAME=flakelab
 FAKE_PGREP_NONE=1 run --open
 check "--open exits 0" "${RC}" "0"
 check "--open calls wt.exe once per session" "$(wc -l < "${WT_LOG}")" "3"
-contains "--open uses the current window, the directory as tab title, and the distro with a login PATH" "$(head -1 "$WT_LOG")" "-w 0 new-tab --title work dir wsl.exe -d flakelab --shell-type login -- python3 -c"
+contains "--open uses the current window, the directory as tab title, and the distro with a login PATH" "$(head -1 "$WT_LOG")" "-w 0 new-tab --title work dir wsl.exe -d flakelab --shell-type login -- python3 ${SCRIPT_DIR}/lib/open_tab.py "
 contains "--open carries the directory and native ID" "$(wt_rows)" "--cd ${WORK} -- claude --resume ${SID_A}"
 contains "--open runs the Codex tab with its native ID" "$(wt_rows)" "-- codex resume ${SID_X}"
 contains "--open reports the count" "${ERR}" "opened 3 tab(s)"
