@@ -263,6 +263,10 @@ let
     CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY = "1";
     DISABLE_FEEDBACK_COMMAND = "1";
     DISABLE_ERROR_REPORTING = "1";
+    # A login that changes under a running session, as tycswap does it, must not
+    # stop it: Claude Code 2.1.339 and later then sends nothing until its
+    # account dialog is answered.
+    CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG = "1";
   }
   // lib.optionalAttrs (isWsl && marketplaceOf "mcp-playwright" != null) {
     PLAYWRIGHT_MCP_EXECUTABLE_PATH = windowsChromePath;
