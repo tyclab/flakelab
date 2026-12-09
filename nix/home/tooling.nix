@@ -30,7 +30,7 @@ in
   home.activation.pinNpm = lib.hm.dag.entryAfter [ "writeBoundary" "flakelabWarnReset" ] ''
     export PATH="${
       lib.makeBinPath [
-        pkgs.nodejs_24
+        pkgs.nodejs_26
         pkgs.coreutils
       ]
     }:$PATH"

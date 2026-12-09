@@ -575,7 +575,7 @@ rec {
         pkgs.openssh
         pkgs.glab
         pkgs.jq
-        pkgs.nodejs_24
+        pkgs.nodejs_26
         pkgs.coreutils
         pkgs.gnugrep
         pkgs.gnused
