@@ -401,11 +401,18 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
                 break
         key = f"{found['tool']}:{found['session']}" if found["session"] else None
         ident = graph.by_session.get(key) if key else None
+        spawner = None
         if not ident and host and host.get("terminal") in graph.by_terminal:
-            ident = graph.by_terminal[host["terminal"]]
+            other = graph.nodes[graph.by_terminal[host["terminal"]]]
+            if found["session"] and other.get("session") not in (None, found["session"]):
+                # An agent the terminal's own agent ran (`claude -p`, `codex exec`): its own node, under it.
+                spawner = host["terminal"]
+            else:
+                ident = other["id"]
         if ident:
             node = graph.nodes[ident]
-            node.update(pid=node.get("pid") or found["pid"], start=found["start"])
+            if not node.get("pid"):  # The first process found is the conversation's own.
+                node.update(pid=found["pid"], start=found["start"])
             for field in ("session", "cwd"):
                 node[field] = node.get(field) or found[field]
             if node.get("status") in (None, "saved") and found["status"]:
@@ -417,7 +424,8 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
                    "session": found["session"], "name": found["name"] or f"{found['tool']} {found['pid']}",
                    "status": found["status"] or "unknown", "running": True,
                    "host": host or {"kind": "terminal"}, "pid": found["pid"], "start": found["start"],
-                   "cwd": found["cwd"], "started": started(found["start"]), "caller": tmux_caller})
+                   "cwd": found["cwd"], "started": started(found["start"]), "caller": tmux_caller,
+                   "parent_terminal": spawner})
     # Edges: who started which (one starter per session), then who sent to whom.
     started_by = {}
     for ident, node in list(graph.nodes.items()):
