@@ -60,7 +60,7 @@ in
       gitleaks
       go
       gopls
-      nodejs_24
+      nodejs_26
       typescript-language-server
       typescript
       pyright

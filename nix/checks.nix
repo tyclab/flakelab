@@ -144,7 +144,7 @@ in
       {
         rc = sys.home-manager.users.${sys.flakelab.username}.home.file.".nodeenvrc".text;
         passAsFile = [ "rc" ];
-        nativeBuildInputs = [ pkgs.nodejs_24 ];
+        nativeBuildInputs = [ pkgs.nodejs_26 ];
       }
       ''
         export HOME="$TMPDIR/home"

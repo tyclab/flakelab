@@ -67,7 +67,7 @@ let
     export PATH=${
       lib.makeBinPath [
         pkgs.python3
-        pkgs.nodejs_24
+        pkgs.nodejs_26
         pkgs.openssh
         pkgs.zsh
       ]
@@ -122,7 +122,7 @@ let
     done
     export PLAYWRIGHT_BROWSERS_PATH=${headlessShell}
     export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-    exec ${pkgs.nodejs_24}/bin/node ${playwrightMcpCli} --config ${headlessConfig} "$@"
+    exec ${pkgs.nodejs_26}/bin/node ${playwrightMcpCli} --config ${headlessConfig} "$@"
   '';
 in
 # The only check of names and ports: mcp.py reads the file these guard.
