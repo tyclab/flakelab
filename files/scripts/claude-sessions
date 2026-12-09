@@ -2,6 +2,10 @@
 
 set -uo pipefail
 
+# The session map reads every host (Herdr's save and core, tmux, /proc) and writes nothing.
+if [[ "${1:-}" == --map ]]; then
+  exec python3 "${0:A:h}/lib/session_map.py" "${@:2}"
+fi
 if [[ "${FLAKELAB_SESSIONS_BACKEND:-tmux}" == herdr ]]; then
   exec python3 "${0:A:h}/lib/herdr_sessions.py" --dispatch "$@"
 fi
@@ -61,6 +65,9 @@ fi
 #                                      changed in the last <hours> (default 24),
 #                                      newest first: the window closed by mistake
 #   claude-sessions --json             the live sessions as a JSON array
+#   claude-sessions --map [--json]     every running agent session, in Herdr, tmux
+#                                      or neither, and who started or messaged
+#                                      which (lib/session_map.py; reads only)
 #
 # --resume lines are one per terminal. A directory this box lacks gets no `cd`:
 # `claude --resume <id>` works from anywhere, and a failing `cd` would stop the line.
@@ -196,7 +203,10 @@ Usage: flakelab sessions [--start <tool> [dir] [--detach] [-- args...]]
                     file per boot, only when the set changed, never empty
   --recent [hours]  sessions not running whose transcript changed in the
                     last <hours> (default 24), with the command to resume each
-  --json            the live sessions as a JSON array
+  --json            the live sessions as a JSON array; a window --start made
+                    names its caller, the agent session that started it
+  --map [--json]    every running Claude, Codex and agy session and who
+                    started or messaged which, as JSON (reads only)
 
 The table's STATE (for a lane, and for sessions on Codex's shared server):
 idle, working, approval, question, unloaded, error; - not asked, ? no answer.
@@ -320,17 +330,30 @@ typeset -A PANE_WINDOW=()
 # window option @flakelab_session). Kept apart from PANE_WINDOW, whose readers
 # take the window name as their last field.
 typeset -A WINDOW_SESSION=()
+# window id -> the agent session that ran the --start which made it (@flakelab_caller, JSON).
+typeset -A WINDOW_CALLER=()
 load_panes() {
-  local line pid sess wid wname wsid
+  local line pid sess wid wname wsid wcaller
   PANE_WINDOW=()
   WINDOW_SESSION=()
+  WINDOW_CALLER=()
   have_tmux || return 0
-  while IFS="$US" read -r pid sess wid wname wsid; do
+  while IFS="$US" read -r pid sess wid wname wsid wcaller; do
     [[ "$sess" == "$TMUX_SESSION" ]] || continue
     PANE_WINDOW[$pid]="${wid}${US}${wname}"
     [[ -n "$wsid" ]] && WINDOW_SESSION[$wid]="$wsid"
-  done < <(tmux list-panes -a -F "#{pane_pid}${US}#{session_name}${US}#{window_id}${US}#{window_name}${US}#{@flakelab_session}" 2>/dev/null)
+    [[ -n "$wcaller" ]] && WINDOW_CALLER[$wid]="$wcaller"
+  done < <(tmux list-panes -a -F "#{pane_pid}${US}#{session_name}${US}#{window_id}${US}#{window_name}${US}#{@flakelab_session}${US}#{@flakelab_caller}" 2>/dev/null)
   return 0
+}
+
+# Who ran this --start (lib/session_map.py caller: the agent session among its ancestors), on
+# the new window for --json and the session map. A person's own shell has none; no mark then.
+mark_caller() {
+  local value
+  value="$(python3 "${SCRIPT_DIR}/lib/session_map.py" caller 2>/dev/null)" || return 0
+  [[ -n "$value" && "$value" != null ]] || return 0
+  tmux set-option -w -t "$1" @flakelab_caller "$value" >/dev/null 2>&1 || true
 }
 
 # The parent pid from /proc/<pid>/stat: field 4, after the ")" that closes the
@@ -697,11 +720,13 @@ print_json() {
     jq -n --arg tool "$tool" --argjson pid "$p" --argjson age "$age" --arg session "$sid" --arg cwd "$cwd" \
       --arg group "$group" --arg profile "$profile" --arg distro "${WSL_DISTRO_NAME:-}" --arg tmux "$TMUX_SESSION" --arg wid "$wid" --arg wname "$wname" \
       --arg state "${STATE_OF[${sid:-none}]:-}" --arg model "${MODEL_OF[${sid:-none}]:-}" --arg effort "${EFFORT_OF[${sid:-none}]:-}" \
+      --arg caller "${WINDOW_CALLER[${wid:-none}]:-}" \
       '{tool: $tool, pid: $pid, age_seconds: $age, session: (if $session == "" then null else $session end), cwd: $cwd,
         state: (if $state == "" or $state == "?" then null else $state end),
         model: (if $model == "" then null else $model end), effort: (if $effort == "" then null else $effort end),
         group: (if $group == "" then null else $group end), profile: (if $profile == "" then null else $profile end),
         host: (if $wid == "" then null else {session: $tmux, window: $wname, id: $wid} end),
+        caller: (if $caller == "" then null else ($caller | fromjson? // null) end),
         distro: (if $distro == "" then null else $distro end)}'
   done | jq -s .
 }
@@ -1164,6 +1189,7 @@ start_claude_lane() {
     [[ "$(tmux show-options -w -v -t "$wid" @flakelab_session 2>/dev/null)" != "claude:${sid}" ]]; then
     print -ru2 -- "Error: window ${wid} started session ${sid}, but tmux could not record its id"; return 1
   fi
+  mark_caller "$wid"
   jq -nc --arg window "$wid" --arg session "$sid" '{window:$window,session:$session}'
   $START_DETACH || [[ ! -t 0 || ! -t 1 ]] || attach_window "$wid"
 }
@@ -1218,6 +1244,7 @@ start_lane() {
     print -ru2 -- "Error: window ${name} (${wid}) could not be marked with its session, so the table and --close will not know it; the session runs: codex resume ${sid}"
     return 1
   fi
+  mark_caller "$wid"
   sleep "$LANE_SETTLE"
   alive=( "${(@f)$(tmux list-windows -t "$TMUX_SESSION" -F '#{window_id}' 2>/dev/null)}" )
   (( ${alive[(Ie)$wid]} )) || {
@@ -1574,6 +1601,7 @@ start_session() {
   name="$(window_name "$START_TOOL" "$dir")"
   cmd="$(tool_command "$START_TOOL" "${START_ARGS[@]}")"
   wid="$(new_window "$name" "$dir" "$cmd")" || { print -ru2 -- "Error: tmux could not start the window"; return 1 }
+  mark_caller "$wid"
   print -ru2 -- "started ${START_TOOL} in ${dir} as ${TMUX_SESSION}:${name} (${wid})"
   if $START_DETACH || [[ ! -t 0 || ! -t 1 ]]; then
     print -ru2 -- "attach with: flakelab sessions --attach ${name}"

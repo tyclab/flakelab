@@ -20,6 +20,7 @@ import codex_threads as codex
 import herdr_launch_hold as admission
 import herdr_recovery as recovery
 from herdr_core import Core, Refusal, RpcError
+import session_map
 
 LIB = Path(__file__).resolve().parent
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -312,7 +313,9 @@ def create(args, store, here=False):
                "cwd": cwd, "name": args.name or args.tool + "-" + key[:8],
                "parent": parent["session"] if parent else None, "parent_key": parent["key"] if parent else None,
                "core": core.id, "socket": core.socket, "terminal": None, "open": True,
-               "phase": "creating", "created": time.time()}
+               "phase": "creating", "created": time.time(),
+               # Who ran --start, also outside Herdr: the session map draws the lane under it.
+               "caller": session_map.caller()}
         row["core_name"] = row["name"] if re.fullmatch(r"[a-z0-9_.-]{1,32}", row["name"]) else args.tool + "-" + key[:8]
         if getattr(args, "extra", None):
             row["initial_args"] = list(args.extra)
@@ -644,7 +647,7 @@ def inspect(row, core, store=None):
     import herdr_helpers
     helpers = herdr_helpers.inventory(row)
     return {"session": row["session"], "tool": row["tool"], "name": row["name"], "parent": row["parent"],
-            "terminal": row["terminal"], "herdr": info, "in_process_helpers": helpers,
+            "caller": row.get("caller"), "terminal": row["terminal"], "herdr": info, "in_process_helpers": helpers,
             **({"held_workers": held} if held else {}),
             **result, **({"notice": notice} if notice else {})}
 
@@ -675,6 +678,20 @@ def message(row, core, text, steer=False):
         return server.call("turn/start", params)
     finally:
         server.close()
+
+
+def sent(store, key, steer=False, sender=...):
+    """Count a delivered message per sender, for the session map; allows the wake as before."""
+    sender = session_map.caller() if sender is ... else sender
+    with store.edit() as rows:
+        row = rows[key]
+        row["wake_allowed"] = True
+        if sender:
+            entry = row.setdefault("messages", {}).setdefault(session_map.caller_key(sender), {
+                field: sender.get(field) for field in ("tool", "session", "pid", "start")})
+            entry["count"] = entry.get("count", 0) + 1
+            entry["steer"] = entry.get("steer", 0) + int(steer)
+            entry["last"] = round(time.time())
 
 
 def compact(row, core):
@@ -810,7 +827,7 @@ def snapshot(store, open_views=False):
         if not row["open"]:
             continue
         if not row.get("terminal"):
-            result.append({"session": row["session"], "tool": row["tool"], "name": row["name"],
+            result.append({"session": row["session"], "tool": row["tool"], "name": row["name"], "caller": row.get("caller"),
                            **({"state": "held", **hold_summary(row)} if row.get("restore_hold") else {
                                "state": "saved", "notice": "Saved conversation awaits a recovery terminal"})})
             continue
@@ -875,7 +892,10 @@ These work here too; where no Herdr record is meant, the tmux host answers:
                         the saved or running tmux sessions
   --close [--force] [--archive] <window|session-id>...
                         a lane started in tmux; a Herdr conversation takes
-                        exact targets only, without --force or --archive"""
+                        exact targets only, without --force or --archive
+  --map [--json]        every running Claude, Codex and agy session, Herdr's
+                        and tmux's or not, and who started or messaged which,
+                        as JSON for the Session Map mod; reads only"""
 
 
 def dispatch(argv):
@@ -1050,7 +1070,7 @@ def main(argv=None):
                 if not text.strip():
                     raise Refusal("A message needs --prompt or --prompt-file")
                 result = message(row, core, text, bool(args.steer))
-                store.update(row["key"], wake_allowed=True)
+                sent(store, row["key"], bool(args.steer))
             elif args.compact:
                 result = compact(row, core)
             elif args.close:

@@ -1309,6 +1309,16 @@ in
       herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
     assert nixpkgs.lib.hasInfix "'{\"other-agent\":[\"other-agent\"]}'"
       herdrProgramsOnly.home-manager.users.${herdrProgramsOnly.flakelab.username}.home.activation.herdrSettings.data;
+    # Herdr as the session host with an app: the Session Map mod is a store link, which the
+    # Windows app's mirror carries; without Herdr as the host there is no map.
+    assert
+      herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.xdg.configFile
+        ? "herdr-app/mods/session-map";
+    assert
+      !(
+        herdrProgramsOnly.home-manager.users.${herdrProgramsOnly.flakelab.username}.xdg.configFile
+          ? "herdr-app/mods/session-map"
+      );
     # WSL links /etc/localtime to /usr/share/zoneinfo/<Windows zone>, which NixOS
     # keeps under /etc/zoneinfo; a time.timeZone the overlay sets wins.
     assert wsl.time.timeZone == null;

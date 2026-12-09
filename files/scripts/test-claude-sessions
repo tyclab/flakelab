@@ -7,7 +7,7 @@ export FLAKELAB_SESSIONS_BACKEND=tmux
 
 # The terminal cases need prompts, and this suite may itself run in an agent's
 # shell, where lib/prompt.zsh's prompt_tty says no to any terminal.
-unset CLAUDECODE CODEX_THREAD_ID ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
+unset CLAUDECODE CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID HC_TERMINAL_ID ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
 unset CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR
 unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR
 unset -m 'ANTHROPIC_*' 'CLAUDE_CODE_USE_*' 'AWS_*' 'GOOGLE_*' 'GCLOUD_*' 'CLOUDSDK_*' 'AZURE_*' 'FOUNDRY_*' 'VERTEX_*'
@@ -144,6 +144,7 @@ case "$1" in
     fi
     exit 0 ;;
   set-option)
+    [[ "$2 $3 $5" == "-w -t @flakelab_caller" && $# == 6 ]] && { print -r -- "$4${US}$6" >> "${TMUX_CALLERS:-/dev/null}"; exit 0 }
     [[ "$2 $3 $5" == "-w -t @flakelab_session" && $# == 6 ]] || exit 1
     awk -F"$US" -v w="$4" '$1 == w {found=1} END {exit !found}' "${TMUX_CREATED}" || exit 1
     print -r -- "$4${US}$6" >> "${TMUX_OPEN_MARKS}" ;;
@@ -162,7 +163,8 @@ export TMUX_LOG="${BASE}/tmux.log"
 export TMUX_PANES="${BASE}/panes"
 {
   print -r -- "20${US}agents${US}@2${US}claude-work_dir"
-  print -r -- "50${US}agents${US}@5${US}codex-codex_proj"
+  # Window @5 was made by a --start that a Claude session ran: its caller mark.
+  print -r -- "50${US}agents${US}@5${US}codex-codex_proj${US}${US}{\"tool\": \"claude\", \"session\": \"${SID_A}\", \"pid\": 100}"
   print -r -- "70${US}other${US}@7${US}elsewhere"
 } > "${TMUX_PANES}"
 with_tmux() { PATH="${TMUXBIN}:${PATH}" "$@" }
@@ -223,6 +225,8 @@ check "--json null session for the starting process" "$(print -r -- "$OUT" | jq 
 check "--json null host without tmux" "$(print -r -- "$OUT" | jq -r '.[] | select(.pid == 200) | .host')" "null"
 run_tmux --json
 check "--json host with tmux names session, window and id" "$(print -r -- "$OUT" | jq -c '.[] | select(.pid == 500) | .host')" '{"session":"agents","window":"codex-codex_proj","id":"@5"}'
+check "--json names the caller its window records" "$(print -r -- "$OUT" | jq -c '.[] | select(.pid == 500) | .caller')" "{\"tool\":\"claude\",\"session\":\"${SID_A}\",\"pid\":100}"
+check "--json caller is null for a window without one" "$(print -r -- "$OUT" | jq -c '.[] | select(.pid == 200) | .caller')" "null"
 
 # ---------------------------------------------------------------------------
 print -r -- ""
@@ -912,7 +916,7 @@ case "$1" in
     if [[ -n "${CLAUDE_PANES:-}" && "$*" == "list-panes -a -F #{session_name}${US}#{@flakelab_session}${US}#{window_panes}${US}#{pane_id}${US}#{pane_pid}${US}#{pane_in_mode}${US}#{pane_dead}${US}#{pane_start_command}" ]]; then
       cat "$CLAUDE_PANES"; exit 0
     fi
-    [[ "$*" == "list-panes -a -F #{pane_pid}${US}#{session_name}${US}#{window_id}${US}#{window_name}${US}#{@flakelab_session}" ]] || unknown "$@"
+    [[ "$*" == "list-panes -a -F #{pane_pid}${US}#{session_name}${US}#{window_id}${US}#{window_name}${US}#{@flakelab_session}${US}#{@flakelab_caller}" ]] || unknown "$@"
     [[ -r "${TMUX_PANES:-}" ]] && cat "${TMUX_PANES}"; exit 0 ;;
   list-windows)
     n=$(( $(cat "${TMUX_LIST_COUNT}" 2>/dev/null || print 0) + 1 ))
@@ -953,6 +957,7 @@ case "$1" in
     [[ " $* " == *" -P -F #{window_id} "* ]] || unknown "$@"
     print -r -- "@10"; exit 0 ;;
   set-option)
+    [[ "$2 $3 $5" == "-w -t @flakelab_caller" && $# == 6 ]] && { print -r -- "$4${US}$6" >> "${TMUX_CALLERS:-/dev/null}"; exit 0 }
     [[ "$2 $3 $5" == "-w -t @flakelab_session" && $# == 6 ]] || unknown "$@"
     [[ -n "${FAKE_TMUX_NO_MARK:-}" ]] && exit 1
     print -r -- "$4${US}$6" >> "${TMUX_MARKS}"; exit 0 ;;
@@ -1073,6 +1078,12 @@ check "the helper has started the session before the window is created, and the 
 check "the mark is read back" "$(grep -c '^show-options -w -v -t @10 @flakelab_session$' "${TMUX_LOG}")" "1"
 contains "the report names model, effort, window and session" "${ERR}" "started codex gpt-6.1-sol xhigh in ${WORK} as agents:lane-a (@10), session ${SID_L}"
 contains "and how to close it" "${ERR}" "flakelab sessions --close lane-a"
+excludes "a start from a person's own shell records no caller" "$(<"${TMUX_LOG}")" "@flakelab_caller"
+
+fresh
+CLAUDE_CODE_SESSION_ID="${SID_A}" run_lane --start codex "${WORK}" --name lane-c --prompt "x" --detach
+contains "a start from a Claude session records that session as the window's caller" "$(<"${TMUX_LOG}")" "set-option -w -t @10 @flakelab_caller {\"tool\": \"claude\", \"session\": \"${SID_A}\""
+check "after the session mark" "$(( $(grep -n -m1 '@flakelab_session' "${TMUX_LOG}" | cut -d: -f1) < $(grep -n -m1 '@flakelab_caller' "${TMUX_LOG}" | cut -d: -f1) ))" "1"
 
 fresh
 CLAUDE_CONFIG_DIR="${BASE}/custom profile" run_lane --start claude "${WORK}" --prompt-file "${BASE}/prompt.txt" --model opus --effort medium --detach

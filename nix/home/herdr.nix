@@ -10,6 +10,7 @@ let
   cfg = osConfig.flakelab;
   installed = cfg.installHerdrCore || cfg.installHerdrApp;
   native = cfg.sessionsBackend == "herdr";
+  app = cfg.installHerdrApp || cfg.installHerdrWindowsApp;
   inherit (flakelab) flakelabWarn renderedRecord neverRestartedByActivation;
   sessionPython = pkgs.python3.withPackages (ps: [ ps.pyte ]);
   identity = [
@@ -78,7 +79,7 @@ let
   '';
   coreSettings = lib.optionalAttrs native { shell = [ "${recovery}" ]; };
   # The overlay's own agents first, so flakelab's Claude and Codex starts win a same name.
-  programRuns = lib.optionalAttrs (cfg.installHerdrApp || cfg.installHerdrWindowsApp) (
+  programRuns = lib.optionalAttrs app (
     cfg.herdrPrograms
     // lib.optionalAttrs native {
       claude = [
@@ -117,12 +118,18 @@ in
 
   # Dash-prefix drop-ins also apply to upstream's randomly named transient units.
   # UnsetEnvironment runs after its EnvironmentFile, including first-client starts.
-  xdg.configFile = lib.optionalAttrs installed {
-    "systemd/user/hc-serve-.service.d/10-flakelab-environment.conf".text = ''
-      [Service]
-      UnsetEnvironment=${lib.concatStringsSep " " identity}
-    '';
-  };
+  xdg.configFile =
+    lib.optionalAttrs installed {
+      "systemd/user/hc-serve-.service.d/10-flakelab-environment.conf".text = ''
+        [Service]
+        UnsetEnvironment=${lib.concatStringsSep " " identity}
+      '';
+    }
+    # The Session Map mod reads `flakelab sessions --map --json`: every agent session and who
+    # started which. A store link, so the Windows app's mirror (nix-herdr-windows) carries it.
+    // lib.optionalAttrs (native && app) {
+      "herdr-app/mods/session-map".source = ../../files/herdr-app/mods/session-map;
+    };
 
   systemd.user.services = lib.optionalAttrs native {
     flakelab-herdr-start = lib.recursiveUpdate neverRestartedByActivation {

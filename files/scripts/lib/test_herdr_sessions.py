@@ -521,6 +521,33 @@ class Sessions(unittest.TestCase):
         self.assertEqual(again, ["claude", "--resume", row["session"], "--model", "claude-fable-5-2", "--effort", "xhigh"],
                          "a recovery resumes as tmux does: without them")
 
+    def test_start_from_a_session_outside_herdr_saves_it_as_the_caller_and_lists_it(self):
+        # A Windows Terminal lead is no Herdr record: no parent, but the map still knows who started the lane.
+        lead = {"tool": "claude", "session": "0b0e5d1a-2c3d-4e5f-8a9b-0c1d2e3f4a5b", "pid": 4242, "start": 99,
+                "terminal": None}
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs, "parent_record", return_value=None), \
+                patch.object(hs.session_map, "caller", return_value=lead), \
+                patch.object(hs, "Store", return_value=self.store), patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(hs.main(["--dispatch", "--start", "claude", str(self.base), "--prompt", "brief"]), 0)
+        row = self.store.find(json.loads(out.getvalue())["key"])
+        self.assertEqual((row["parent"], row["caller"]), (None, lead))
+        self.core.info = {**self.core.others[row["terminal"]], "address": row["terminal"], "pid": os.getpid()}
+        with patch.object(herdr_claude, "current", return_value={"session": row["session"]}), \
+                patch.object(herdr_claude, "observe", return_value={"state": "idle"}, create=True):
+            listed = hs.inspect(row, self.core)
+        self.assertEqual(listed["caller"], lead)
+
+    def test_send_and_steer_are_counted_per_sender_for_the_map(self):
+        lead = {"tool": "claude", "session": "0b0e5d1a-2c3d-4e5f-8a9b-0c1d2e3f4a5b", "pid": 4242, "start": 99}
+        hs.sent(self.store, self.row["key"], sender=lead)
+        hs.sent(self.store, self.row["key"], steer=True, sender=lead)
+        hs.sent(self.store, self.row["key"], sender=None)  # a person's own shell: allowed, not counted
+        saved = self.store.find(self.row["key"])
+        self.assertTrue(saved["wake_allowed"])
+        entry = saved["messages"]["claude:0b0e5d1a-2c3d-4e5f-8a9b-0c1d2e3f4a5b"]
+        self.assertEqual((entry["count"], entry["steer"], entry["session"], entry["pid"]), (2, 1, lead["session"], 4242))
+        self.assertEqual(len(saved["messages"]), 1)
+
     def test_start_refuses_arguments_after_double_dash_beside_a_lane_flag_as_tmux_does(self):
         for flag in (["--prompt", "the brief"], ["--model", "m"], ["--name", "n"], ["--trust"]):
             with self.subTest(flag=flag), patch.object(hs, "Core", return_value=self.core) as core, \
