@@ -1,4 +1,4 @@
-# Small tool convergences: the npm pin and the Bitwarden CLI endpoint.
+# Small tool convergences: the npm pin, the Bitwarden CLI endpoint and agy's question server.
 # An activation entry added here must also be named in health.nix's
 # flakelabHealthCheck entryAfter list, or that check stops running last.
 {
@@ -21,6 +21,8 @@ let
   npmVersion = "12.2.3";
 
   inherit (cfg) bitwardenServer;
+
+  questionServer = (import ../mcp-clients.nix { inherit pkgs cfg; }).servers.flakelab-questions;
 in
 {
   # The pinned npm lands in ~/.npm-global, whose bin dir .zshenv prepends so it beats
@@ -49,6 +51,22 @@ in
     [nodeenv]
     node = system
   '';
+
+  # agy installs itself and keeps hand-added servers, with their tokens, in its own
+  # ~/.gemini/config/mcp_config.json; a plugin in its global plugins folder adds ours
+  # beside them, named `<plugin>_<server>`: flakelab_questions. agy stops a tool call
+  # after 180 s unless timeoutSeconds says otherwise.
+  home.file.".gemini/config/plugins/flakelab/plugin.json" = lib.mkIf cfg.questions.enable {
+    text = builtins.toJSON { name = "flakelab"; };
+  };
+  home.file.".gemini/config/plugins/flakelab/mcp_config.json" = lib.mkIf cfg.questions.enable {
+    text = builtins.toJSON {
+      mcpServers.questions = questionServer // {
+        env.FLAKELAB_QUESTIONS_AGENT = "agy";
+        timeoutSeconds = 1560;
+      };
+    };
+  };
 
   # `bw config server` drops the stored session when the endpoint changes, so only
   # write when the CLI actually points elsewhere. Null skips the activation entirely.

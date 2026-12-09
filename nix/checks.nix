@@ -350,6 +350,9 @@ in
         toml2json ${codexSettings} | jq -e '.mcp_servers.fixture | (.command | endswith("/bin/flakelab-mcp")) and .args == ["connect", "fixture"]'
         jq -e '.mcpServers."flakelab-questions" | .env.FLAKELAB_QUESTIONS_AGENT == "claude" and .timeout == 1560000' "$fixtureHome/.claude.json"
         toml2json ${codexSettings} | jq -e '.mcp_servers."flakelab-questions" | .env.FLAKELAB_QUESTIONS_AGENT == "codex" and .tool_timeout_sec == 1560'
+        jq -e '.mcpServers.questions | .env.FLAKELAB_QUESTIONS_AGENT == "agy" and .timeoutSeconds == 1560 and (.command | endswith("/bin/flakelab-questions"))' ${
+          hm.home.file.".gemini/config/plugins/flakelab/mcp_config.json".source
+        }
         config="$(grep -o '/nix/store/[^ ]*-flakelab-mcp.json' "$(jq -r .mcpServers.fixture.command "$fixtureHome/.claude.json")")"
         jq -e '.gateway == "operator@devbox" and .servers.fixture.callbackPort == 18871' "$config"
         jq -e '.nativeServers["native-fixture"] | .tokenEnv == "FIXTURE_KEY" and .clientsAgree and .claudeEnabled and .codexEnabled' "$config"
