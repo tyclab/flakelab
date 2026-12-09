@@ -46,6 +46,13 @@ rules and the measured behaviour the code does not show.
   without an error; a turn runs on after its client disconnects; a command it
   started outlives `turn/interrupt` until `thread/backgroundTerminals/clean`;
   at effort `ultra` a session starts helper conversations that stay loaded.
+- `--start` saves who ran it (`lib/session_map.py` `caller()`: the nearest
+  Claude Code, Codex or agy ancestor and the id its shell variable names) in the
+  Herdr record's `caller` or the tmux window option `@flakelab_caller`;
+  `--send`/`--steer` count per sender in the record's `messages`. `--map`
+  reads the save without its lock and never calls `snapshot()`, which closes
+  exited records. The Session Map mod (`files/herdr-app/mods/session-map`)
+  polls it.
 - Suites: `test-claude-sessions`, and `test-codex-threads` against recorded
   answers (`FLAKELAB_CODEX_LIVE=1` runs the live checks after a Codex update).
 

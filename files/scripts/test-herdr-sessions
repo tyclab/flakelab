@@ -1,6 +1,7 @@
 #!/usr/bin/env zsh
 set -uo pipefail
 python3 "${0:A:h}/lib/test_herdr_sessions.py" "$@" || exit $?
+python3 "${0:A:h}/lib/test_session_map.py" "$@" || exit $?
 
 python3 "${0:A:h}/lib/test-herdr-claude.py" "$@" || exit $?
 python3 "${0:A:h}/lib/test-claude-selection.py" "$@" || exit $?

@@ -1,0 +1,24 @@
+{
+  "place": "none",
+  "title": "Session Map",
+  "overlay": {
+    "kind": "window",
+    "key": "session-map",
+    "width": 0.85,
+    "height": 0.85
+  },
+  "palette": [
+    {
+      "title": "Session map",
+      "command": "mod.open",
+      "args": { "name": "session-map" },
+      "words": "agents sessions lanes leads who started tree graph claude codex agy"
+    },
+    {
+      "title": "Session map in a tab",
+      "command": "tab.new",
+      "args": { "name": "Session map", "mod": "session-map" },
+      "words": "agents sessions lanes leads who started tree graph claude codex agy"
+    }
+  ]
+}
