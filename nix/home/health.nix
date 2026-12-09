@@ -64,7 +64,7 @@ in
             pkgs.jq
             pkgs.coreutils
             pkgs.openssh
-            pkgs.nodejs_26
+            (import ../node.nix pkgs)
           ]
         }:$PATH"
 

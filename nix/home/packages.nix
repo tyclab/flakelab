@@ -60,7 +60,7 @@ in
       gitleaks
       go
       gopls
-      nodejs_26
+      (import ../node.nix pkgs)
       typescript-language-server
       typescript
       pyright
