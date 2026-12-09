@@ -39,10 +39,13 @@ class FakeTransport:
         self.fail_delivered = False
         self.down = False
         self.reject_create = False
+        self.inbox_answers, self.questions = {}, {}  # question text -> its inbox answer; record id -> question
 
     def post(self, body, timeout=10):
         self.calls.append(body)
         self.timeouts.append(timeout)
+        if body["op"] == "create":
+            self.questions[body["id"]] = body["question"]
         if self.down:
             raise ConnectionError("down")
         if body["op"] == "create" and self.reject_create:
@@ -57,6 +60,8 @@ class FakeTransport:
                 raise ConnectionError("down")
             return self.answer_reply
         if body["op"] in {"create", "poll"}:
+            if self.questions[body["id"]] in self.inbox_answers:
+                return {"status": "answered", "answer": self.inbox_answers[self.questions[body["id"]]]}
             return {"status": "answered", "answer": "Use the blue one"} if self.answer.is_set() else {"status": "pending"}
         if body["op"] == "delivered" and self.fail_delivered:
             raise ConnectionError("down")
@@ -722,6 +727,98 @@ class QuestionTests(unittest.TestCase):
         [line] = [m for m in lines(self.output) if "result" in m and "method" not in m]
         self.assertTrue(line["result"]["isError"])
         self.assertIn("expired", line["result"]["content"][0]["text"])
+
+    DECISIONS = {"questions": [{"question": "Which colour?", "options": ["Red", "Blue"]},
+                               {"question": "Which size?", "context": "Shelf width.", "options": ["Small", "Large"]}]}
+
+    def wait_for_dialogs(self, count):
+        for _ in range(400):
+            if len(dialog_requests(self.output)) >= count:
+                return dialog_requests(self.output)
+            time.sleep(0.005)
+        self.fail(f"only {len(dialog_requests(self.output))} dialogs")
+
+    def test_several_decisions_are_separate_records_with_dialogs_in_turn(self):
+        self.init()
+        self.server.dialog_lock.acquire()              # another call's dialog is open
+        entered, go, post = threading.Event(), threading.Event(), self.transport.post
+
+        def slow_first_create(body, timeout=10):
+            if body["op"] == "create" and body["question"].startswith("[1/2]"):
+                entered.set(); go.wait(1)
+            return post(body, timeout)
+
+        self.transport.post = slow_first_create
+        thread = self.start(arguments=self.DECISIONS)
+        self.assertTrue(entered.wait(1))
+        self.server.dialog_lock.release()              # free while the first decision cannot take it yet
+        time.sleep(0.02)
+        self.assertEqual(dialog_requests(self.output), [])   # the second waits for the first
+        go.set()
+        [first] = self.wait_for_dialogs(1)
+        self.assertEqual(first["params"]["message"], "[1/2] Which colour?\n1) Red  2) Blue")
+        self.accept({"answer": "2"})
+        second = self.wait_for_dialogs(2)[1]
+        self.assertEqual(second["params"]["message"], "[2/2] Which size?\n1) Small  2) Large\nShelf width.")
+        self.accept({"answer": "Large"}); thread.join(1)
+        creates = [c for c in self.transport.calls if c["op"] == "create"]
+        self.assertEqual(sorted(c["question"] for c in creates), ["[1/2] Which colour?", "[2/2] Which size?"])
+        self.assertEqual(len({c["id"] for c in creates} | {c["token"] for c in creates}), 4)
+        result = self.result()
+        self.assertEqual([(d["decision"], d["answer"], d["source"]) for d in result["decisions"]],
+                         [(1, "Blue", "terminal"), (2, "Large", "terminal")])
+        self.assertEqual(sorted(c["answer"] for c in self.transport.calls if c["op"] == "answer"), ["Blue", "Large"])
+
+    def test_a_declined_dialog_passes_the_turn_and_its_decision_stays_open_in_the_inbox(self):
+        self.init(); thread = self.start(arguments=self.DECISIONS)
+        [first] = self.wait_for_dialogs(1)
+        self.reply(first["id"], {"action": "decline"})
+        self.assertTrue(self.wait_for_dialogs(2)[1]["params"]["message"].startswith("[2/2] Which size?"))
+        self.transport.inbox_answers["[1/2] Which colour?"] = "Red"
+        self.accept({"answer": "1"}); thread.join(1)
+        self.assertEqual([(d["answer"], d["source"]) for d in self.result()["decisions"]],
+                         [("Red", "inbox"), ("Small", "terminal")])
+
+    def test_several_decisions_name_each_answer_or_error(self):
+        self.init(elicitation=False); self.server.timeout = 0.2
+        self.transport.inbox_answers["[2/2] Which size?"] = "Large"
+        self.server.ask(1, self.DECISIONS, threading.Event())
+        message = lines(self.output)[-1]
+        self.assertNotIn("isError", message["result"])
+        unanswered, answered = json.loads(message["result"]["content"][0]["text"])["decisions"]
+        self.assertEqual((unanswered["decision"], unanswered["status"]), (1, "unanswered"))
+        self.assertIn("expired", unanswered["error"])
+        self.assertEqual((answered["decision"], answered["answer"], answered["source"]), (2, "Large", "inbox"))
+        self.setUp(); self.init(elicitation=False); self.server.timeout = 0.01
+        self.server.ask(1, self.DECISIONS, threading.Event())
+        message = lines(self.output)[-1]
+        self.assertTrue(message["result"]["isError"])
+        self.assertEqual([d["status"] for d in json.loads(message["result"]["content"][0]["text"])["decisions"]],
+                         ["unanswered", "unanswered"])
+
+    def test_cancelling_several_decisions_cancels_every_record(self):
+        self.init(); thread = self.start(arguments=self.DECISIONS)
+        self.wait_for_dialogs(1); self.wait_for_creates(2)
+        self.server.handle({"method": "notifications/cancelled", "params": {"requestId": 1}})
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        created = {c["id"] for c in self.transport.calls if c["op"] == "create"}
+        self.assertEqual({c["id"] for c in self.transport.calls if c["op"] == "cancel"}, created)
+        self.assertEqual([m for m in lines(self.output) if "result" in m and "method" not in m], [])
+        self.assertEqual(self.server.active, {})
+
+    def test_questions_take_two_to_four_decisions_alone(self):
+        entry = {"question": "Which?"}
+        for arguments in ({"questions": [entry]}, {"questions": [entry] * 5}, {"questions": [entry] * 2, "question": "x"},
+                          {"questions": [entry, {"question": "x" * questions.LABELLED + "x"}]}, {"questions": "Which?"}):
+            with self.subTest(arguments=arguments):
+                self.setUp()
+                self.server.ask(1, arguments, threading.Event())
+                self.assertEqual(self.transport.calls, [])
+                self.assertTrue(lines(self.output)[-1]["result"]["isError"])
+        schema = questions.TOOL["inputSchema"]["properties"]["questions"]
+        self.assertEqual((schema["minItems"], schema["maxItems"]), (2, 4))
+
 
 class OneQuestionTests(unittest.TestCase):
     def start_bridge(self, transport, timeout=1):

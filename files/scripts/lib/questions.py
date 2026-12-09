@@ -30,38 +30,56 @@ INSTRUCTIONS = (
     "two action labels of 1-3 words, aiming for 20 characters or fewer; keep the target "
     "in the question, not repeated in each label. The first terminal or phone answer wins. "
     "Wait for it before dependent work, even if the call moves to the background. If unavailable, "
-    "cancelled or expired, ask in the conversation; never infer an answer. Tool "
-    "permissions use native approval flows."
+    "cancelled or expired, ask in the conversation; never infer an answer. For two to four "
+    "decisions at once, pass questions instead of question: one entry per decision, each "
+    "written as above and answerable alone. Each gets its own phone push and inbox record, "
+    "the terminal dialogs open one after another, and the call returns once every decision "
+    "is answered or failed, naming each one's answer or error; ask the unanswered ones "
+    "again. Tool permissions use native approval flows."
 )
+QUESTION = {"type": "string", "minLength": 1, "maxLength": 12000,
+            "description": "One decision, answerable alone, without context or earlier messages. "
+                           "Its first line names the target and decision, e.g. 'Deploy the tested "
+                           "release now?'; a collapsed phone push shows only that line. Then, "
+                           "brief and on point, each option's pros and cons, the decision's impact "
+                           "including downstream effects elsewhere, and a recommendation. Only "
+                           "nonessential validation details belong in context."}
+CONTEXT = {"type": "string", "maxLength": 24000,
+           "description": "Optional background. The phone and watch never show it, the terminal at "
+                          "most its first line; only the inbox record shows it in full, so nothing "
+                          "the answer needs may live only here. No secrets or raw logs."}
+OPTIONS = {"type": "array", "maxItems": 8, "uniqueItems": True,
+           "description": "Short action labels: 1-3 words, aim for 20 characters or fewer, e.g. "
+                          "'Merge and deploy' / 'Keep open'. Put the target in the question instead "
+                          "of repeating it in each label. Keep each answer unambiguous; never use "
+                          "numbers or references to hidden context. Recommended first. Prefer two: "
+                          "only one or two options become phone and watch buttons; with more the "
+                          "phone offers none.",
+           "items": {"type": "string", "minLength": 1, "maxLength": 300}}
+# A decision of a questions call is asked as "[k/N] " and its question; the inbox takes 12000 characters.
+LABELLED = 12000 - len("[4/4] ")
 TOOL = {
     "name": "ask_question",
     "description": "Ask one question the user can answer from the question and options alone: the terminal "
                    "shows three lines, the phone and watch show the question and up to two option buttons, "
-                   "and context appears in full only in the inbox record. Wait for the returned answer.",
+                   "and context appears in full only in the inbox record. For two to four decisions at once, "
+                   "pass questions instead of question: each gets its own push, inbox record and dialog, and "
+                   "the result names each one's answer or error. Wait for the returned answer.",
     "inputSchema": {
         "type": "object",
         "properties": {
-            "question": {"type": "string", "minLength": 1, "maxLength": 12000,
-                         "description": "One decision, answerable alone, without context or earlier messages. "
-                                        "Its first line names the target and decision, e.g. 'Deploy the tested "
-                                        "release now?'; a collapsed phone push shows only that line. Then, "
-                                        "brief and on point, each option's pros and cons, the decision's impact "
-                                        "including downstream effects elsewhere, and a recommendation. Only "
-                                        "nonessential validation details belong in context."},
-            "context": {"type": "string", "maxLength": 24000,
-                        "description": "Optional background. The phone and watch never show it, the terminal at "
-                                       "most its first line; only the inbox record shows it in full, so nothing "
-                                       "the answer needs may live only here. No secrets or raw logs."},
-            "options": {"type": "array", "maxItems": 8, "uniqueItems": True,
-                        "description": "Short action labels: 1-3 words, aim for 20 characters or fewer, e.g. "
-                                       "'Merge and deploy' / 'Keep open'. Put the target in the question instead "
-                                       "of repeating it in each label. Keep each answer unambiguous; never use "
-                                       "numbers or references to hidden context. Recommended first. Prefer two: "
-                                       "only one or two options become phone and watch buttons; with more the "
-                                       "phone offers none.",
-                        "items": {"type": "string", "minLength": 1, "maxLength": 300}},
+            "question": QUESTION,
+            "context": CONTEXT,
+            "options": OPTIONS,
+            "questions": {"type": "array", "minItems": 2, "maxItems": 4,
+                          "description": "Instead of question, context and options: two to four separate "
+                                         "decisions, each with its own question, options and context, shown "
+                                         "and answered on its own and labelled k/N.",
+                          "items": {"type": "object",
+                                    "properties": {"question": {**QUESTION, "maxLength": LABELLED},
+                                                   "context": CONTEXT, "options": OPTIONS},
+                                    "required": ["question"], "additionalProperties": False}},
         },
-        "required": ["question"],
         "additionalProperties": False,
     },
     "annotations": {"readOnlyHint": False, "destructiveHint": False,
@@ -137,9 +155,19 @@ class Transport:
 
 
 def validate(arguments):
+    """The decisions of one call: one for the question form, two to four for the questions form."""
+    if isinstance(arguments, dict) and "questions" in arguments:
+        decisions = arguments["questions"]
+        if set(arguments) != {"questions"} or not isinstance(decisions, list) or not 2 <= len(decisions) <= 4:
+            raise ValueError("Expected questions with 2 to 4 decisions, without question, context or options.")
+        return [validate_one(decision, LABELLED) for decision in decisions]
+    return [validate_one(arguments)]
+
+
+def validate_one(arguments, question_limit=12000):
     if not isinstance(arguments, dict) or set(arguments) - {"question", "context", "options"}:
         raise ValueError("Expected question, optional context and options.")
-    for key, limit, required in (("question", 12000, True), ("context", 24000, False)):
+    for key, limit, required in (("question", question_limit, True), ("context", 24000, False)):
         value = arguments.get(key, "")
         if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
             raise ValueError(f"Invalid {key}.")
@@ -339,11 +367,57 @@ class Server:
         raise ValueError(f"Question is {status}; no answer was returned. Ask in the conversation.")
 
     def ask(self, ident, arguments, cancel):
+        try:
+            try:
+                decisions = validate(arguments)
+            except ValueError as exc:
+                if not cancel.is_set():
+                    self.question_result(ident, error=str(exc))
+                return
+            if len(decisions) == 1:
+                self.decide(decisions[0], cancel,
+                            lambda answer=None, error=None: self.question_result(ident, answer, error))
+            else:
+                self.decide_all(ident, decisions, cancel)
+        finally:
+            with self.lock:
+                self.active.pop(ident, None)
+
+    def decide_all(self, ident, decisions, cancel):
+        """Each decision is its own inbox record and push; its dialog opens once every earlier one is settled
+        or declined. One result names each decision's answer or error, an error only when none was answered."""
+        count, results = len(decisions), [None] * len(decisions)
+        released = [threading.Event() for _ in decisions]
+
+        def run(index):
+            def reply(answer=None, error=None):
+                results[index] = {"decision": index + 1,
+                                  **(answer if error is None else {"status": "unanswered", "error": error})}
+            labelled = {**decisions[index], "question": f"[{index + 1}/{count}] {decisions[index]['question']}"}
+            try:
+                self.decide(labelled, cancel, reply, turn=lambda: all(e.is_set() for e in released[:index]),
+                            release=released[index].set)
+            finally:
+                released[index].set()
+
+        threads = [threading.Thread(target=run, args=(index,), daemon=True) for index in range(count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if not cancel.is_set():
+            combined = {"decisions": results}
+            if any(result["status"] == "answered" for result in results):
+                self.question_result(ident, combined)
+            else:
+                self.question_result(ident, error=json.dumps(combined))
+
+    def decide(self, question, cancel, reply, turn=lambda: True, release=lambda: None):
+        """One decision in the inbox and, at its turn, a terminal dialog; reply(answer) or reply(error=...)."""
         transport = dialog = None
         auth = {"id": str(uuid.uuid4()), "token": secrets.token_hex(32)}
         finished = False
         try:
-            question = validate(arguments)
             declined = False
             transport = self.transport()
             create = {**auth, "op": "create", **question, "agent": self.agent,
@@ -352,8 +426,9 @@ class Server:
             created, failures, unavailable_since = False, 0, None
             inbox_unavailable = False
             while not cancel.is_set() and time.monotonic() < deadline:
-                # One dialog per server at a time: open ours as soon as the lock is free.
-                if dialog is None and not declined and self.elicitation and self.dialog_lock.acquire(blocking=False):
+                # One dialog per server at a time: open ours at its turn, as soon as the lock is free.
+                if (dialog is None and not declined and self.elicitation and turn()
+                        and self.dialog_lock.acquire(blocking=False)):
                     dialog = self.open_dialog(question)
                 if dialog and not dialog.done and dialog.event.is_set():
                     text = self.terminal_answer(dialog)
@@ -363,6 +438,7 @@ class Server:
                         continue  # Accept without a choice or text: show the dialog again.
                     if text is None:
                         declined = True
+                        release()
                     else:
                         if inbox_unavailable:
                             payload = {"status": "answered", "answer": text, "question_id": auth["id"],
@@ -372,7 +448,7 @@ class Server:
                                                                   failures)
                         if cancel.is_set():
                             break  # the client gave up meanwhile; the finally posts the inbox cancel
-                        self.question_result(ident, payload)
+                        reply(payload)
                         finished = True
                         if payload["source"] == "inbox":
                             transport.post({**auth, "op": "delivered"})
@@ -399,9 +475,8 @@ class Server:
                         break
                     if dialog and not dialog.done:
                         self.close_dialog(dialog, cancel=True)
-                    self.question_result(ident, {
-                        "status": "answered", "answer": result["answer"], "question_id": auth["id"],
-                        "source": "inbox"})
+                    reply({"status": "answered", "answer": result["answer"], "question_id": auth["id"],
+                           "source": "inbox"})
                     finished = True
                     transport.post({**auth, "op": "delivered"})
                     return
@@ -415,7 +490,7 @@ class Server:
                 self.close_dialog(dialog, cancel=True, reason="question expired or closed"
                                   if isinstance(exc, ValueError) else "inbox unavailable")
             if not finished and not cancel.is_set():
-                self.question_result(ident, error=str(exc))
+                reply(error=str(exc))
         finally:
             if dialog and not dialog.done:
                 self.close_dialog(dialog, cancel=True, reason="call cancelled")
@@ -424,8 +499,6 @@ class Server:
                     transport.post({**auth, "op": "cancel"})
                 except (ConnectionError, ValueError):
                     pass
-            with self.lock:
-                self.active.pop(ident, None)
 
     def handle(self, message):
         ident, method = message.get("id"), message.get("method")
