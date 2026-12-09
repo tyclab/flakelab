@@ -284,7 +284,7 @@ export default class SessionMap extends View {
         .border_color(this.query ? t.accent : t.border).bg(t.background).on_mouse_down("left", stop)
         .child(div().relative().flex_1().min_w(0)
           .child(Input.new(this.search).w_full().h(22).items_center().text_size(12))
-          .when(!this.query, (el) => el.child(div().absolute().left(0).top(3).text_size(12).text_color(t.dim).child("Find a session, tool or folder"))))
+          .when(!this.query, (el) => el.child(div().absolute().left(0).top(3).w_full().truncate().text_size(12).text_color(t.dim).child("Find a session"))))
         .child(this.kbd(t, "/")))
       .child(div().id("sm-reload").px(8).h(22).flex().items_center().rounded(6).border_1().border_color(t.border)
         .text_size(11.5).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))

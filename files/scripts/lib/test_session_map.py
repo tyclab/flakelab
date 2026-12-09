@@ -190,6 +190,21 @@ class Build(unittest.TestCase):
         self.assertEqual((message["from"], message["to"], message["count"], message["steer"]),
                          (f"claude:{LEAD}", f"claude:{LANE}", 3, 1))
 
+    def test_an_agent_the_lanes_agent_runs_is_its_own_node_under_the_lane(self):
+        nested = "6f1c0d2e-5555-4a2b-8c3d-000000000005"
+        self.proc.add(502, "2.1.340", 501, exe="/home/u/.local/share/claude/versions/2.1.340", start=1)
+        (self.home / ".claude/sessions/502.json").write_text(json.dumps({"pid": 502, "sessionId": nested}))
+        result = self.build()
+        nodes = {node["id"]: node for node in result["nodes"]}
+        self.assertEqual((nodes[f"claude:{nested}"]["host"]["terminal"], nodes[f"claude:{nested}"]["pid"]), ("t78", 502))
+        self.assertEqual((nodes[f"claude:{LANE}"]["pid"], nodes[f"claude:{LANE}"]["session"]), (501, LANE))
+        started = {(e["from"], e["to"]) for e in result["edges"] if e["kind"] == "started"}
+        self.assertIn((f"claude:{LANE}", f"claude:{nested}"), started)
+        # The lane's own process instance still matches a caller recorded by pid alone.
+        self.rows["worker-key"]["caller"] = {"tool": "claude", "session": None, "pid": 501, "start": 50100}
+        started = {(e["from"], e["to"]) for e in self.build()["edges"] if e["kind"] == "started"}
+        self.assertIn((f"claude:{LANE}", f"codex:{WORKER}"), started)
+
     def test_a_caller_is_matched_by_process_instance_when_its_session_is_unknown(self):
         self.rows["lane-key"]["caller"] = {"tool": "codex", "session": None, "pid": 903, "start": 90300}
         started = {(e["from"], e["to"]) for e in self.build()["edges"] if e["kind"] == "started"}
