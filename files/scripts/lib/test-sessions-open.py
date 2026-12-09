@@ -1,6 +1,5 @@
 """Offline native session opening and grouped-close regressions."""
 
-import ast
 import json
 import os
 import shlex
@@ -75,6 +74,7 @@ class SessionsOpen(unittest.TestCase):
     def test_explicit_open_preserves_quoted_directory_and_native_arguments(self):
         self.stub("tmux", "exit 1")
         self.stub("wt.exe", 'printf "%s\\n" "$@" > "$HOME/wt-args"')
+        self.stub("claude", 'pwd -P > "$HOME/claude-cwd"; printf "%s\\n" "$@" > "$HOME/claude-args"')
         saved = self.base / "manual.txt"
         saved.write_text(f"claude  {self.cwd}  {SID}\n")
         self.cli("--open", str(saved))
@@ -85,8 +85,10 @@ class SessionsOpen(unittest.TestCase):
         # The directory's name is the tab's title, with what wt.exe cannot carry made harmless.
         self.assertEqual(argv[:11], ["-w", "0", "new-tab", "--title", "a directory_ _quoted_",
                                      "wsl.exe", "-d", "test", "--shell-type", "login", "--"])
-        subprocess.run(argv[11:], env=self.env, check=True)
+        # Windows Terminal rebuilds one command line from the arguments, and wsl.exe's login shell reads it.
+        subprocess.run(["zsh", "-f", "-c", " ".join(argv[11:])], env=self.env, check=True)
         self.assertEqual((self.home / "claude-args").read_text().splitlines(), ["--resume", SID])
+        self.assertEqual((self.home / "claude-cwd").read_text().splitlines(), [os.path.realpath(self.cwd)])
 
     def test_explicit_open_titles_a_tab_wt_exe_would_misread(self):
         self.stub("tmux", "exit 1")
@@ -194,8 +196,7 @@ class SessionsOpen(unittest.TestCase):
         saved.write_text(f"codex  {self.cwd}  {SID}\n")
         self.cli("--open", str(saved))
         argv = (self.home / "wt-args").read_text().splitlines()
-        body = ast.parse(bytes.fromhex(argv[-1]).decode()).body
-        self.assertEqual(ast.literal_eval(body[2].value.args[1]), ["codex", "resume", SID])
+        self.assertEqual(json.loads(bytes.fromhex(argv[-1])), [self.cwd, "codex", "resume", SID])
 
 
 if __name__ == "__main__":
