@@ -715,7 +715,7 @@ in
           record="$HOME/.local/state/flakelab/activation-rendered/claude-settings-env.json"
           warnLog="$HOME/.local/state/flakelab/activation-failures"
         }
-        base='["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY","DISABLE_ERROR_REPORTING","DISABLE_FEEDBACK_COMMAND"]'
+        base='["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG","CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY","DISABLE_ERROR_REPORTING","DISABLE_FEEDBACK_COMMAND"]'
 
         echo "a missing record removes nothing"
         fresh no-record
@@ -798,7 +798,7 @@ in
         bash -euo pipefail ${entryLater}
         grep -q 'could not update' "$warnLog"
         grep -qx 'not-json' "$settings"
-        jq -e '. | length == 9' "$record" > /dev/null
+        jq -e '. | length == 10' "$record" > /dev/null
         touch $out
       '';
   # A plugin's settings.json env follows the plugin however claudePlugins spells it:
