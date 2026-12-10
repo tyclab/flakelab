@@ -948,6 +948,7 @@ in
       };
       bare = withAgy { enable = true; };
       asking = later.extendModules { modules = [ { flakelab.questions.enable = true; } ]; };
+      auto = later.extendModules { modules = [ { flakelab.agy.agentDefaults = true; } ]; };
       entry =
         name: sys:
         pkgs.writeText name
@@ -957,6 +958,7 @@ in
       entryEarlier = entry "agy-settings-earlier-activation" earlier;
       entryLater = entry "agy-settings-later-activation" later;
       entryAsking = entry "agy-settings-asking-activation" asking;
+      entryAuto = entry "agy-settings-auto-activation" auto;
     in
     pkgs.runCommandLocal "flakelab-check-agy-settings"
       {
@@ -1046,6 +1048,20 @@ in
         jq -e '.permissions.allow == ["command(git status)","command(make test)",'"$nix"'] and .trustedWorkspaces == ["/work/a","/work/b"]' "$settings" > /dev/null
         bash -euo pipefail ${entryBare}
         jq -e '. == {"permissions":{"allow":['"$nix"']}}' "$settings" > /dev/null
+
+        echo "agy.agentDefaults sets auto mode over the user's, as claudeAgentDefaults does; off, agentMode is left alone"
+        fresh auto
+        mkdir -p "$dir"
+        echo '{"agentMode":"plan","colorScheme":"tokyo night"}' > "$settings"
+        bash -euo pipefail ${entryLater}
+        jq -e '.agentMode == "plan"' "$settings" > /dev/null
+        bash -euo pipefail ${entryAuto}
+        jq -e '.agentMode == "auto" and .colorScheme == "tokyo night"' "$settings" > /dev/null
+        fresh auto-missing
+        bash -euo pipefail ${entryAuto}
+        jq -e '.agentMode == "auto" and .permissions.allow == ["command(git status)","command(make test)",'"$nix"']' "$settings" > /dev/null
+        bash -euo pipefail ${entryLater}
+        jq -e '.agentMode == "auto"' "$settings" > /dev/null
 
         echo "null counts as none"
         fresh null

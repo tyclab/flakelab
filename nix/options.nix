@@ -508,6 +508,13 @@ in
       description = "Merge flakelab's agy declarations into the Antigravity CLI's own ~/.gemini/antigravity-cli/settings.json at every activation: agy.permissions.allow into permissions.allow, agy.trustedWorkspaces into trustedWorkspaces, and always read_file(/nix) and read_file(/run/current-system), without which agy's terminal sandbox cannot run a command on NixOS (it re-executes its own binary, whose loader is nix-ld), plus mcp(flakelab_questions/ask_question) with questions.enable. Every other key, rule (allow, ask, deny) and folder stays; an entry is removed only when an earlier generation declared it and this one does not. A missing or empty file counts as {}, a null value as none; a file that is not one JSON object, or whose permissions is not an object or whose permissions.allow or trustedWorkspaces is not a list, is left as it is, with an activation warning (which fails flakelab's health check). An unchanged file is not rewritten. A running agy applies the merge at its next own save or restart (known-issues.md). Off, the file is left as it is. On, activation also runs agy's official installer when ~/.local/bin/agy is missing or not executable (deferred while offline, when the installer fails or runs past 3 minutes, or when it leaves no executable agy), and never again once it is there: agy updates itself.";
     };
 
+    # As claudeAgentDefaults: auto mode is a policy an adopter chooses.
+    agy.agentDefaults = mkOption {
+      type = types.bool;
+      default = false;
+      description = "With agy.enable, set agentMode = \"auto\" in agy's settings.json at every activation, as claudeAgentDefaults sets Claude Code's defaultMode = \"auto\": agy runs commands in its terminal sandbox and evaluates the ones that must run outside it, asking only for risky ones. agy offers auto mode only where unprivileged user namespaces work and not to business or enterprise accounts, and starts in default mode otherwise; a toolPermission of strict or always-proceed overrides it. Off, agentMode is left as it is: agy 1.5.7 and later start in auto mode when it is unset.";
+    };
+
     agy.permissions.allow = mkOption {
       type = types.listOf types.str;
       default = [ ];

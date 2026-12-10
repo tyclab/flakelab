@@ -343,6 +343,64 @@ drop_payload_copy() {
   return 0
 }
 
+# Files activation merges into, home path to the records of what it merged there
+# (renderedRecord in nix/home/default.nix). A record travels with its file, in
+# rendered/ beside the payload copy: restored without it, the file keeps what
+# flakelab declared then and has dropped since, as someone else's entries.
+RENDERED_DIR=.local/state/flakelab/activation-rendered
+typeset -gA RENDERED_RECORDS=(
+  .claude/settings.json                 claude-settings-env
+  .gemini/antigravity-cli/settings.json "agy-permissions-allow agy-trusted-workspaces"
+)
+
+# backup_records <home-file> <payload-file>: after <home-file> was archived as
+# <payload-file>, its records beside it; a record gone at home drops its copy.
+backup_records() {
+  local name rec copy
+  for name in ${=RENDERED_RECORDS[${1#${HOME_DIR}/}]:-}; do
+    rec="${RENDERED_DIR}/${name}.json"
+    copy="${2:h}/rendered/${name}.json"
+    if path_linked "${2:h}" "rendered/${name}.json"; then
+      record_failure "A link in the backup, not written through: ${copy}"
+    elif path_linked "${HOME_DIR}" "${rec}" || [[ ! -f "${HOME_DIR}/${rec}" ]]; then
+      drop_payload_copy "${copy}"
+    else
+      ensure_private_dir "${copy:h}"
+      backup_private_file "${HOME_DIR}/${rec}" "${copy}"
+    fi
+  done
+  return 0
+}
+
+# restore_merged <restore-fn> <payload-file> <home-file> [local_wins]: the file
+# through restore_file or restore_private_file and, when that wrote it, its
+# records from beside it. A payload without them leaves this box's records.
+restore_merged() {
+  local fn="$1" src="$2" dst="$3" name rec copy
+  local -a names=(${=RENDERED_RECORDS[${dst#${HOME_DIR}/}]:-})
+  local differs=false
+  [[ -f "${src}" ]] && ! cmp -s "${src}" "${dst}" 2> /dev/null && differs=true
+  "${fn}" "${src}" "${dst}" "${4:-false}"
+  ${differs} && (( ${#names} )) || return 0
+  for name in "${names[@]}"; do
+    rec="${HOME_DIR}/${RENDERED_DIR}/${name}.json"
+    copy="${src:h}/rendered/${name}.json"
+    if ${DRY_RUN}; then
+      [[ -f "${copy}" ]] && log_dry "${copy} -> ${rec}, with ${dst}"
+    elif ! cmp -s "${src}" "${dst}"; then
+      return 0
+    elif path_linked "${src:h}" "rendered/${name}.json" || path_linked "${HOME_DIR}" "${RENDERED_DIR}/${name}.json"; then
+      log_warn "A link, not restoring: ${rec}"
+    elif [[ ! -f "${copy}" ]]; then
+      log_warn "No ${name} record in the backup: what flakelab merged into ${dst} then and no longer declares stays there"
+    else
+      ensure_private_dir "${rec:h}"
+      { place_atomically "${copy}" "${rec}" && chmod 600 "${rec}"; } || record_failure "Cannot restore ${rec}"
+    fi
+  done
+  return 0
+}
+
 # Codex keeps one memory tree, not one per project.
 codex_memory_root() {
   if state_enabled; then
@@ -1215,7 +1273,7 @@ do_restore() {
   if [[ -d "${BACKUP_CLAUDE}" ]] || ${STATE_CONFIGURED}; then
     ensure_dir "${HOME_DIR}/.claude"
     # settings.json is activation-rewritten (a real file, not a store symlink): local wins.
-    restore_file "${BACKUP_CLAUDE}/settings.json"        "${HOME_DIR}/.claude/settings.json" true
+    restore_merged restore_file "${BACKUP_CLAUDE}/settings.json" "${HOME_DIR}/.claude/settings.json" true
     restore_file "${BACKUP_CLAUDE}/settings.local.json"  "${HOME_DIR}/.claude/settings.local.json"
     # No transcript restore: the payload holds none. Memory goes back under its slug.
     local mem_dir
@@ -1344,7 +1402,7 @@ do_restore() {
       if path_linked "${HOME_DIR}" "${agy_f}" || path_linked "${BACKUP_AGY}" "${agy_rel}"; then
         [[ -e "${BACKUP_AGY}/${agy_rel}" || -L "${BACKUP_AGY}/${agy_rel}" ]] && log_warn "A link, not restoring: ${agy_dst}"
       elif [[ -n "${AGY_FILES[${agy_f}]:-}" ]]; then
-        restore_private_file "${BACKUP_AGY}/${agy_rel}" "${agy_dst}"
+        restore_merged restore_private_file "${BACKUP_AGY}/${agy_rel}" "${agy_dst}"
       else
         restore_dir_unlinked "${BACKUP_AGY}/${agy_rel}" "${agy_dst}" true
         fix_script_permissions "${agy_dst}"
@@ -1444,6 +1502,7 @@ do_backup() {
   log_info "--- Claude Code ---"
   ensure_dir "${BACKUP_CLAUDE}"
   backup_file "${HOME_DIR}/.claude/settings.json"        "${BACKUP_CLAUDE}/settings.json"
+  [[ -f "${HOME_DIR}/.claude/settings.json" ]] && backup_records "${HOME_DIR}/.claude/settings.json" "${BACKUP_CLAUDE}/settings.json"
   backup_file "${HOME_DIR}/.claude/settings.local.json"  "${BACKUP_CLAUDE}/settings.local.json"
   # Transcripts are NOT payload: the Windows mount is readable by any process
   # running as the Windows user; they go to the state root only, opt-in. <slug>/memory/
@@ -1563,7 +1622,10 @@ do_backup() {
         elif path_linked "${HOME_DIR}" "${agy_f}"; then
           drop_payload_copy "${BACKUP_AGY}/${agy_rel}"
         elif [[ -n "${AGY_FILES[${agy_f}]:-}" ]]; then
-          [[ -f "${agy_src}" ]] && backup_private_file "${agy_src}" "${BACKUP_AGY}/${agy_rel}"
+          if [[ -f "${agy_src}" ]]; then
+            backup_private_file "${agy_src}" "${BACKUP_AGY}/${agy_rel}"
+            backup_records "${agy_src}" "${BACKUP_AGY}/${agy_rel}"
+          fi
         elif [[ -d "${agy_src}" ]]; then
           backup_dir_unlinked "${agy_src}" "${BACKUP_AGY}/${agy_rel}"
         fi

@@ -177,6 +177,7 @@ in
            | .permissions.allow |= merge($allow; $prevAllow)
            | .trustedWorkspaces |= merge($folders; $prevFolders)
            | if .trustedWorkspaces == [] then del(.trustedWorkspaces) else . end
+           ${lib.optionalString cfg.agy.agentDefaults ''| .agentMode = "auto"''}
          ' "$_agyIn" > "$_agyTmp" 2>/dev/null; then
         ${flakelabWarn} "$_agySettings could not be read as one JSON object whose permissions is an object and whose permissions.allow and trustedWorkspaces are lists; flakelab left it as it is."
       # An unchanged file is not replaced, so a running agy's save cannot be lost to it.
