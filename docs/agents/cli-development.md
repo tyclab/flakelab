@@ -53,6 +53,18 @@ rules and the measured behaviour the code does not show.
   reads the save without its lock and never calls `snapshot()`, which closes
   exited records. The Session Map mod (`files/herdr-app/mods/session-map`)
   polls it.
+- A Herdr lead's tab goes into the space `--start` saves as the record's
+  `space`: the caller's `herdr.space` when it runs in a terminal of this core
+  (`HC_TERMINAL_SOCKET`) and the space is in doc `herdr-app`; else, with a
+  conversation id, `flakelab-lead-<tool>-<id[:8]>`, named by its title (the
+  newest Claude registry entry whose `nameSource` is not `derived`, Codex's
+  `session_index.jsonl`, agy's metadata cache) or `<tool> <id[:8]>`; else
+  `flakelab-agents`. A record without `space` and a `--here` start stay in
+  `flakelab-agents`; a worker has no tab. The space is written before the
+  terminal is labelled, because the app adds an unknown one unnamed.
+  `layout()` and `snapshot()` remove a `flakelab-lead-*` space only when it
+  has no tab and no open record names it; a start saves its record before it
+  writes the space.
 - Suites: `test-claude-sessions`, and `test-codex-threads` against recorded
   answers (`FLAKELAB_CODEX_LIVE=1` runs the live checks after a Codex update).
 
