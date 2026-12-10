@@ -1054,17 +1054,17 @@ sync_transcript() {
     return 0
   fi
   if ! cp "${src}" "${snap}"; then
-    rm -f "${snap}"
+    rm -f "${snap}" || true
     record_failure "Could not read transcript: ${src}"
     return 0
   fi
   # Verified before it replaces dst: a short copy never reaches the state root.
   if ! place_atomically "${snap}" "${dst}"; then
-    rm -f "${snap}"
+    rm -f "${snap}" || true
     record_failure "Transcript copy failed or did not verify: ${src} -> ${dst}"
     return 0
   fi
-  rm -f "${snap}"
+  rm -f "${snap}" || true
   chmod 600 "${dst}" 2> /dev/null || record_failure "Cannot set mode 600 on ${dst}"
   SYNC_TRANSCRIPT_WROTE=true
   STATE_WROTE=true
@@ -1230,7 +1230,7 @@ backup_transcripts() {
 
   local stage findings
   if ! stage="$(mktemp -d)" || ! findings="$(mktemp)"; then
-    rm -rf "${stage}" "${findings}"
+    rm -rf "${stage}" "${findings}" || true
     record_failure "Secret gate: could not create work files for the transcript scan"
     return 0
   fi
@@ -1239,14 +1239,14 @@ backup_transcripts() {
   for (( i = 1; i <= ${#srcs}; i++ )); do
     staged="${stage}/in/${i}"
     if ! mkdir -p "${staged}" || ! cp "${srcs[i]}" "${staged}/${dsts[i]:t}"; then
-      rm -rf "${stage}" "${findings}"
+      rm -rf "${stage}" "${findings}" || true
       record_failure "Secret gate: could not stage transcript ${dsts[i]:t} for scanning"
       return 0
     fi
   done
 
   if ! gate_scan "${stage}/in" "${findings}"; then
-    rm -rf "${stage}" "${findings}"
+    rm -rf "${stage}" "${findings}" || true
     record_failure "Secret gate scan failed (gitleaks); transcripts NOT written to ${STATE_ROOT} this run"
     return 0
   fi
@@ -1292,7 +1292,7 @@ backup_transcripts() {
     fi
   done
 
-  rm -rf "${stage}" "${findings}"
+  rm -rf "${stage}" "${findings}" || true
   transcript_lines_save
   # One journal line per run so a phase creeping back toward activation- and
   # timer-hostile durations is visible before it breaks something again.

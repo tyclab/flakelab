@@ -4229,6 +4229,193 @@ is_link "the flake's link stays a link"          "${GC}/rules/flake.md"
 check   "and points where it did"                "$(readlink "${GC}/rules/flake.md")" "${AG_STORE}/rule.md"
 check   "its target is untouched"                "$(< "${AG_STORE}/rule.md")" "from the flake"
 
+print -r -- "a settings.json activation merges into travels with the records of what it merged"
+fixture merged-records
+agy_home
+REC="${FIX_HOME}/.local/state/flakelab/activation-rendered"
+CL_BAK="${FIX_ROOT}/instances/TestDistro/claude"
+mkdir -p "${REC}" "${FIX_HOME}/.claude"
+print -r -- '{"permissions":{"allow":["command(mine)","command(old)"]},"trustedWorkspaces":["/work/old"]}' > "${AG}/settings.json"
+print -r -- '["command(old)"]' > "${REC}/agy-permissions-allow.json"
+print -r -- '["/work/old"]'    > "${REC}/agy-trusted-workspaces.json"
+print -r -- '{"env":{"MINE":"1","OLD":"1"}}' > "${FIX_HOME}/.claude/settings.json"
+print -r -- '["OLD"]'          > "${REC}/claude-settings-env.json"
+chmod 600 "${REC}"/*.json
+run_backup --force
+check   "the backup exits clean"                 "${RC}" "0"
+same    "agy's rules record is archived beside settings.json" "${REC}/agy-permissions-allow.json" "${AG_BAK}/rendered/agy-permissions-allow.json"
+same    "and its folders record"                 "${REC}/agy-trusted-workspaces.json" "${AG_BAK}/rendered/agy-trusted-workspaces.json"
+same    "Claude's env record too"                "${REC}/claude-settings-env.json" "${CL_BAK}/rendered/claude-settings-env.json"
+check   "owner-only"                             "$(stat -c '%a' "${AG_BAK}/rendered") $(stat -c '%a' "${AG_BAK}/rendered/agy-permissions-allow.json")" "700 600"
+# A later activation dropped what it declared then, from the files and their records.
+print -r -- '{"permissions":{"allow":["command(mine)","command(new)"]}}' > "${AG}/settings.json"
+print -r -- '["command(new)"]' > "${REC}/agy-permissions-allow.json"
+print -r -- '[]'               > "${REC}/agy-trusted-workspaces.json"
+print -r -- '{"env":{"MINE":"1","NEW":"1"}}' > "${FIX_HOME}/.claude/settings.json"
+print -r -- '["NEW"]'          > "${REC}/claude-settings-env.json"
+cp "${REC}/agy-permissions-allow.json" "${BASE}/merged-records/allow.later"
+run_restore --skip-conflicts
+check   "a restore that keeps the files exits clean" "${RC}" "0"
+same    "keeps this box's records with them"     "${BASE}/merged-records/allow.later" "${REC}/agy-permissions-allow.json"
+check   "Claude's too"                           "$(< "${REC}/claude-settings-env.json")" '["NEW"]'
+run_restore --dry-run --force
+check   "a dry run exits clean"                  "${RC}" "0"
+same    "and writes no record"                   "${BASE}/merged-records/allow.later" "${REC}/agy-permissions-allow.json"
+run_restore --force
+check   "a restore that writes the files exits clean" "${RC}" "0"
+same    "brings back the rules record that goes with agy's file" "${AG_BAK}/rendered/agy-permissions-allow.json" "${REC}/agy-permissions-allow.json"
+same    "and its folders record"                 "${AG_BAK}/rendered/agy-trusted-workspaces.json" "${REC}/agy-trusted-workspaces.json"
+same    "and Claude's env record"                "${CL_BAK}/rendered/claude-settings-env.json" "${REC}/claude-settings-env.json"
+check   "owner-only"                             "$(stat -c '%a' "${REC}/agy-permissions-allow.json")" "600"
+rm -rf -- "${REC}" "${AG}/settings.json" "${FIX_HOME}/.claude/settings.json"
+run_restore
+check   "onto a box without them, the restore exits clean" "${RC}" "0"
+same    "the records come back with the files"   "${AG_BAK}/rendered/agy-permissions-allow.json" "${REC}/agy-permissions-allow.json"
+check   "in an owner-only folder"                "$(stat -c '%a' "${REC}")" "700"
+rm -f -- "${REC}/claude-settings-env.json"
+run_backup --force
+absent  "a record gone at home leaves the payload" "${CL_BAK}/rendered/claude-settings-env.json"
+contains "saying why"                            "${OUT}" "no record of it at home"
+rm -f -- "${AG_BAK}/rendered/agy-trusted-workspaces.json"
+print -r -- '["/work/here"]' > "${REC}/agy-trusted-workspaces.json"
+print -r -- '{"changed":true}' > "${AG}/settings.json"
+run_restore --force
+contains "a payload without a record says so"    "${OUT}" "No agy-trusted-workspaces record in the backup"
+absent  "and this box's goes: it names what the overwritten file held" "${REC}/agy-trusted-workspaces.json"
+same    "the record the payload has comes back"  "${AG_BAK}/rendered/agy-permissions-allow.json" "${REC}/agy-permissions-allow.json"
+print -r -- '["command(outside)"]' > "${BASE}/merged-records/outside.json"
+rm -f -- "${AG_BAK}/rendered/agy-permissions-allow.json"
+ln -s -- "${BASE}/merged-records/outside.json" "${AG_BAK}/rendered/agy-permissions-allow.json"
+print -r -- '{"changed":"again"}' > "${AG}/settings.json"
+run_restore --dry-run --force
+excludes "a dry run does not claim to restore a linked record" "${OUT}" "agy-permissions-allow.json -> ${REC}"
+run_restore --force
+contains "a linked record in the payload is not followed" "${OUT}" "No agy-permissions-allow record in the backup, or a link there"
+absent  "and this box's goes"                    "${REC}/agy-permissions-allow.json"
+check   "its target is untouched"                "$(< "${BASE}/merged-records/outside.json")" '["command(outside)"]'
+rm -f -- "${AG_BAK}/rendered/agy-permissions-allow.json"
+print -r -- '["command(v1)"]' > "${AG_BAK}/rendered/agy-permissions-allow.json"
+print -r -- '["/work/v1"]'    > "${AG_BAK}/rendered/agy-trusted-workspaces.json"
+cp -- "${AG_BAK}/settings.json" "${AG}/settings.json"
+print -r -- '["stale"]' > "${REC}/agy-permissions-allow.json"
+run_restore
+check   "unforced, an identical file keeps this box's record" "$(< "${REC}/agy-permissions-allow.json")" '["stale"]'
+run_restore --force
+check   "forced, the identical file's record comes back" "$(< "${REC}/agy-permissions-allow.json")" '["command(v1)"]'
+mv -- "${REC}" "${BASE}/merged-records/rec-elsewhere"
+ln -s -- "${BASE}/merged-records/rec-elsewhere" "${REC}"
+print -r -- '["elsewhere"]' > "${BASE}/merged-records/rec-elsewhere/agy-permissions-allow.json"
+run_restore --force
+check   "a link on the way to this box's records fails the restore" "${RC}" "1"
+contains "naming it"                             "${OUT}" "A link on the way to ${REC}/agy-permissions-allow.json"
+check   "nothing is written behind it"           "$(< "${BASE}/merged-records/rec-elsewhere/agy-permissions-allow.json")" '["elsewhere"]'
+rm -f -- "${REC}"
+mv -- "${BASE}/merged-records/rec-elsewhere" "${REC}"
+rm -f -- "${REC}/agy-permissions-allow.json"
+mkdir -p "${REC}/agy-permissions-allow.json"
+print -r -- '{"changed":"once more"}' > "${AG}/settings.json"
+run_restore --force
+check   "a folder in a record's place fails the restore" "${RC}" "1"
+contains "naming it"                             "${OUT}" "Cannot restore ${REC}/agy-permissions-allow.json"
+check   "and nothing lands in it"                "$(ls -A "${REC}/agy-permissions-allow.json")" ""
+
+print -r -- "a link at the payload's claude folder takes no record through it"
+fixture merged-claude-link
+REC="${FIX_HOME}/.local/state/flakelab/activation-rendered"
+mkdir -p "${REC}" "${FIX_HOME}/.claude" "${BASE}/merged-claude-link/elsewhere" "${FIX_ROOT}/instances/TestDistro"
+print -r -- '{"env":{"NEW":"1"}}' > "${FIX_HOME}/.claude/settings.json"
+print -r -- '["NEW"]' > "${REC}/claude-settings-env.json"
+ln -s -- "${BASE}/merged-claude-link/elsewhere" "${FIX_ROOT}/instances/TestDistro/claude"
+run_backup --force
+check   "the run fails"                          "${RC}" "1"
+absent  "and writes no record behind the link"   "${BASE}/merged-claude-link/elsewhere/rendered"
+
+print -r -- "a backup pairs the records with a settings.json only once the payload holds it"
+fixture merged-backup
+agy_home
+REC="${FIX_HOME}/.local/state/flakelab/activation-rendered"
+mkdir -p "${REC}"
+print -r -- '{"v":1}' > "${AG}/settings.json"
+print -r -- '["v1"]'  > "${REC}/agy-permissions-allow.json"
+print -r -- '["/w1"]' > "${REC}/agy-trusted-workspaces.json"
+run_backup --force
+check   "the first backup exits clean"           "${RC}" "0"
+# A payload from before records travelled, and a home file that differs from it.
+rm -rf -- "${AG_BAK}/rendered"
+print -r -- '{"v":2}' > "${AG}/settings.json"
+print -r -- '["v2"]'  > "${REC}/agy-permissions-allow.json"
+run_backup
+check   "a refused overwrite fails the run"      "${RC}" "1"
+check   "keeps the payload's file"               "$(< "${AG_BAK}/settings.json")" '{"v":1}'
+absent  "and writes no record beside it"         "${AG_BAK}/rendered"
+run_backup_tty 'n'
+check   "a declined one keeps the payload's file" "$(< "${AG_BAK}/settings.json")" '{"v":1}'
+absent  "and writes no record beside it either"  "${AG_BAK}/rendered"
+run_backup --force
+print -r -- '{"v":3}' > "${AG}/settings.json"
+print -r -- '["v3"]'  > "${REC}/agy-permissions-allow.json"
+run_backup_tty 'y'
+check   "one yes writes the file"                "$(< "${AG_BAK}/settings.json")" '{"v":3}'
+check   "and its record, without a question of its own" "$(< "${AG_BAK}/rendered/agy-permissions-allow.json")" '["v3"]'
+excludes "asked once"                            "${OUT}" "Overwrite ${AG_BAK}/rendered"
+rm -f -- "${REC}/agy-permissions-allow.json"
+print -r -- '{"v":4}' > "${AG}/settings.json"
+run_backup
+check   "a record gone at home stays in the payload beside a file kept there" "$(< "${AG_BAK}/rendered/agy-permissions-allow.json")" '["v3"]'
+mv -- "${AG}/settings.json" "${BASE}/merged-backup/settings-elsewhere.json"
+ln -s -- "${BASE}/merged-backup/settings-elsewhere.json" "${AG}/settings.json"
+run_backup --force
+absent  "a settings.json that became a link loses its copy" "${AG_BAK}/settings.json"
+absent  "and its records"                        "${AG_BAK}/rendered/agy-permissions-allow.json"
+absent  "both"                                   "${AG_BAK}/rendered/agy-trusted-workspaces.json"
+rm -f -- "${AG}/settings.json"
+mv -- "${BASE}/merged-backup/settings-elsewhere.json" "${AG}/settings.json"
+print -r -- '["v5"]' > "${REC}/agy-permissions-allow.json"
+run_backup --force
+run_backup --force
+excludes "an unchanged record is not copied again" "${OUT}" "Backed up: ${REC}/agy-permissions-allow.json"
+OUTSIDE="${BASE}/merged-backup/outside"
+mv -- "${AG_BAK}/rendered" "${OUTSIDE}"
+ln -s -- "${OUTSIDE}" "${AG_BAK}/rendered"
+mv -- "${AG}/settings.json" "${BASE}/merged-backup/settings-elsewhere.json"
+ln -s -- "${BASE}/merged-backup/settings-elsewhere.json" "${AG}/settings.json"
+run_backup --force
+check   "a linked rendered/ fails the run"       "${RC}" "1"
+contains "naming it"                             "${OUT}" "A link in the backup, not removed through: ${AG_BAK}/rendered/agy-permissions-allow.json"
+check   "and nothing behind it is removed"       "$(ls "${OUTSIDE}" | sort | tr '\n' ' ')" "agy-permissions-allow.json agy-trusted-workspaces.json "
+
+print -r -- "a payload record that cannot be written or read never stops the run nor stays stale"
+fixture merged-record-dir
+agy_home
+REC="${FIX_HOME}/.local/state/flakelab/activation-rendered"
+CL_BAK="${FIX_ROOT}/instances/TestDistro/claude"
+mkdir -p "${REC}" "${FIX_HOME}/.claude" "${CL_BAK}/rendered/claude-settings-env.json"
+print -r -- '{"env":{"NEW":"1"}}' > "${FIX_HOME}/.claude/settings.json"
+print -r -- '["NEW"]' > "${REC}/claude-settings-env.json"
+print -r -- '["v1"]'  > "${REC}/agy-permissions-allow.json"
+run_backup --force
+check   "a folder in a payload record's place fails the run" "${RC}" "1"
+contains "which still reaches its summary"       "${OUT}" "=== Backup completed with"
+same    "and backs up agy after it"              "${AG}/settings.json" "${AG_BAK}/settings.json"
+absent  "the folder goes: the file is in the payload without its record" "${CL_BAK}/rendered/claude-settings-env.json"
+
+print -r -- "a payload record that cannot be read takes this box's with the file it named"
+fixture merged-record-unreadable
+agy_home
+REC="${FIX_HOME}/.local/state/flakelab/activation-rendered"
+mkdir -p "${REC}"
+print -r -- '["v1"]'  > "${REC}/agy-permissions-allow.json"
+run_backup --force
+check   "the backup exits clean"                 "${RC}" "0"
+print -r -- '{"model":"changed"}' > "${AG}/settings.json"
+print -r -- '["v2-local"]' > "${REC}/agy-permissions-allow.json"
+chmod 000 "${AG_BAK}/rendered/agy-permissions-allow.json"
+run_restore --force
+chmod 600 "${AG_BAK}/rendered/agy-permissions-allow.json"
+check   "a payload record that cannot be read fails the restore" "${RC}" "1"
+same    "after the file came back"               "${AG_BAK}/settings.json" "${AG}/settings.json"
+absent  "and this box's record goes with the file it named" "${REC}/agy-permissions-allow.json"
+
 print -r -- "a restore writes through no link, the flake's or not"
 fixture agy-restore-links
 agy_home
