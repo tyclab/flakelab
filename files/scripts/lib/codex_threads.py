@@ -27,10 +27,8 @@ import base64
 import hashlib
 import json
 import os
-from pathlib import Path
 import select
 import socket
-import stat
 import subprocess
 import sys
 import time
@@ -91,41 +89,6 @@ def accept_for(key):
     return base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
 
 
-def control_socket():
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    return home / "app-server-control/app-server-control.sock"
-
-
-def local_socket(alias, directory=None, *, allow_missing=False):
-    # Native verified_local_daemon_socket: a socket bound directly at the
-    # advertised path could be an SSH forward. A stale canonical link can be
-    # handed to native daemon startup, but never used for a connection.
-    directory = directory or Path("/tmp").resolve() / f"codex-daemon-{os.geteuid()}"
-    try:
-        private = directory.lstat()
-        digest = hashlib.sha256(os.fsencode(alias.parent.resolve() / alias.name)).hexdigest()
-        endpoint = directory / digest
-        if (stat.S_ISDIR(private.st_mode) and private.st_uid == os.geteuid()
-                and stat.S_IMODE(private.st_mode) == 0o700 and alias.readlink() == endpoint
-                and (endpoint.is_socket() or (allow_missing and not os.path.lexists(endpoint)))):
-            return endpoint
-    except OSError:
-        pass
-    return None
-
-
-def daemon_autostarts(cwd, executable="codex"):
-    # Ask the native config loader, respecting directory config and interactive setup modes.
-    try:
-        result = subprocess.run([executable, "features", "list"], cwd=cwd, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
-        features = {cols[0] for row in result.stdout.splitlines() if (cols := row.split()) and cols[-1] == b"true"}
-        return (result.returncode == 0 and b"daemon_auto_start" in features
-                and not features.intersection({b"gateway_setup_wizard", b"gcp_setup_wizard"}))
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
 class WebSocket:
     """The client side of RFC 6455 over a unix socket, as far as the server uses it: text
     messages in one or more frames, pings, close. Every read and every write ends at a
@@ -160,14 +123,11 @@ class WebSocket:
             raise Refusal(f"the WebSocket handshake at {path} was not accepted: {lines[0]}")
         self.sock.setblocking(False)
 
-    def _fill(self, deadline, stop_fd=None):
-        if deadline and deadline.over():
+    def _fill(self, deadline):
+        if deadline.over():
             raise NoAnswer("no answer in time")
         try:
-            readers = [self.sock] if stop_fd is None else [self.sock, stop_fd]
-            ready, _, _ = select.select(readers, [], [], deadline.left() if deadline else None)
-            if stop_fd is not None and stop_fd in ready:
-                raise Refusal("the terminal client exited")
+            ready, _, _ = select.select([self.sock], [], [], deadline.left())
             if not ready:
                 raise NoAnswer("no answer in time")
             chunk = self.sock.recv(65536)
@@ -179,9 +139,9 @@ class WebSocket:
             raise Refusal("the server closed the connection")
         self.buffer += chunk
 
-    def _take(self, n, deadline, stop_fd=None):
+    def _take(self, n, deadline):
         while len(self.buffer) < n:
-            self._fill(deadline, stop_fd)
+            self._fill(deadline)
         data, self.buffer = self.buffer[:n], self.buffer[n:]
         return data
 
@@ -214,15 +174,14 @@ class WebSocket:
     def send_text(self, text, deadline):
         self._send(0x1, text.encode(), deadline)
 
-    def recv_text(self, deadline, *, stop_fd=None):
+    def recv_text(self, deadline):
         """The next text message, its fragments joined; a ping in between is answered. A frame
-        that does not fit the protocol ends the read. A readable stop_fd also ends the read,
-        including during an idle wait after a ping or between the parts of a frame."""
+        that does not fit the protocol ends the read: nothing is guessed from a broken stream."""
         message = None  # None: no message has begun
         while True:
-            if deadline and deadline.over():
+            if deadline.over():
                 raise NoAnswer("no answer in time")
-            b0, b1 = self._take(2, deadline, stop_fd)
+            b0, b1 = self._take(2, deadline)
             opcode, final = b0 & 0x0F, bool(b0 & 0x80)
             n = b1 & 0x7F
             if b0 & 0x70 or b1 & 0x80:
@@ -231,18 +190,18 @@ class WebSocket:
                 # Control frames are short, whole, and no part of the message they interrupt.
                 if n > 125 or not final:
                     raise Refusal("the server sent a malformed control frame")
-                payload = self._take(n, deadline, stop_fd)
+                payload = self._take(n, deadline)
                 if opcode == 0x8:
                     raise Refusal("the server closed the connection")
                 if opcode == 0x9:
-                    self._send(0xA, payload, deadline or Deadline(CLOSE_SECONDS))
+                    self._send(0xA, payload, deadline)
                 elif opcode != 0xA:
                     raise Refusal("the server sent an unknown control frame")
                 continue
             if n == 126:
-                n = int.from_bytes(self._take(2, deadline, stop_fd), "big")
+                n = int.from_bytes(self._take(2, deadline), "big")
             elif n == 127:
-                n = int.from_bytes(self._take(8, deadline, stop_fd), "big")
+                n = int.from_bytes(self._take(8, deadline), "big")
             if opcode == 0x1:
                 if message is not None:
                     raise Refusal("the server began a message inside an unfinished one")
@@ -254,7 +213,7 @@ class WebSocket:
                 raise Refusal("the server sent a frame that is not text")
             if len(message) + n > MAX_MESSAGE:
                 raise Refusal("the server sent a message above 16 MiB, the limit it announces")
-            message += self._take(n, deadline, stop_fd)
+            message += self._take(n, deadline)
             if final:
                 try:
                     return message.decode("utf-8")
