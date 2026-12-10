@@ -16,8 +16,4 @@ set -uo pipefail
 # Usage: files/scripts/test-codex-threads [unittest arguments]
 #
 
-libdir=${0:A:h}/lib
-if [[ ${FLAKELAB_CODEX_LIVE:-} != 1 && $# == 0 ]]; then
-  python3 -m unittest discover -s "$libdir" -p 'test_codex_context_*.py' || exit $?
-fi
-exec python3 "$libdir/test-codex-threads.py" "$@"
+exec python3 "${0:A:h}/lib/test-codex-threads.py" "$@"

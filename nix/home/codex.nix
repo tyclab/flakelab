@@ -11,32 +11,8 @@
 }:
 let
   inherit (flakelab) installCodex flakelabDefer;
-  launcherDir = "$HOME/.local/share/flakelab/codex/bin";
 in
 {
-  home.file = lib.optionalAttrs installCodex {
-    ".local/share/flakelab/codex/bin/codex" = {
-      executable = true;
-      text =
-        builtins.replaceStrings
-          [ "#!/usr/bin/env bash" "@python@" "@companion@" "@fzf@" ]
-          [
-            "#!${pkgs.bash}/bin/bash"
-            "${pkgs.python3}/bin/python3"
-            "${../../files/scripts}/lib/codex_context_window.py"
-            "${lib.getExe pkgs.fzf}"
-          ]
-          (builtins.readFile ../../files/scripts/codex-start-launcher);
-    };
-  };
-  # Claude's mkBefore comes first, then this launcher, then the native tools.
-  home.sessionPath = lib.mkOrder 750 (lib.optional installCodex launcherDir);
-  programs.zsh.envExtra = lib.mkAfter (
-    lib.optionalString installCodex ''
-      export PATH="${launcherDir}:$PATH"
-    ''
-  );
-
   # nixpkgs lags upstream; `codex update` runs this same installer, so it installs once and updates after. Static: no nix-ld.
   home.activation.installCodexCli = lib.hm.dag.entryAfter [ "writeBoundary" "flakelabWarnReset" ] (
     lib.optionalString installCodex ''
