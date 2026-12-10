@@ -43,7 +43,7 @@ while (( $# > 0 )); do
       echo "it runs in (WSL target only), the AI CLIs the overlay installs (Claude Code"
       echo "as the native ~/.local/bin/claude; Codex; with agy.enable agy as"
       echo "~/.local/bin/agy), with agy.enable the flakelab plugin as 'agy plugin"
-      echo "validate --strict' reads it (there with questions.enable or agy.instructions),"
+      echo "validate --strict' reads it (there with questions.enable, agy.instructions or agy.enable),"
       echo "a valid ~/.gemini/antigravity-cli/settings.json"
       echo "holding every rule and folder flakelab merged and read_file(/nix) and"
       echo "read_file(/run/current-system), without which agy's terminal sandbox runs"
@@ -125,7 +125,7 @@ esac
 CLAUDE_SETTINGS="${HOME}/.claude/settings.json"
 CLAUDE_NATIVE="${HOME}/.local/bin/claude"
 AGY_NATIVE="${HOME}/.local/bin/agy"
-# Whether the overlay writes agy's flakelab plugin (questions.enable or agy.instructions); unset, it is not required.
+# Whether the overlay writes agy's flakelab plugin (questions.enable, agy.instructions or agy.enable); unset, it is not required.
 AGY_PLUGIN="${FLAKELAB_AGY_PLUGIN:-false}"
 # The one competing install a box makes itself: ~/.npmrc's prefix.
 CLAUDE_NPM_GLOBAL="${HOME}/.npm-global/bin/claude"
@@ -420,10 +420,10 @@ _check_agy() {
   local sandbox='["read_file(/nix)","read_file(/run/current-system)"]' sandboxMissing sandboxRc
   if [[ ! -d "${plugin}" ]]; then
     if [[ "${AGY_PLUGIN}" == true ]]; then
-      log_fail "no flakelab plugin for agy at ${plugin}, which questions.enable or agy.instructions writes"
+      log_fail "no flakelab plugin for agy at ${plugin}, which questions.enable, agy.instructions or agy.enable writes"
       log_hint "flakelab update writes it"
     else
-      log_ok "note: no flakelab plugin for agy (questions.enable or agy.instructions writes it)"
+      log_ok "note: no flakelab plugin for agy (questions.enable, agy.instructions or agy.enable writes it)"
     fi
   elif [[ -x "${AGY_NATIVE}" ]]; then
     # stdout alone is the JSON report; agy's stderr line is the fallback finding.
