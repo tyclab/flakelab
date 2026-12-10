@@ -57,6 +57,11 @@ if ! command -v jq > /dev/null 2>&1; then
   print -r -u2 -- "  FAIL jq is required to run this suite"
   exit 1
 fi
+# The agy cases build agy's conversation list, a SQLite database, with it.
+if ! command -v sqlite3 > /dev/null 2>&1; then
+  print -r -u2 -- "  FAIL sqlite3 is required to run this suite"
+  exit 1
+fi
 
 mkdir -p "${BASE}/bin"
 cat > "${BASE}/bin/gitleaks" <<'FAKE_GITLEAKS'
@@ -4469,6 +4474,107 @@ no_scratch "no work file is left beside it"      "${AGS}"
 run_backup --state-only --force
 check    "the next run exits clean"              "${RC}" "0"
 same     "and places the whole transcript"       "${AG}/brain/${AGY_ID1}/.system_generated/logs/transcript_full.jsonl" "${AGS}/${AGY_ID1}.jsonl"
+
+# agy_summaries [<id> <workspace_uris> <parent>]...: agy's conversation list,
+# conversation_summaries.db in WAL mode as agy keeps it, one row per triple.
+agy_summaries() {
+  local db="${AG}/conversation_summaries.db"
+  local sql="PRAGMA journal_mode=wal; CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY,
+    title TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER);"
+  rm -f -- "${db}" "${db}-wal" "${db}-shm"
+  while (( $# >= 3 )); do
+    sql+="INSERT INTO conversation_summaries VALUES ('$1', 'a title', '$2', '$3', 0);"
+    shift 3
+  done
+  sqlite3 "${db}" "${sql}" > /dev/null
+}
+agy_list() { sqlite3 "${AG}/conversation_summaries.db" "$1" > /dev/null }
+AGY_ID4=44444444-4444-4444-8444-444444444444
+
+print -r -- "each agy conversation's workspace folders and parent go beside its copy, from agy's own list"
+state_fixture agy-meta
+TRANSCRIPTS=1
+agy_home
+AGS="${FIX_STATE}/agy/conversations"
+agy_conversation "${AGY_ID2}" '{"created_at":"2026-09-23T11:00:00Z","step_index":0}'
+agy_conversation "${AGY_ID3}" '{"created_at":"2026-09-23T12:00:00Z","step_index":0}'
+agy_conversation "${AGY_ID4}" '{"created_at":"2026-09-23T13:00:00Z","step_index":0}'
+agy_summaries "${AGY_ID1}" '["file:///work/caf%C3%A9%20project","file:///work/other"]' '' \
+  "${AGY_ID2}" '["file:///work/caf%C3%A9%20project"]' "${AGY_ID1}" \
+  "${AGY_ID3}" '' ''
+run_backup --state-only --force
+check    "the run exits clean"                   "${RC}" "0"
+check    "a conversation's folders, decoded, in agy's order, without a parent" \
+  "$(< "${AGS}/${AGY_ID1}.meta.json")" '{"workspaces":["/work/café project","/work/other"],"parent":null}'
+check    "a subagent's names its parent"         "$(< "${AGS}/${AGY_ID2}.meta.json")" \
+  "{\"workspaces\":[\"/work/café project\"],\"parent\":\"${AGY_ID1}\"}"
+check    "one agy lists without a folder has none" "$(< "${AGS}/${AGY_ID3}.meta.json")" '{"workspaces":[],"parent":null}'
+is_file  "a conversation agy does not list has its copy" "${AGS}/${AGY_ID4}.jsonl"
+absent   "and no metadata"                       "${AGS}/${AGY_ID4}.meta.json"
+check    "the metadata is owner-only"            "$(stat -c '%a' "${AGS}/${AGY_ID1}.meta.json")" "600"
+no_scratch "no work file is left beside it"      "${AGS}"
+contains "the run counts what it wrote"          "${OUT}" "agy conversation metadata: 3 written"
+check    "agy's database is left as it was"      "$(sqlite3 "${AG}/conversation_summaries.db" 'SELECT count(*) FROM conversation_summaries')" "3"
+touch -d '2 days ago' -- "${AGS}/${AGY_ID1}.meta.json" "${AGS}/${AGY_ID2}.jsonl"
+meta_before="$(mtime_ns "${AGS}/${AGY_ID1}.meta.json")"
+copy_before="$(mtime_ns "${AGS}/${AGY_ID2}.jsonl")"
+rm -f -- "${AGS}/${AGY_ID2}.meta.json"
+run_backup --state-only --force
+check    "the next run exits clean"              "${RC}" "0"
+check    "metadata that has not changed is not written again" "$(mtime_ns "${AGS}/${AGY_ID1}.meta.json")" "${meta_before}"
+is_file  "a copy already there gets the metadata it lacks" "${AGS}/${AGY_ID2}.meta.json"
+check    "without being copied again"            "$(mtime_ns "${AGS}/${AGY_ID2}.jsonl")" "${copy_before}"
+contains "and is the one counted"                "${OUT}" "agy conversation metadata: 1 written"
+agy_list "UPDATE conversation_summaries SET workspace_uris = '[\"file:///work/moved\"]' WHERE conversation_id = '${AGY_ID1}';
+  UPDATE conversation_summaries SET workspace_uris = '', parent_conversation_id = '' WHERE conversation_id = '${AGY_ID2}';
+  DELETE FROM conversation_summaries WHERE conversation_id = '${AGY_ID3}'"
+run_backup --dry-run --state-only
+contains "a dry run names what it would write"   "${OUT}" "Would write ${AGS}/${AGY_ID1}.meta.json"
+check    "and writes nothing"                    "$(mtime_ns "${AGS}/${AGY_ID1}.meta.json")" "${meta_before}"
+run_backup --state-only --force
+check    "a run after agy's list changed exits clean" "${RC}" "0"
+check    "a changed folder list is written"      "$(< "${AGS}/${AGY_ID1}.meta.json")" '{"workspaces":["/work/moved"],"parent":null}'
+check    "an emptied one keeps what was known"   "$(< "${AGS}/${AGY_ID2}.meta.json")" \
+  "{\"workspaces\":[\"/work/café project\"],\"parent\":\"${AGY_ID1}\"}"
+check    "one agy no longer lists keeps its metadata" "$(< "${AGS}/${AGY_ID3}.meta.json")" '{"workspaces":[],"parent":null}'
+
+print -r -- "no agy metadata for a transcript the copy step skips"
+state_fixture agy-meta-skipped
+TRANSCRIPTS=1
+agy_home
+AGS="${FIX_STATE}/agy/conversations"
+agy_conversation "${AGY_ID2}" '{"created_at":"2026-09-23T10:00:00Z","step_index":0}'
+mkdir -p "${BASE}/agy-meta-skipped/elsewhere"
+mv -- "${AG}/brain/${AGY_ID2}/.system_generated" "${BASE}/agy-meta-skipped/elsewhere/"
+ln -s -- "${BASE}/agy-meta-skipped/elsewhere/.system_generated" "${AG}/brain/${AGY_ID2}/.system_generated"
+FAKE_SPAN='one"} {"created_at'
+agy_conversation "${AGY_ID3}" '{"created_at":"2026-09-23T12:00:00Z","text":"one"}' \
+  '{"created_at":"2026-09-23T12:00:01Z","text":"two"}'
+agy_summaries "${AGY_ID1}" '["file:///work/a"]' '' "${AGY_ID2}" '["file:///work/b"]' '' \
+  "${AGY_ID3}" '["file:///work/c"]' ''
+run_backup --state-only --force
+check    "the run exits clean"                   "${RC}" "0"
+is_file  "a conversation copied has its metadata" "${AGS}/${AGY_ID1}.meta.json"
+absent   "one reached through a link has none"   "${AGS}/${AGY_ID2}.meta.json"
+absent   "nor a copy"                            "${AGS}/${AGY_ID2}.jsonl"
+absent   "one held back whole has none"          "${AGS}/${AGY_ID3}.meta.json"
+absent   "nor a copy"                            "${AGS}/${AGY_ID3}.jsonl"
+
+print -r -- "an agy conversation list that cannot be read writes no metadata and fails the run, the copies still go"
+state_fixture agy-meta-unreadable
+TRANSCRIPTS=1
+agy_home
+AGS="${FIX_STATE}/agy/conversations"
+print -r -- "not a database" > "${AG}/conversation_summaries.db"
+run_backup --state-only --force
+check    "the run fails"                         "${RC}" "1"
+contains "and says why"                          "${OUT}" "Could not read agy's conversation list; no conversation metadata written this run"
+is_file  "the copy is placed"                    "${AGS}/${AGY_ID1}.jsonl"
+absent   "without metadata"                      "${AGS}/${AGY_ID1}.meta.json"
+rm -f -- "${AG}/conversation_summaries.db"
+run_backup --state-only --force
+check    "without a list at all the run exits clean" "${RC}" "0"
+absent   "and writes no metadata"                "${AGS}/${AGY_ID1}.meta.json"
 
 print -r -- "one secret in two agy conversations is held per conversation and scrubbed from each"
 state_fixture agy-review

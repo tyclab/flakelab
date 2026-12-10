@@ -10,14 +10,18 @@ set -uo pipefail
 # <FLAKELAB_STATE_ROOT>/agy/conversations/<uuid>.jsonl. A conversation goes when
 # its last change (the transcript's last `created_at`, the database's and the
 # transcript's mtimes, whichever is newest) is older than AGY_CLEANUP_PERIOD_DAYS
-# days, that copy is complete (transcript_copy_complete), and, read just before
-# the delete, no process holds its database, presence lock or transcript open.
+# days, that copy is complete (transcript_copy_complete), while its database is
+# there its <uuid>.meta.json is beside the copy (agy's clean takes it out of
+# conversation_summaries.db, the one place that names its workspace and
+# parent), and, read just before the delete, no process holds its database,
+# presence lock or transcript open.
 # The database goes through `agy conversations clean`, which also drops its
 # title from agy's list and skips a conversation agy has open; the folder,
 # which agy leaves, goes after it. Nothing is pulled back, so a cleaned
 # conversation stays gone here. Everything else stays and is counted: held
 # open, changed during the check, of unreadable age or with a link on the way
-# to its files as young; without a transcript or a complete copy as unsynced.
+# to its files as young; without a transcript, a complete copy or, while its
+# database is there, the metadata beside it as unsynced.
 # One line out, counts only:
 #   agy-cleanup: scanned=N deleted=N kept_unsynced=N kept_young=N
 # Nothing else reaches stdout or stderr: a tool's message would name a path.
@@ -123,7 +127,8 @@ for id in "${(@ko)IDS}"; do
     kept_young+=1
     continue
   fi
-  if [[ ! -f "${tx}" ]] || ! transcript_copy_complete "${tx}" "${TX_STATE}/${id}.jsonl"; then
+  if [[ ! -f "${tx}" ]] || ! transcript_copy_complete "${tx}" "${TX_STATE}/${id}.jsonl" \
+    || [[ -e "${db}" && ! -f "${TX_STATE}/${id}.meta.json" ]]; then
     kept_unsynced+=1
     continue
   fi

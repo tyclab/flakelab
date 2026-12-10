@@ -107,8 +107,12 @@ conversation() {
   touch -d "@$(( NOW - ${3:-30} * 86400 ))" -- "${t}" "${AG}/conversations/$1".db{,-wal,-shm}
 }
 
-# synced <id>: its state-root copy, byte for byte, as the push leg leaves it.
-synced() { cp -- "$(tx "$1")" "${ST}/$1.jsonl" }
+# synced <id>: its state-root copy, byte for byte, and the metadata beside it,
+# as the push leg leaves them.
+synced() {
+  cp -- "$(tx "$1")" "${ST}/$1.jsonl"
+  print -r -- '{"workspaces":["/work/project"],"parent":null}' > "${ST}/$1.meta.json"
+}
 
 run() {
   OUT="$(env FLAKELAB_HOME_DIR="${H}" FLAKELAB_STATE_ROOT="${S}" FLAKELAB_PROC_ROOT="${P}" \
@@ -356,6 +360,23 @@ RUN_PATH="${NOAGY_PATH}" run
 check   "the run exits 0"                       "${RC}" "0"
 absent  "the brain folder goes"                 "${AG}/brain/${ID1}"
 check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
+
+print -r -- "a complete copy without its metadata keeps a conversation that still has its database"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+rm -f -- "${ST}/${ID1}.meta.json"
+run
+check   "the run exits 0"                       "${RC}" "0"
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+present "and the brain folder"                  "${AG}/brain/${ID1}"
+check   "agy is not called"                     "${CALLS}" ""
+check   "it counts as unsynced"                 "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+rm -f -- "${AG}/conversations/${ID1}".db{,-wal,-shm}
+RUN_PATH="${NOAGY_PATH}" run
+absent  "its brain folder goes once the database is gone: nothing names it any more" "${AG}/brain/${ID1}"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
+present "the copy stays"                        "${ST}/${ID1}.jsonl"
 
 print -r -- "a database without a transcript stays: there is no copy to prove"
 fresh

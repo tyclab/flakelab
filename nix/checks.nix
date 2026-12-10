@@ -168,6 +168,7 @@ in
   # symlink restore fails on an unpatched 3.5.2.
   nix-backup = suiteCheckWith [
     self.nixosConfigurations.default.pkgs.flakelab-rsync
+    pkgs.sqlite
   ] "nix-backup";
   # No overlay may change what the kernel is built from: a plain NixOS host then
   # compiles its kernel on every update instead of fetching it. An override of
