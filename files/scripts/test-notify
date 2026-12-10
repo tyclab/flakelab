@@ -259,6 +259,32 @@ rm -f -- "${RENDER}"
 print -r -- ""
 run --help
 check "--help exits 0" "${RC}" "0"
+print -r -- ""
+print -r -- "a question dialog the question hook already pushed"
+# flakelab-questions --hook keeps <runtime dir>/flakelab-questions/<session id> fresh while its pushes wait.
+export XDG_RUNTIME_DIR="${BASE}/run"
+mkdir -p "${XDG_RUNTIME_DIR}/flakelab-questions"
+touch "${XDG_RUNTIME_DIR}/flakelab-questions/11111111-2222-3333-4444-555555555555"
+# The dialog's own prompt names no tool (Claude Code 2.1.341).
+QUESTION_HOOK="${CLAUDE_HOOK/ to use Bash/}"
+NOTIFY_WEBHOOK_URL="${HOOK_URL}" run_in "${QUESTION_HOOK}"
+check "its permission prompt exits 0" "${RC}" "0"
+check "and sends nothing" "$(logged)${OUT}${ERR}" ""
+NOTIFY_WEBHOOK_URL="${HOOK_URL}" run_in "${CLAUDE_HOOK}"
+contains "a tool's permission prompt in that session is still sent" "$(logged)" "permission to use Bash"
+NOTIFY_WEBHOOK_URL="${HOOK_URL}" run_in "${QUESTION_HOOK/permission_prompt/idle_prompt}"
+contains "and so is another event of that session" "$(logged)" "idle_prompt"
+NOTIFY_WEBHOOK_URL="${HOOK_URL}" run_in "${QUESTION_HOOK/5555\"/5556\"}"
+contains "and another session's question dialog" "$(logged)" "permission_prompt"
+touch -d '2 minutes ago' "${XDG_RUNTIME_DIR}/flakelab-questions/11111111-2222-3333-4444-555555555555"
+NOTIFY_WEBHOOK_URL="${HOOK_URL}" run_in "${QUESTION_HOOK}"
+contains "a marker the hook stopped refreshing no longer holds the push back" "$(logged)" "permission_prompt"
+unset XDG_RUNTIME_DIR
+TMPDIR="${BASE}/tmp" && mkdir -p "${TMPDIR}/flakelab-questions" && touch "${TMPDIR}/flakelab-questions/11111111-2222-3333-4444-555555555555"
+NOTIFY_WEBHOOK_URL="${HOOK_URL}" TMPDIR="${TMPDIR}" run_in "${QUESTION_HOOK}"
+check "without a runtime directory the marker is looked for under TMPDIR, as the hook writes it" "$(logged)" ""
+unset TMPDIR
+
 run --bogus
 check "an unknown option exits 2" "${RC}" "2"
 run --title

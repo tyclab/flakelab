@@ -103,7 +103,7 @@ let
     {
       claude = pkgs.writeText "claude-md-managed.md" (
         read "agent-instructions.md"
-        + lib.optionalString cfg.questions.enable (read "question-instructions.md")
+        + lib.optionalString cfg.questions.enable (read "claude/question-instructions.md")
         + "\n"
         + target
         + "\n"

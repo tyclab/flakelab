@@ -264,6 +264,8 @@ in
       grep -q '^## Permissions and auto mode$' "$claude"
       grep -q 'AskUserQuestion' "$claude"
       grep -q 'ask_question' "$claude"
+      grep -q '^Ask decisions with the native AskUserQuestion dialog, up to four in one call' "$claude"
+      grep -q 'ask with flakelab-questions `ask_question`' "$claude"
       if grep -q 'Permissions and auto mode' "$codex"; then exit 1; fi
       if grep -q 'AskUserQuestion' "$codex"; then exit 1; fi
       if grep -q 'ask_question' "$codex"; then exit 1; fi
@@ -353,6 +355,14 @@ in
         jq -e '.mcpServers.questions | .env.FLAKELAB_QUESTIONS_AGENT == "agy" and .timeoutSeconds == 1560 and (.command | endswith("/bin/flakelab-questions"))' ${
           hm.home.file.".gemini/config/plugins/flakelab/mcp_config.json".source
         }
+        # agy cancels the tool's dialog and its own question has no phone: the plugin's always-on rule says so.
+        grep -q '^Use flakelab-questions `ask_question` for decisions' ${
+          hm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
+        }
+        grep -q 'MCP server `flakelab_questions`' ${
+          hm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
+        }
+        toml2json ${codexSettings} | jq -e '.developer_instructions | contains("the recommendation with its reason on its") and (contains("AskUserQuestion") | not)'
         config="$(grep -o '/nix/store/[^ ]*-flakelab-mcp.json' "$(jq -r .mcpServers.fixture.command "$fixtureHome/.claude.json")")"
         jq -e '.gateway == "operator@devbox" and .servers.fixture.callbackPort == 18871' "$config"
         jq -e '.nativeServers["native-fixture"] | .tokenEnv == "FIXTURE_KEY" and .clientsAgree and .claudeEnabled and .codexEnabled' "$config"
@@ -700,6 +710,10 @@ in
         modules = [ { flakelab.claudeAutoMemory = false; } ];
       };
       entryMemoryOff = entry "claude-settings-memory-off-activation" memoryOff;
+      asking = later.extendModules {
+        modules = [ { flakelab.questions.enable = true; } ];
+      };
+      entryAsking = entry "claude-settings-asking-activation" asking;
     in
     pkgs.runCommandLocal "flakelab-check-claude-settings-prune"
       {
@@ -793,6 +807,16 @@ in
         jq -e '.statusLine.command == "my-statusline"' "$settings" > /dev/null
         bash -euo pipefail ${entryLater}
         jq -e '.statusLine.command == "my-statusline"' "$settings" > /dev/null
+
+        echo "questions.enable adds the hook on Claude Code's own question dialog once, and a box without it drops it; the user's own hook on that event stays"
+        fresh question-hook
+        echo '{"hooks":{"PermissionRequest":[{"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]}]}}' > "$settings"
+        bash -euo pipefail ${entryAsking}
+        bash -euo pipefail ${entryAsking}
+        jq -e '.hooks.PermissionRequest | length == 2 and .[0].hooks[0].command == "mine"' "$settings" > /dev/null
+        jq -e '.hooks.PermissionRequest[1] | .matcher == "AskUserQuestion" and (.hooks | length == 1) and .hooks[0].timeout == 1560 and (.hooks[0].command | test("^/nix/store/[^/ ]+-flakelab-questions/bin/flakelab-questions --hook$"))' "$settings" > /dev/null
+        bash -euo pipefail ${entryLater}
+        jq -e '.hooks.PermissionRequest == [{"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]}]' "$settings" > /dev/null
 
         echo "a settings.json jq cannot read warns and keeps the record"
         fresh failed-merge

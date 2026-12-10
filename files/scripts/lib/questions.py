@@ -1,4 +1,5 @@
-"""Shared stdio MCP question tool for Claude and Codex; no background observer."""
+"""Shared stdio MCP question tool for Claude, Codex and agy, and the hook that sends Claude Code's own
+question dialog to the same inbox; no background observer."""
 
 import itertools
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import signal
 import socket
 import sys
 import textwrap
@@ -21,11 +23,11 @@ INSTRUCTIONS = (
     "Use ask_question for a necessary clarification or decision, not routine progress "
     "or permission already given. The user answers from what each surface shows: the "
     "terminal dialog shows three lines (the question, then the numbered options); the "
-    "phone and watch push shows the question and, for one or two options, one button "
-    "each; context is shown in full only in the Home Assistant inbox record. So the "
-    "question's first line names the target and decision, and the question itself carries, "
-    "brief and on point, each option's pros and cons, the decision's impact including "
-    "downstream effects elsewhere, and a recommendation. Keep only nonessential validation "
+    "phone and watch push shows the question from its start and, for one or two options, one "
+    "button each; context is shown in full only in the Home Assistant inbox record. So the "
+    "question's first line names the target and decision and its second line the recommendation "
+    "with its reason; then, brief and on point, each option's pros and cons and the decision's "
+    "impact including downstream effects elsewhere. Keep only nonessential validation "
     "details in context. Prefer "
     "two action labels of 1-3 words, aiming for 20 characters or fewer; keep the target "
     "in the question, not repeated in each label. The first terminal or phone answer wins. "
@@ -37,13 +39,30 @@ INSTRUCTIONS = (
     "is answered or failed, naming each one's answer or error; ask the unanswered ones "
     "again. Tool permissions use native approval flows."
 )
+# What a client does with the tool's dialog, said first: Claude Code has a dialog of its own that shows a whole
+# decision and that the hook below carries to the phone; agy answers the dialog request with a cancel at once.
+BY_AGENT = {
+    "claude": "In an interactive Claude Code session ask with the native AskUserQuestion dialog, not with this "
+              "tool: it shows every decision whole, up to four as tabs, and flakelab sends it to the phone and "
+              "watch as well. ask_question is for a session without a terminal dialog, such as claude -p. ",
+    "agy": "agy shows no terminal dialog for this tool, so before the call write the decision, the recommendation "
+           "and each option's pros and cons in your message, as a table for several decisions. Your built-in "
+           "ask_question does not reach the phone. ",
+}
+
+
+def instructions(agent):
+    return BY_AGENT.get(agent, "") + INSTRUCTIONS
+
+
 QUESTION = {"type": "string", "minLength": 1, "maxLength": 12000,
             "description": "One decision, answerable alone, without context or earlier messages. "
                            "Its first line names the target and decision, e.g. 'Deploy the tested "
-                           "release now?'; a collapsed phone push shows only that line. Then, "
-                           "brief and on point, each option's pros and cons, the decision's impact "
-                           "including downstream effects elsewhere, and a recommendation. Only "
-                           "nonessential validation details belong in context."}
+                           "release now?'; a collapsed phone push shows only that line. Its second "
+                           "line is the recommendation with its reason: the terminal dialog and the "
+                           "push show the start of the question. Then, brief and on point, each "
+                           "option's pros and cons and the decision's impact including downstream "
+                           "effects elsewhere. Only nonessential validation details belong in context."}
 CONTEXT = {"type": "string", "maxLength": 24000,
            "description": "Optional background. The phone and watch never show it, the terminal at "
                           "most its first line; only the inbox record shows it in full, so nothing "
@@ -522,7 +541,7 @@ class Server:
             self.send(ident, {"protocolVersion": "2025-06-18",
                               "capabilities": {"tools": {}},
                               "serverInfo": {"name": "flakelab-questions", "version": "1.0.0"},
-                              "instructions": INSTRUCTIONS})
+                              "instructions": instructions(self.agent)})
         elif method == "tools/list":
             self.send(ident, {"tools": [TOOL]})
         elif method == "ping":
@@ -584,10 +603,199 @@ class OneQuestion(Server):
             self.close()
 
 
+def dialog_record(question, index, count):
+    """One question of Claude Code's dialog as its inbox record: the text, a line for each option that needs
+    one, and the options that become phone buttons.
+
+    An option's description is its pros and cons, so it gets a line. With more than two options, or when
+    several may apply, the phone offers no buttons and every option gets a line; several picks are a typed reply.
+    """
+    options = [o for o in question.get("options") or [] if isinstance(o, dict) and str(o.get("label", "")).strip()]
+    several = bool(question.get("multiSelect"))
+    listed = several or len(options) > 2
+    lines = [str(question["question"]).strip()]
+    lines += [f"{o['label']}: {o['description']}" if o.get("description") else str(o["label"])
+              for o in options if listed or o.get("description")]
+    if several:
+        lines.append("Several may apply: reply with the ones you pick.")
+    label = f"[{index + 1}/{count}] " if count > 1 else ""
+    return {"question": (label + "\n".join(lines))[:12000],
+            "options": [] if several else [str(o["label"])[:300] for o in options[:8]]}
+
+
+class Transcript:
+    """Does the session's transcript hold this dialog's result?
+
+    Claude Code writes the AskUserQuestion call while the dialog is open or when it closes, and the call's
+    result once it is closed, answered or rejected. It does not stop a hook when the terminal answers, so
+    these rows are how the hook learns of it. The call can be on disk before the hook looks: the first look
+    reads the end of the file as it stands for a call with these questions that has no result yet, and every
+    later look what was appended. Only assistant and user rows count: other rows repeat message content.
+    """
+
+    TAIL = 4 * 1024 * 1024
+
+    def __init__(self, path, texts):
+        self.path, self.texts, self.rest, self.calls, self.offset = path, texts, b"", set(), None
+        self.closed()
+
+    def closed(self):
+        try:
+            size = os.path.getsize(self.path)
+        except (OSError, TypeError):
+            return False
+        # The first look, or a file written anew: an earlier dialog with the same questions and its result
+        # are history, not this dialog's end.
+        history = self.offset is None or size < self.offset
+        if history:
+            self.offset, self.rest, self.calls = max(0, size - self.TAIL), b"", set()
+        try:
+            with open(self.path, "rb") as handle:
+                handle.seek(self.offset)
+                data = handle.read()
+        except OSError:
+            return False
+        self.offset += len(data)
+        *rows, self.rest = (self.rest + data).split(b"\n")
+        for raw in rows:
+            try:
+                row = json.loads(raw)
+                content = row["message"]["content"] if row.get("type") in ("assistant", "user") else None
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            for block in content if isinstance(content, list) else []:
+                if not isinstance(block, dict):
+                    continue
+                asked = block.get("input")
+                asked = asked.get("questions") if isinstance(asked, dict) else None
+                if block.get("type") == "tool_use" and block.get("name") == "AskUserQuestion":
+                    if isinstance(asked, list) and [q.get("question") for q in asked
+                                                    if isinstance(q, dict)] == self.texts:
+                        self.calls.add(block.get("id"))
+                elif block.get("type") == "tool_result" and block.get("tool_use_id") in self.calls:
+                    if not history:
+                        return True
+                    self.calls.discard(block.get("tool_use_id"))
+        return False
+
+
+class DialogHook:
+    """Claude Code's PermissionRequest hook on its own AskUserQuestion dialog; the hook's JSON on stdin.
+
+    Each question of the dialog also goes to the inbox, so to phone and watch. Once the inbox holds an answer
+    to every one, the hook answers the dialog with them: Claude Code runs the hook beside the open dialog and
+    takes the first of the two. Every other end prints nothing, which leaves the dialog to the terminal, and
+    takes the pushes down: the terminal closed the dialog, Claude Code stopped the hook, the session is gone,
+    the inbox stayed unreachable or ended a record, or the inbox lifetime is over.
+
+    Every record is polled until the end, answered ones too: the inbox expires a record nobody polls. While
+    the pushes wait the hook keeps a marker fresh under the runtime directory, named by the session id, so
+    `flakelab notify` does not add its own push for the same dialog.
+    """
+
+    def __init__(self, agent, output=sys.stdout, transport=Transport, interval=3, timeout=1500, outage=60,
+                 runtime=None, signals=()):
+        self.agent, self.output, self.transport, self.signals = agent, output, transport, signals
+        self.interval, self.timeout, self.outage = interval, timeout, outage
+        # The directory `notify` looks in: both read the same two variables.
+        self.runtime = Path(runtime or os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("TMPDIR") or "/tmp")
+
+    def marker(self, event):
+        session = event.get("session_id")
+        if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", session):
+            return None
+        return self.runtime / "flakelab-questions" / session
+
+    @staticmethod
+    def mark(marker, waiting):
+        """Refresh or remove the marker; a runtime directory that cannot be written costs only notify's hint."""
+        try:
+            if marker and waiting:
+                marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                marker.touch()
+            elif marker:
+                marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def run(self, source=sys.stdin):
+        try:
+            event = json.load(source)
+            asked = event["tool_input"]["questions"] if event.get("tool_name") == "AskUserQuestion" else []
+            records = [{"id": str(uuid.uuid4()), "token": secrets.token_hex(32), "text": question["question"],
+                        **dialog_record(question, index, len(asked))} for index, question in enumerate(asked)]
+            marker = self.marker(event)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return
+        if not records:
+            return
+        transcript = Transcript(event.get("transcript_path"), [record["text"] for record in records])
+        where = {"agent": self.agent, "project": event.get("cwd") or project(), "host": socket.gethostname()}
+        parent, deadline = os.getppid(), time.monotonic() + self.timeout
+        transport, created, answers, down_since, answered = None, set(), {}, None, False
+        try:
+            transport = self.transport()
+            while time.monotonic() < deadline and os.getppid() == parent and not transcript.closed():
+                try:
+                    for record in records:
+                        auth = {"id": record["id"], "token": record["token"]}
+                        reply = transport.post({**auth, "op": "poll"} if record["id"] in created else {
+                            **auth, "op": "create", "question": record["question"], "options": record["options"],
+                            "context": "", **where})
+                        created.add(record["id"])
+                        if reply["status"] == "answered":
+                            answers[record["id"]] = reply["answer"]
+                        elif reply["status"] != "pending":
+                            return
+                    down_since = None
+                except ConnectionError:
+                    down_since = down_since or time.monotonic()
+                    if not created or time.monotonic() - down_since > self.outage:
+                        return
+                if len(answers) == len(records):
+                    self.output.write(json.dumps({"hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest", "decision": {"behavior": "allow", "updatedInput": {
+                            **event["tool_input"],
+                            "answers": {record["text"]: answers[record["id"]] for record in records}}}}}) + "\n")
+                    self.output.flush()
+                    answered = True
+                    return
+                if created:
+                    self.mark(marker, True)
+                time.sleep(self.interval)
+        except (ValueError, ConnectionError, KeyError, TypeError, AttributeError, OSError):
+            pass  # an inbox that rejects a record or is not configured: the dialog stays the terminal's
+        finally:
+            # A second stop signal must not cut this short and leave a push on the phone.
+            for number in self.signals:
+                signal.signal(number, signal.SIG_IGN)
+            # Every record, created as far as the hook knows or not: a create whose reply was lost, or that a
+            # stop interrupted, is in the inbox all the same. The inbox refuses an id it never saw.
+            for record in records if transport else []:
+                try:
+                    transport.post({"id": record["id"], "token": record["token"],
+                                    "op": "delivered" if answered else "cancel"}, timeout=5)
+                except (ConnectionError, ValueError):
+                    pass
+            self.mark(marker, False)
+
+
+SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+def stop(*_):
+    sys.exit(0)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--ask"]:
         OneQuestion(os.environ.get("FLAKELAB_QUESTIONS_AGENT", "tycswap")).run()
+    elif sys.argv[1:] == ["--hook"]:
+        # Claude Code stops a hook whose dialog was cancelled with SIGTERM: leave through the clean-up.
+        for number in SIGNALS:
+            signal.signal(number, stop)
+        DialogHook(os.environ.get("FLAKELAB_QUESTIONS_AGENT", "claude"), signals=SIGNALS).run()
     elif sys.argv[1:]:
-        sys.exit("usage: flakelab-questions [--ask]")
+        sys.exit("usage: flakelab-questions [--ask | --hook]")
     else:
         Server(os.environ.get("FLAKELAB_QUESTIONS_AGENT", "agent")).run()

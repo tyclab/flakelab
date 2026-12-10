@@ -394,6 +394,25 @@ one held for approval (#450's got none): auto-merge merges with the token that
 armed it, the workflow's `GITHUB_TOKEN`, and its push starts no workflow. The
 pull request's head is the same tree, tested on an up-to-date branch.
 
+## A question dialog shows three lines, or nothing
+
+Measured 2026-12-10 with a test server, Claude Code 2.1.341 and agy 1.5.28.
+
+- **Claude Code** shows three lines of an MCP dialog's message, each cut at the
+  terminal width, then `… (+N more lines)`, and no key expands it
+  (anthropics/claude-code #102766). A field's title and description are cut to
+  one line (#115884). So `ask_question` cannot show a decision whole there;
+  Claude sessions ask with Claude Code's own dialog, which flakelab's hook
+  carries to the phone (`remote-sessions.md`).
+- **agy** declares the dialog capability and answers every dialog request of a
+  stdio server with `cancel` in the same second, without showing one. An
+  `ask_question` from agy therefore reaches the phone and the inbox only; at
+  the keyboard, Esc and a typed answer. agy's own question tool shows a
+  decision whole but nothing can answer it from the inbox: agy's hooks run
+  before or after a tool, not beside an open dialog.
+- **The phone push** carries the first 1,000 bytes of a question (hatyc,
+  `flakelab_questions`); the inbox record shows all of it.
+
 ## Known limitations
 
 Not bugs — things the flake does not do yet:

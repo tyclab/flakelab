@@ -102,6 +102,14 @@ case "$MODE" in
       kind="$(print -r -- "$doc" | jq -r '.notification_type // .hook_event_name')"
       sid="$(print -r -- "$doc" | jq -r '.session_id // empty')"
       msg="$(print -r -- "$doc" | jq -r '.message // empty')"
+      # Claude Code's own question dialog raises permission_prompt too, with a message that names no tool.
+      # The question hook (flakelab-questions --hook) has pushed its questions by then and keeps a marker
+      # fresh while it waits: a second push for the same dialog says less. A tool's prompt in that session,
+      # or no fresh marker, as when the inbox was unreachable, and this push goes out.
+      if [[ "$kind" == permission_prompt && "$msg" == "Claude needs your permission" && "$sid" =~ '^[A-Za-z0-9_-]+$' ]]; then
+        waiting=( "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/flakelab-questions"/${sid}(Nms-30) )
+        (( ${#waiting} )) && exit 0
+      fi
       TITLE="$(ascii "claude - ${${cwd:t}:-claude}")"
       MESSAGE="${kind}${msg:+: $(short "$msg")}"
       [[ -n "$cwd" ]] && MESSAGE+=$'\n'"in ${cwd}"

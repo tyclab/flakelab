@@ -44,14 +44,26 @@ flakelab sessions --open                # afterwards
 
 ## Questions and notifications
 
-`flakelab.questions.enable = true;` registers the `flakelab-questions` server in
-Claude and Codex. Its `ask_question` tool shows a question as a terminal dialog
-and posts it to Home Assistant (the `flakelab_questions` integration from
-hatyc), which pushes it to the phone. The first answer wins.
+`flakelab.questions.enable = true;` sends an agent's question to Home Assistant
+(the `flakelab_questions` integration from hatyc), which pushes it to the phone
+and the watch. The first answer wins. How it is asked depends on the client:
+
+- **Claude Code** asks with its own AskUserQuestion dialog: up to four decisions
+  as tabs, each shown whole. A PermissionRequest hook in `settings.json`
+  (`flakelab-questions --hook`) sends each one to the inbox while the dialog is
+  open. Answers to all of them on the phone answer the dialog; an answer in the
+  terminal takes the pushes down. A phone answer to only some of them does not
+  count. `flakelab notify` sends no second push for such a dialog.
+- **Codex and agy** ask with the `ask_question` tool of the `flakelab-questions`
+  server (agy: the plugin `flakelab`, with a rule that names the tool). Codex
+  shows it as a terminal dialog as well; agy shows none (`known-issues.md`).
+  Claude Code has the tool too, for a session without a terminal dialog
+  (`claude -p`); its dialog there shows three lines of a question.
 
 - An answer is not an approval grant; tool permissions keep their own dialogs.
-- A question expires after 25 minutes without an answer; an expired or cancelled
-  call returns no answer.
+- A push expires after 25 minutes without an answer. An expired or cancelled
+  `ask_question` call returns no answer; Claude Code's own dialog stays open in
+  the terminal.
 - The webhook address (`NOTIFY_WEBHOOK_URL`) is a credential: it is read from
   the secrets at use time and never appears on a command line or in output.
   Keep `sopsKeyFiles.NOTIFY_WEBHOOK_URL = null;` so it stays out of the shell's

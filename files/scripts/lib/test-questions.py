@@ -868,5 +868,309 @@ class OneQuestionTests(unittest.TestCase):
                 self.assertEqual(transport.calls[-1]["op"], "cancel")
 
 
+class InboxFake:
+    """An inbox with the real one's lease: a pending or answered record nobody polls for LEASE requests expires.
+
+    `answers` maps a record's question text to its phone answer, given at the next poll; `lose_create` stores a
+    record and then fails the request, as a reply lost on the way does; `on_poll` runs before each poll.
+    """
+
+    LEASE = 12
+
+    def __init__(self):
+        self.calls, self.records, self.answers, self.tick = [], {}, {}, 0
+        self.down = self.reject = self.lose_create = False
+        self.on_poll = lambda: None
+
+    def ops(self, op):
+        return [call for call in self.calls if call["op"] == op]
+
+    def statuses(self):
+        return [record["status"] for record in self.records.values()]
+
+    def post(self, body, timeout=10):
+        self.calls.append(body)
+        if self.down:
+            raise ConnectionError("down")
+        self.tick += 1  # the lease counts requests the inbox handled, so an outage does not use it up
+        for record in self.records.values():
+            if record["status"] in {"pending", "answered"} and self.tick - record["seen"] > self.LEASE:
+                record["status"] = "expired"
+        if body["op"] == "create":
+            if self.reject:
+                raise questions.ProtocolError("rejected")
+            self.records.setdefault(body["id"], {"question": body["question"], "status": "pending", "seen": self.tick})
+            if self.lose_create:
+                raise ConnectionError("reply lost")
+        elif body["id"] not in self.records:
+            raise questions.ProtocolError("unknown question")
+        record = self.records[body["id"]]
+        if body["op"] == "poll":
+            self.on_poll()
+            if record["status"] == "pending" and record["question"] in self.answers:
+                record["status"] = "answered"
+        if body["op"] in {"create", "poll"} and record["status"] in {"pending", "answered"}:
+            record["seen"] = self.tick
+        elif body["op"] == "cancel" and record["status"] in {"pending", "answered"}:
+            record["status"] = "cancelled"
+        elif body["op"] == "delivered" and record["status"] == "answered":
+            record["status"] = "delivered"
+        return {"status": record["status"],
+                **({"answer": self.answers[record["question"]]} if record["status"] == "answered" else {})}
+
+
+class DialogHookTests(unittest.TestCase):
+    """The hook on Claude Code's own AskUserQuestion dialog: phone answers to every question answer the dialog;
+    any other end prints nothing and takes the pushes down."""
+
+    QUESTIONS = [
+        {"question": "Deploy the tested release now?\nRecommendation: deploy, the checks are green.",
+         "header": "Deploy", "multiSelect": False,
+         "options": [{"label": "Deploy", "description": "Pro: live today. Con: no soak."},
+                     {"label": "Wait", "description": "Pro: a day of soak. Con: the fix is late."}]},
+        {"question": "Which checks run first?", "header": "Checks", "multiSelect": True,
+         "options": [{"label": "Lint", "description": ""}, {"label": "Unit", "description": "fast"},
+                     {"label": "Live", "description": "slow"}]},
+    ]
+    FIRST = ("[1/2] " + QUESTIONS[0]["question"] + "\nDeploy: Pro: live today. Con: no soak."
+             "\nWait: Pro: a day of soak. Con: the fix is late.")
+    SECOND = ("[2/2] Which checks run first?\nLint\nUnit: fast\nLive: slow\n"
+              "Several may apply: reply with the ones you pick.")
+
+    def setUp(self):
+        self.inbox, self.output = InboxFake(), io.StringIO()
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.transcript = Path(self.dir.name) / "session.jsonl"
+        self.transcript.write_text(json.dumps({"type": "user", "message": {"content": "earlier"}}) + "\n")
+        self.marker = Path(self.dir.name) / "flakelab-questions" / "abc-123"
+
+    def event(self, asked=None, **extra):
+        return {"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion", "session_id": "abc-123",
+                "cwd": "/work/repo", "transcript_path": str(self.transcript),
+                "tool_input": {"questions": self.QUESTIONS if asked is None else asked}, **extra}
+
+    def hook(self, **options):
+        return questions.DialogHook("claude", self.output, lambda: self.inbox, interval=0.001,
+                                    **{"timeout": 1, "runtime": self.dir.name, **options})
+
+    def run_hook(self, event=None, **options):
+        self.hook(**options).run(io.StringIO(json.dumps(event or self.event())))
+
+    def in_thread(self, **options):
+        thread = threading.Thread(target=self.run_hook, kwargs=options)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.wait(lambda: len(self.inbox.records) == len(self.QUESTIONS), "the hook did not create its records")
+        return thread
+
+    def wait(self, reached, message):
+        for _ in range(1000):
+            if reached():
+                return
+            time.sleep(0.002)
+        self.fail(message)
+
+    def call_row(self, ident="toolu_1", asked=None, kind="assistant"):
+        return json.dumps({"type": kind, "message": {"content": [
+            {"type": "tool_use", "id": ident, "name": "AskUserQuestion",
+             "input": {"questions": self.QUESTIONS if asked is None else asked}}]}}) + "\n"
+
+    def result_row(self, ident="toolu_1", kind="user"):
+        return json.dumps({"type": kind, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": ident, "content": "answered or rejected"}]}}) + "\n"
+
+    def append(self, *rows):
+        with self.transcript.open("a") as handle:
+            handle.write("".join(rows))
+
+    def test_phone_answers_to_every_question_answer_the_dialog(self):
+        self.inbox.answers = {self.FIRST: "Wait"}
+        thread = self.in_thread(timeout=5)
+        # One of two answered: the dialog stays open, and the answered record is polled on, past the lease.
+        self.wait(lambda: len(self.inbox.ops("poll")) > 4 * InboxFake.LEASE, "the hook stopped polling")
+        self.assertEqual((self.output.getvalue(), self.inbox.statuses()), ("", ["answered", "pending"]))
+        self.inbox.answers[self.SECOND] = "Lint and Unit"
+        thread.join(2)
+        decision = json.loads(self.output.getvalue())["hookSpecificOutput"]
+        self.assertEqual(decision["hookEventName"], "PermissionRequest")
+        self.assertEqual(decision["decision"]["behavior"], "allow")
+        self.assertEqual(decision["decision"]["updatedInput"], {"questions": self.QUESTIONS, "answers": {
+            self.QUESTIONS[0]["question"]: "Wait", "Which checks run first?": "Lint and Unit"}})
+        self.assertEqual(self.inbox.statuses(), ["delivered", "delivered"])
+        self.assertEqual(self.inbox.ops("cancel"), [])
+        self.assertFalse(self.marker.exists())
+
+    def test_records_carry_what_the_phone_needs(self):
+        self.run_hook(timeout=0.01)
+        first, second = self.inbox.ops("create")
+        self.assertEqual((first["agent"], first["project"], first["context"]), ("claude", "/work/repo", ""))
+        self.assertEqual((first["question"], first["options"]), (self.FIRST, ["Deploy", "Wait"]))
+        # Several may apply, or more than two options: no buttons, every option on its own line.
+        self.assertEqual((second["question"], second["options"]), (self.SECOND, []))
+        self.assertNotEqual(first["id"], second["id"])
+        one = dict(self.QUESTIONS[0], options=self.QUESTIONS[0]["options"] + [{"label": "Later"}])
+        self.assertEqual(questions.dialog_record(one, 0, 1)["question"].splitlines()[-1], "Later")
+        self.assertEqual(questions.dialog_record(one, 0, 1)["options"], ["Deploy", "Wait", "Later"])
+
+    def test_a_record_stays_within_what_the_inbox_takes(self):
+        many = {"question": "q" * 13000, "options": [{"label": str(n) * 400} for n in range(10)]}
+        record = questions.dialog_record(many, 3, 4)
+        self.assertEqual((len(record["question"]), record["question"][:7]), (12000, "[4/4] q"))
+        self.assertEqual((len(record["options"]), {len(option) for option in record["options"]}), (8, {300}))
+
+    def test_a_terminal_answer_takes_the_pushes_down_without_output(self):
+        # Claude Code writes the call when the dialog opens or when it closes; the result always at the close.
+        for case in ("call before the hook", "call while waiting", "call with the result"):
+            with self.subTest(case=case):
+                self.setUp()
+                if case == "call before the hook":
+                    self.append(self.call_row())
+                thread = self.in_thread(timeout=5)
+                if case == "call while waiting":
+                    self.append(self.call_row())
+                    time.sleep(0.02)
+                    self.assertTrue(thread.is_alive())
+                self.append(*([self.call_row()] if case == "call with the result" else []), self.result_row())
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual((self.output.getvalue(), self.inbox.statuses()), ("", ["cancelled", "cancelled"]))
+                self.assertFalse(self.marker.exists())
+
+    def test_a_result_row_cut_in_two_writes_is_read_whole(self):
+        thread = self.in_thread(timeout=5)
+        row = self.call_row() + self.result_row()
+        self.append(row[:-40])
+        time.sleep(0.02)
+        self.assertTrue(thread.is_alive())
+        self.append(row[-40:])
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+    def test_other_rows_do_not_end_the_wait(self):
+        # An earlier dialog with the same questions and its result, on disk before the hook; another dialog's
+        # result; rows of other types that repeat a call and a result; a line that is no JSON.
+        self.append(self.call_row("toolu_0"), self.result_row("toolu_0"))
+        thread = self.in_thread(timeout=0.3)
+        self.append(self.call_row("toolu_9", asked=[{"question": "Something else?"}]), self.result_row("toolu_9"),
+                    self.call_row("toolu_8", kind="api-request-blob"), self.result_row("toolu_8", kind="api-request-blob"),
+                    self.result_row("toolu_0"), "not json\n",
+                    json.dumps({"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": "toolu_7", "name": "AskUserQuestion", "input": "no object"}]}}) + "\n")
+        time.sleep(0.1)
+        self.assertTrue(thread.is_alive())
+        self.assertEqual(self.inbox.statuses(), ["pending", "pending"])
+
+    def test_a_transcript_that_appears_or_starts_anew_is_still_read(self):
+        for case in ("missing at first", "written anew"):
+            with self.subTest(case=case):
+                self.setUp()
+                if case == "missing at first":
+                    self.transcript.unlink()
+                else:
+                    self.append("x" * 4000 + "\n")
+                thread = self.in_thread(timeout=5)
+                self.transcript.write_text(self.call_row())
+                time.sleep(0.02)
+                self.assertTrue(thread.is_alive())
+                self.append(self.result_row())
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+
+    def test_expiry_a_gone_session_and_an_ended_record_leave_the_dialog_alone(self):
+        for case in ("expiry", "session", "dismissed"):
+            with self.subTest(case=case):
+                self.setUp()
+                if case == "expiry":
+                    self.run_hook(timeout=0.05)
+                elif case == "session":
+                    # The parent changes once both records exist: the session that asked is gone.
+                    started = time.monotonic()
+                    with patch.object(questions.os, "getppid", lambda: 1 if len(self.inbox.records) < 2 else 2):
+                        self.run_hook(timeout=30)
+                    self.assertLess(time.monotonic() - started, 5)  # it did not wait for the expiry
+                else:
+                    thread = self.in_thread(timeout=5)
+                    next(iter(self.inbox.records.values()))["status"] = "cancelled"
+                    thread.join(2)
+                    self.assertFalse(thread.is_alive())
+                self.assertEqual(self.output.getvalue(), "")
+                self.assertEqual(len(self.inbox.records), 2)
+                self.assertEqual(set(self.inbox.statuses()), {"cancelled"})
+
+    def test_an_unreachable_or_rejecting_inbox_ends_the_hook_quietly(self):
+        for case in ("down", "reject"):
+            with self.subTest(case=case):
+                self.setUp()
+                setattr(self.inbox, case, True)
+                self.run_hook(timeout=5)
+                self.assertEqual(self.output.getvalue(), "")
+                self.assertEqual(len(self.inbox.ops("create")), 1)
+                self.assertFalse(self.marker.exists())
+
+    def test_an_outage_while_waiting_is_ridden_out_up_to_its_limit(self):
+        for limit, ends in ((5, False), (0.02, True)):
+            with self.subTest(limit=limit):
+                self.setUp()
+                thread = self.in_thread(timeout=5, outage=limit)
+                self.inbox.down = True
+                time.sleep(0.1)
+                self.assertEqual(thread.is_alive(), not ends)
+                self.inbox.down = False
+                self.inbox.answers = {self.FIRST: "Deploy", self.SECOND: "Unit"}
+                thread.join(2)
+                self.assertEqual(bool(self.output.getvalue()), not ends)
+
+    def test_a_create_whose_reply_was_lost_is_cancelled_too(self):
+        self.inbox.lose_create = True
+        self.run_hook(timeout=5)
+        self.assertEqual((self.output.getvalue(), self.inbox.statuses()), ("", ["cancelled"]))
+        # The second record never reached the inbox; its cancel is refused there and the hook ends all the same.
+        self.assertEqual(len(self.inbox.ops("cancel")), 2)
+
+    def test_a_stop_from_claude_code_takes_the_pushes_down(self):
+        # Claude Code sends SIGTERM on a cancelled dialog; the handler raises SystemExit wherever the hook is.
+        def stopped():
+            raise SystemExit(0)
+        self.inbox.on_poll = stopped
+        with patch.object(questions.signal, "signal") as ignore:
+            with self.assertRaises(SystemExit):
+                self.run_hook(timeout=5, signals=questions.SIGNALS)
+        self.assertEqual((self.output.getvalue(), self.inbox.statuses()), ("", ["cancelled", "cancelled"]))
+        self.assertEqual([call.args for call in ignore.call_args_list],
+                         [(number, questions.signal.SIG_IGN) for number in questions.SIGNALS])
+        self.assertFalse(self.marker.exists())
+
+    def test_other_tools_and_malformed_input_do_nothing(self):
+        for source in (json.dumps(self.event(tool_name="Bash")), "not json", json.dumps({"tool_name": "AskUserQuestion"}),
+                       json.dumps(self.event(asked=["no object"])), json.dumps(self.event(asked=[]))):
+            with self.subTest(source=source[:30]):
+                self.hook().run(io.StringIO(source))
+                self.assertEqual((self.output.getvalue(), self.inbox.calls), ("", []))
+
+    def test_the_marker_is_kept_fresh_while_waiting_and_gone_after(self):
+        thread = self.in_thread(timeout=0.5)
+        self.wait(self.marker.exists, "no marker")
+        first = self.marker.stat().st_mtime_ns
+        self.wait(lambda: self.marker.exists() and self.marker.stat().st_mtime_ns > first, "the marker went stale")
+        thread.join(2)
+        self.assertFalse(self.marker.exists())
+        self.assertIsNone(self.hook().marker({"session_id": "../escape"}))
+
+    def test_a_runtime_directory_that_cannot_be_written_costs_only_the_marker(self):
+        blocked = Path(self.dir.name) / "blocked"
+        blocked.write_text("a file where the directory should be")
+        self.inbox.answers = {self.FIRST: "Deploy", self.SECOND: "Unit"}
+        self.run_hook(timeout=5, runtime=blocked)
+        self.assertEqual(self.inbox.statuses(), ["delivered", "delivered"])
+        self.assertIn('"behavior": "allow"', self.output.getvalue())
+
+    def test_claude_is_told_to_use_its_own_dialog_and_agy_that_it_has_none(self):
+        self.assertIn("AskUserQuestion", questions.instructions("claude"))
+        self.assertIn("no terminal dialog", questions.instructions("agy"))
+        self.assertEqual(questions.instructions("codex"), questions.INSTRUCTIONS)
+        self.assertIn("second line the recommendation", questions.INSTRUCTIONS)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
