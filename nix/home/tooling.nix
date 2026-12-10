@@ -1,4 +1,4 @@
-# Small tool convergences: the npm pin, the Bitwarden CLI endpoint, agy's plugin and its settings.
+# Small tool convergences: the npm pin, the Bitwarden CLI endpoint, agy's install, plugin and settings.
 # An activation entry added here must also be named in health.nix's
 # flakelabHealthCheck entryAfter list, or that check stops running last.
 {
@@ -72,7 +72,7 @@ in
     node = system
   '';
 
-  # agy installs itself and keeps hand-added servers in its own
+  # agy keeps hand-added servers in its own
   # ~/.gemini/config/mcp_config.json; a plugin in its global plugins folder adds ours
   # beside them, named `<plugin>_<server>`: flakelab_questions. agy stops a tool call
   # after 180 s unless timeoutSeconds says otherwise, and loads tools lazily unless
@@ -95,6 +95,40 @@ in
       };
     };
   };
+
+  # agy updates itself in the background, as its installer says, so only a missing
+  # binary is installed. The installer takes no flag but --dir and ends with a bare
+  # `agy install`, which configures the shell profile (known-issues.md).
+  home.activation.installAgyCli = lib.hm.dag.entryAfter [ "writeBoundary" "flakelabWarnReset" ] (
+    lib.optionalString cfg.agy.enable ''
+      if [ ! -x "$HOME/.local/bin/agy" ]; then
+        # ~/.local/bin on PATH, as a login shell has it, for that `agy install`.
+        export PATH="${
+          lib.makeBinPath [
+            pkgs.curl
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.gnused
+            pkgs.gnugrep
+            pkgs.gnutar
+            pkgs.gzip
+          ]
+        }:$HOME/.local/bin:$PATH"
+        export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        _agyUrl=https://antigravity.google/cli/install.sh
+        _agyThen=". Retry: flakelab update, or curl -fsSL $_agyUrl | bash"
+        # Fetched to a file, not piped: a cut-off fetch never reaches bash, and curl's
+        # own error (a 404, no DNS) goes into the deferral.
+        _agySh="$(mktemp)"
+        if ! _agyErr="$($DRY_RUN_CMD curl -fsSL -o "$_agySh" "$_agyUrl" 2>&1)"; then
+          ${flakelabDefer} "agy not installed: ''${_agyErr:-its installer could not be fetched}$_agyThen"
+        elif ! $DRY_RUN_CMD bash "$_agySh"; then
+          ${flakelabDefer} "agy not installed: its installer failed$_agyThen"
+        fi
+        rm -f "$_agySh"
+      fi
+    ''
+  );
 
   # agy rewrites its settings.json itself and keeps keys it does not know. Declared
   # entries are appended where missing; one an earlier generation declared and this
