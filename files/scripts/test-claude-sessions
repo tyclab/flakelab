@@ -1621,13 +1621,15 @@ case "$1 $2" in
   "new-window "*|"new-session "*) print -r -- "$*" >> "${AGY_CREATED}"; print -r -- "@20" ;;
   "set-option -w") print -r -- "$4${US}$5${US}$6" >> "${AGY_MARKS}" ;;
   "show-options -w") awk -F"$US" -v w="$5" -v o="$6" '$1 == w && $2 == o { v = $3 } END { print v }' "${AGY_MARKS}" ;;
-  "display-message -p") [[ -z "${AGY_NO_PANE:-}" ]] || exit 1; print -r -- 8800 ;;
+  "display-message -p")
+    [[ "$*" == *cursor_flag* ]] && { cat "${AGY_CURSOR}"; exit 0 }
+    [[ -z "${AGY_NO_PANE:-}" ]] || exit 1; print -r -- 8800 ;;
   "list-windows -t") [[ "$*" == *"#{window_name}" ]] && { cut -d"$US" -f2 "${AGY_WINDOWS}"; exit 0 }; cat "${AGY_WINDOWS}" ;;
   "list-panes -a") cat "${AGY_PANES_A}" ;;
   "list-panes -s") cat "${AGY_PANES}" ;;
   "capture-pane -p") cat "${AGY_CAPTURE}" ;;
   "send-keys -t")
-    [[ "$*" == *" -l /exit" && -n "${AGY_CAPTURE_TYPED:-}" ]] && cp "${AGY_CAPTURE_TYPED}" "${AGY_CAPTURE}"
+    [[ "$*" == *" -l /exit" && -n "${AGY_CAPTURE_TYPED:-}" ]] && { cp "${AGY_CAPTURE_TYPED}" "${AGY_CAPTURE}"; print -r -- "1 7 2" > "${AGY_CURSOR}" }
     [[ "$*" == *" Enter" ]] && rm -f "${FLAKELAB_PROC_ROOT}/8800/stat" ;;
   "select-window "*|"switch-client "*|"set-hook "*) ;;
   *) print -r -- "$*" >> "${AGY_UNKNOWN}"; exit 1 ;;
@@ -1638,14 +1640,17 @@ print -rl -- '#!/usr/bin/env zsh' 'exit 1' > "${AGYBIN}/agy"
 chmod +x "${AGYBIN}/tmux" "${AGYBIN}/agy"
 export AGY_TMUX_LOG="${BASE}/agy-tmux.log" AGY_CREATED="${BASE}/agy-created" AGY_MARKS="${BASE}/agy-marks" \
   AGY_WINDOWS="${BASE}/agy-windows" AGY_PANES="${BASE}/agy-panes" AGY_PANES_A="${BASE}/agy-panes-a" \
-  AGY_CAPTURE="${BASE}/agy-capture" AGY_UNKNOWN="${BASE}/agy-unknown" XDG_RUNTIME_DIR="${BASE}/run"
+  AGY_CAPTURE="${BASE}/agy-capture" AGY_UNKNOWN="${BASE}/agy-unknown" XDG_RUNTIME_DIR="${BASE}/run" \
+  AGY_CURSOR="${BASE}/agy-cursor"
 : > "${AGY_TMUX_LOG}"; : > "${AGY_CREATED}"; : > "${AGY_MARKS}"; : > "${AGY_UNKNOWN}"
 : > "${AGY_WINDOWS}"
 print -r -- "@20${US}1${US}%40${US}8800${US}0${US}0${US}agy:${SID_G}${US}exec python3 ${SCRIPT_DIR}/lib/agy_lane.py exec -- agy -i go" > "${AGY_PANES}"
 print -r -- "8800${US}agents${US}@20${US}agy-lane${US}agy:${SID_G}${US}" > "${AGY_PANES_A}"
-# agy 1.5.28's screens: the empty input box between two rules, and /exit typed into it.
+# agy 1.5.28's screens: the empty input box between two rules with the cursor after its prompt
+# (column 2, row 2), and /exit typed into it.
 AGY_RULE="$(printf '─%.0s' {1..40})"
-AGY_EMPTY="reply"$'\n'"${AGY_RULE}"$'\n'"> "$'\e[90m'"Auto mode: edits & safe commands auto-approved"$'\e[39m\n'"${AGY_RULE}"$'\n'"? for shortcuts                 auto · Gemini 4 Hydrogen · low"
+AGY_EMPTY="reply"$'\n'"${AGY_RULE}"$'\n'"> Auto mode: edits & safe commands auto-approved"$'\n'"${AGY_RULE}"$'\n'"? for shortcuts                 auto · Gemini 4 Hydrogen · low"
+print -r -- "1 2 2" > "${AGY_CURSOR}"
 print -r -- "${AGY_EMPTY}" > "${AGY_CAPTURE}"
 print -rl -- reply "${AGY_RULE}" "> /exit" "${AGY_RULE}" "> /exit  Exit the CLI" "esc to cancel        auto · Gemini 4 Hydrogen · low" > "${BASE}/agy-typed"
 run_agy() { OUT="$(PATH="${AGYBIN}:${PATH}" FAKE_PGREP_AGY="8800 8801" "${CMD}" "$@" 2>"${BASE}/err")"; RC=$?; ERR="$(<"${BASE}/err")"; }
@@ -1676,9 +1681,13 @@ run_agy --start agy "${WORK}" --prompt "go" --detach
 check "an agy that ends before it names its conversation fails the start" "${RC}" "1"
 contains "and says so" "${ERR}" "agy ended before it named a conversation"
 mk_proc 8800 "${WORK}" 1
+printf '%s\0' python3 "${SCRIPT_DIR}/lib/agy_lane.py" exec -- agy > "${PROC}/8800/cmdline"
 run_agy --start agy "${WORK}" --prompt "go" --timeout 0 --detach
-check "a pane that has not run agy yet is starting, not ended" "${RC}" "0"
+check "a pane whose launcher has not exec'd agy yet is starting, not ended" "${RC}" "0"
 contains "and runs on" "${ERR}" "agy named no conversation within 0 s"
+printf '%s\0' -zsh > "${PROC}/8800/cmdline"
+run_agy --start agy "${WORK}" --prompt "go" --timeout 5 --detach
+check "a pane that runs anything else has ended" "${RC}" "1"
 AGY_NO_PANE=1 run_agy --start agy "${WORK}" --prompt "go" --detach
 check "a window gone before its pane is read fails the start" "${RC}" "1"
 contains "and says so" "${ERR}" "agy ended before it named a conversation"

@@ -509,8 +509,9 @@ Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).
   its tmux window stays marked `agy:`.
 - **Dialogs after a turn.** A turn's Stop hook cannot see what agy shows after
   it (the feedback survey, an artifact review). Herdr refuses to type while
-  agy reports a dialog; on tmux the prompt footer must be the first line
-  under the input box. Which of these agy reports to Herdr was not measured.
+  agy reports a dialog; on tmux agy's cursor must show in its empty input box
+  above the prompt footer, and a permission dialog or a viewer hides it.
+  Which of these agy reports to Herdr was not measured.
 - **A custom `statusLine` on tmux.** Without `stack_with_default`, it
   replaces the footer `? for shortcuts` that a tmux lane needs to read idle:
   `--wait` then times out and `--close` refuses. Herdr lanes are unaffected.

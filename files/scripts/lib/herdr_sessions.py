@@ -1036,6 +1036,7 @@ def close(row, core, store):
                 unchanged(rows[row["key"]])
                 no_workers(rows)
                 rows[row["key"]].update(open=False, phase=phase)
+            return final
 
     unchanged(row, requested)
     no_workers(store.read()["sessions"])
@@ -1057,9 +1058,10 @@ def close(row, core, store):
                 if rows[row["key"]].get("phase") == "closing":
                     rows[row["key"]].update(open=True, phase="running")
 
-        intent("closing")
+        final = intent("closing")
         try:
-            result = agy_lane.herdr_type(core, row, "/exit", state["native"], turn=False)
+            # Herdr's idle precondition from what agy reported under the lock.
+            result = agy_lane.herdr_type(core, row, "/exit", final["native"], turn=False)
         except RpcError:
             reopen()  # Herdr typed nothing (a dialog opened since).
             raise

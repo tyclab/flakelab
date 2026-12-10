@@ -1688,6 +1688,23 @@ class Sessions(unittest.TestCase):
             hs.close(row, self.core, self.store)
         self.assertEqual((sent, self.store.find(row["key"])["open"]), ([], True))
 
+    def test_agy_close_takes_herdrs_precondition_from_what_agy_reported_under_the_lock(self):
+        row, sent = self.agy_lane_row()
+        params, original = [], self.core.call
+        native = {"session": AGY, "pid": 80, "start": 1}
+        seen = iter([{"state": "idle", "native": {**native, "status": status}, "herdr": self.core.info}
+                     for status in ("idle", "done")])
+
+        def call(method, values):
+            if method == "terminal.send":
+                params.append(values)
+            return original(method, values)
+
+        with patch.object(hs, "inspect", side_effect=lambda *_: next(seen)), \
+                patch.object(self.core, "call", side_effect=call):
+            hs.close(row, self.core, self.store)
+        self.assertEqual(params, [{"terminal": row["terminal"], "text": "/exit"}])
+
     def test_agy_takes_no_slash_command_as_a_message(self):
         row, sent = self.agy_lane_row()
         for text in ("/usage", "  /model gemini-4-neon"):

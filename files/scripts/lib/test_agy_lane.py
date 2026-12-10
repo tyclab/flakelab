@@ -20,17 +20,18 @@ from test_session_map import FakeProc
 SID = "0f1a7316-b4c8-4ae4-a724-884beade03d4"
 OTHER = "6f1c0d2e-2222-4a2b-8c3d-000000000002"
 RULE = "\u2500" * 40
-# agy 1.5.28's input box as tmux captures it with -e, colour scheme terminal: the placeholder is SGR 90.
-EMPTY = (f"reply\n{RULE}\n\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved\x1b[39m\n"
+# agy 1.5.28's screens as tmux captures them; \u2038 marks where agy's cursor shows (none: hidden).
+CURSOR = "\u2038"
+EMPTY = (f"reply\n{RULE}\n> {CURSOR}Auto mode: edits & safe commands auto-approved\n"
          f"{RULE}\n? for shortcuts        auto · Gemini 4 Hydrogen · low\n")
-# Colour scheme tokyo night; usageIndicators context on the bottom rule; a statusLine stacked under the footer.
-TOKYO = (f"reply\n\x1b[38;5;239m{RULE}\n\x1b[38;5;111m>\x1b[39m \x1b[38;5;103mAuto mode: edits\x1b[39m\n"
-         f"\x1b[38;5;239m{RULE[:30]} ctx 15.9k/1M \u2500\u2500\n\x1b[38;5;103m? for shortcuts\x1b[39m    "
-         "\x1b[38;5;215mauto\x1b[38;5;103m · Gemini 4 Hydrogen · low\n\x1b[0mSTATUSX\x1b]0;agy\x07\n\n")
-DRAFT = f"reply\n{RULE}\n> hello draft\n{RULE}\n                auto · Gemini 4 Hydrogen · low\n"
-WRAPPED = f"reply\n{RULE}\n\x1b[38;5;111m>\x1b[39m hello there and a long\n  draft that wraps\n{RULE}\n    auto · low\n"
-TYPED = (f"reply\n{RULE}\n\x1b[94m> /exit\x1b[39m\n{RULE}\n> /exit  Exit the CLI\n"
+# usageIndicators context on the bottom rule; a statusLine stacked under the footer.
+CTX = f"reply\n{RULE}\n> {CURSOR}\n{RULE[:30]} ctx 15.9k/1M \u2500\u2500\n? for shortcuts    auto · low\nSTATUSX\n\n"
+DRAFT = f"reply\n{RULE}\n> hello draft{CURSOR}\n{RULE}\n                auto · Gemini 4 Hydrogen · low\n"
+WRAPPED = f"reply\n{RULE}\n> hello there and a long\n  draft that wraps{CURSOR}\n{RULE}\n    auto · low\n"
+TYPED = (f"reply\n{RULE}\n> /exit{CURSOR}\n{RULE}\n> /exit  Exit the CLI\n"
          "↑/↓ Navigate · enter Select · tab Complete\nesc to cancel        auto · Gemini 4 Hydrogen · low\n")
+DIALOG = ("Command\nRequesting permission for:\n   echo probe-ok\nRun this command?\n> 1. Yes, run command\n"
+          "  4. No, cancel\nesc to cancel        Gemini 4 Hydrogen · low\n")
 FOOTER = EMPTY
 
 
@@ -357,6 +358,17 @@ class Send(Base):
         with self.assertRaises(RpcError), patch("sys.stdout", new_callable=io.StringIO):
             agy_lane.herdr_type(Refused(hook=True), {"terminal": "t1"}, "go", native)
         self.assertEqual(agy_lane.observe(80)["state"], "working")
+        agy_lane.record(SID, 80, 8000, "idle", "Stop")
+        real = agy_lane.record
+
+        def hook_right_after(*args):  # agy's PreInvocation lands just after the mark
+            written = real(*args)
+            real(SID, 80, 8000, "working", "PreInvocation")
+            return written
+
+        with patch.object(agy_lane, "record", side_effect=hook_right_after), self.assertRaises(RpcError):
+            agy_lane.herdr_type(Refused(), {"terminal": "t1"}, "go", native)
+        self.assertEqual(json.loads(agy_lane.state_file(SID, 80, 8000).read_text())["event"], "PreInvocation")
 
 
 class Tmux(Base):
@@ -367,12 +379,17 @@ class Tmux(Base):
         return "\x1f".join(("@20", panes, "%40", "80", "0", dead, mark, command or self.command())) + "\n"
 
     def tmux(self, rows, *screens):
-        shown = list(screens or [FOOTER])
+        shown, current = list(screens or [FOOTER]), [""]
 
         def answer(*words):
             if words[0] == "list-panes":
                 return rows
-            return shown.pop(0) if len(shown) > 1 else shown[0]
+            if words[0] == "display-message":
+                lines = current[0].splitlines()
+                y = next((index for index, line in enumerate(lines) if CURSOR in line), None)
+                return "0 0 0\n" if y is None else f"1 {lines[y].index(CURSOR)} {y}\n"
+            current[0] = shown.pop(0) if len(shown) > 1 else shown[0]
+            return current[0].replace(CURSOR, "")
         return patch.object(agy_lane, "tmux", side_effect=answer)
 
     def test_a_lane_is_found_by_window_or_conversation_and_only_where_flakelab_started_agy(self):
@@ -396,9 +413,9 @@ class Tmux(Base):
         with self.tmux(self.lane(panes="2")), self.assertRaisesRegex(Refusal, "2 panes"):
             agy_lane.tmux_lane(SID)
 
-    def test_idle_needs_the_empty_input_box_and_footer_as_well_as_the_hooks(self):
+    def test_idle_needs_the_cursor_in_the_empty_box_above_the_footer_as_well_as_the_hooks(self):
         self.agy(80)
-        lane = {"state": "idle", "pane": "%40", "in_mode": False}
+        lane = {"state": "idle", "pane": "%40", "in_mode": False, "pid": 80}
         with self.tmux("", FOOTER):
             self.assertEqual(agy_lane.tmux_state(lane), "idle")
             self.assertEqual(agy_lane.tmux_state({**lane, "state": "starting"}), "idle")
@@ -406,11 +423,17 @@ class Tmux(Base):
             self.assertEqual(agy_lane.tmux_state({**lane, "state": "working"}), "working")
             # A lane marked with a conversation its agy no longer holds is not that lane's idle.
             self.assertEqual(agy_lane.tmux_state({**lane, "state": "starting", "unnamed": True}), "starting")
-        with self.tmux("", TOKYO):
-            self.assertEqual(agy_lane.tmux_state(lane), "idle", "another colour scheme, ctx and a stacked statusLine")
-        # A statusLine without stack_with_default replaces the footer: never idle on tmux.
-        for screen in ("Allow access to this file?\n> 1. Yes\n  2. No\n", DRAFT, WRAPPED,
-                       EMPTY.replace("? for shortcuts", "STATUSX")):
+            self.assertEqual(agy_lane.tmux_state({**lane, "state": "starting", "pid": None}), "starting",
+                             "a pane that has not exec'd agy yet")
+        with self.tmux("", CTX):
+            self.assertEqual(agy_lane.tmux_state(lane), "idle", "ctx on the rule and a stacked statusLine")
+        # A dialog or a viewer hides the cursor, also under an earlier prompt the pane still shows; a draft
+        # moves it; a statusLine without stack_with_default replaces the footer: never idle on tmux.
+        rule_lines = f"{RULE}\n{RULE}\n? for shortcuts\n{CURSOR}"
+        for screen in (DIALOG, EMPTY.replace(CURSOR, "") + DIALOG, DRAFT, WRAPPED,
+                       EMPTY.replace("? for shortcuts", "STATUSX"), rule_lines,
+                       f"x\n{RULE}\n  {CURSOR}not a prompt\n{RULE}\n? for shortcuts\n",
+                       f"x\n{RULE[:12]} heading\n> {CURSOR}\n{RULE[:12]} tail\n? for shortcuts\n"):
             with self.subTest(screen=screen), self.tmux("", screen):
                 self.assertEqual(agy_lane.tmux_state(lane), "blocked")
                 self.assertEqual(agy_lane.tmux_state({**lane, "state": "starting"}), "starting")
@@ -457,6 +480,38 @@ class Tmux(Base):
             self.agy(80, session=None, argv=("agy", "plugin", "validate"))
             self.assertEqual(agy_lane.named(80, 30)["state"], "exited", "an agy subcommand never names one")
 
+    def test_only_flakelabs_window_command_or_launcher_is_on_its_way_to_agy(self):
+        shell = ("zsh", "-c", self.command().replace("-i go", "-i \"$(cat -- /x/brief)\""))
+        for argv, state in ((shell, "starting"), (("sleep", "999"), "exited"), (("-zsh",), "exited"),
+                            (("zsh", "-c", "make; " + self.command()), "exited"),
+                            (("python3", "/elsewhere/lib/agy_lane.py", "exec", "--", "agy"), "exited"),
+                            (("sh", "/nix/store/x/bin/agy", "mcp", "list"), "exited")):
+            with self.subTest(argv=argv):
+                shutil.rmtree(self.proc.root / "80", ignore_errors=True)
+                self.proc.add(80, argv[0], 1, argv=argv)
+                self.assertEqual(agy_lane.named(80, 0)["state"], state)
+
+    def test_a_pane_whose_pid_went_to_another_process_has_exited(self):
+        launcher = ("python3", f"{agy_lane.LIB}/agy_lane.py", "exec", "--", "agy")
+        self.proc.add(80, "python3", 1, argv=launcher)
+
+        def recycled(_):
+            shutil.rmtree(self.proc.root / "80")
+            self.proc.add(80, "python3", 1, argv=launcher, start=9999)
+
+        with patch.object(agy_lane.time, "sleep", side_effect=recycled):
+            self.assertEqual(agy_lane.named(80, 30)["state"], "exited")
+
+    def test_a_pane_before_agy_is_never_idle_nor_closed(self):
+        self.proc.add(80, "python3", 1, argv=("python3", f"{agy_lane.LIB}/agy_lane.py", "exec", "--", "agy"))
+        with self.tmux(self.lane(mark="agy:"), EMPTY, TYPED), patch.object(agy_lane, "keys") as typed:
+            self.assertEqual(agy_lane.tmux_state(agy_lane.tmux_lane("@20")), "starting")
+            with self.assertRaisesRegex(Refusal, "is starting"):
+                agy_lane.tmux_close("@20")
+        typed.assert_not_called()
+        self.assertFalse(agy_lane.running(80, None))
+        self.assertFalse(agy_lane.running(81, None), "no process, no start")
+
     def close(self, *screens, ends=True):
         self.agy(80)
         self.proc.add(os.getpid(), "python3", 80)
@@ -492,7 +547,8 @@ class Tmux(Base):
     def test_close_clears_what_it_typed_and_sends_no_enter_when_the_box_changed(self):
         dialog = "Allow access to this file?\n> 1. Yes\n  2. No\n"
         for second, cleared in ((DRAFT.replace("hello draft", "hello draft/exit"), True), (dialog, False),
-                                (TYPED.replace("esc to cancel", "? for shortcuts"), True)):
+                                (TYPED.replace("esc to cancel", "? for shortcuts"), True),
+                                (TYPED.replace(CURSOR, ""), False)):  # a dialog that took the focus
             with self.subTest(second=second):
                 error, sent, _ = self.close(EMPTY, second)
                 self.assertRegex(str(error), "Enter was not sent")
@@ -562,8 +618,10 @@ class Tmux(Base):
         self.proc.add(os.getpid(), "python3", 80)
         with patch("sys.stdout", new_callable=io.StringIO):
             agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "Stop", "conversationId": SID, "fullyIdle": True})))
+        clock = iter(range(0, 100, 5))
         with self.tmux(self.lane(), EMPTY, TYPED), patch.object(agy_lane.subprocess, "run", side_effect=keys), \
-                patch.object(agy_lane.time, "sleep"), patch("sys.stdout", new_callable=io.StringIO):
+                patch.object(agy_lane.time, "sleep"), patch.object(agy_lane.time, "monotonic", side_effect=lambda: next(clock)), \
+                patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(agy_lane.tmux_close(SID), 0)
 
 

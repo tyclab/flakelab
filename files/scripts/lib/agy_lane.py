@@ -202,14 +202,15 @@ def state_file(session, pid, start):
 
 
 def record(session, pid, start, state, event, reason=None):
+    """Write one turn state; the bytes written."""
     directory = state_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = directory / f".{session}.{os.getpid()}.{threading.get_ident()}"
-    temporary.write_text(json.dumps({"state": state, "event": event, "reason": reason, "pid": pid,
-                                     "start": start, "time": time.time()}))
-    target = state_file(session, pid, start)
-    os.replace(temporary, target)
-    return target
+    payload = json.dumps({"state": state, "event": event, "reason": reason, "pid": pid, "start": start,
+                          "time": time.time()}).encode()
+    temporary.write_bytes(payload)
+    os.replace(temporary, state_file(session, pid, start))
+    return payload
 
 
 def hook(stream=None):
@@ -268,7 +269,7 @@ def sending(observed):
         previous = path.read_bytes()
     except OSError:
         previous = None
-    marked = record(session, pid, start, "working", "send").read_bytes()
+    marked = record(session, pid, start, "working", "send")
 
     def undo():
         try:
@@ -287,9 +288,17 @@ def sending(observed):
 
 
 def launching(procs, root):
-    """A tmux lane's pane process before it execs agy: its shell, or the launcher in this script."""
+    """A tmux lane's pane process before it execs agy: its shell running flakelab's window command,
+    or this script's exec."""
     fields = procs.stat(root)
-    return bool(fields) and fields[0] not in ("Z", "X") and procs.tool(root) != "agy"
+    if not fields or fields[0] in ("Z", "X"):
+        return False
+    words = procs.argv(root)
+    if len(words) == 3 and words[1] == "-c":
+        return lane_command(words[2])
+    script = Path(words[1]) if len(words) > 4 else None
+    return (bool(script) and script.name == "agy_lane.py" and words[2:5] == ["exec", "--", "agy"]
+            and (script.parent == LIB or bool(STORE_LIB.fullmatch(str(script.parent)))))
 
 
 def observe(root, procs=None, pane=False):
@@ -310,9 +319,12 @@ def observe(root, procs=None, pane=False):
 
 def named(root, seconds):
     """Poll a tmux pane's observe() until agy holds a conversation or is gone; the last observation."""
-    deadline = time.monotonic() + seconds
+    deadline, began = time.monotonic() + seconds, session_map.Procs().start(root)
     while True:
-        observed = observe(root, pane=True)
+        procs = session_map.Procs()
+        observed = observe(root, procs, pane=True)
+        if procs.start(root) != began:  # the pane's process ended, and its pid went to another
+            observed = {"state": "exited", "session": None, "pid": None}
         if observed["state"] == "exited" or observed.get("session") or time.monotonic() >= deadline:
             return observed
         time.sleep(0.25)
@@ -375,16 +387,15 @@ def herdr_type(core, row, text, native, turn=True):
 # The window command flakelab writes, from this generation's scripts or an earlier one's.
 COMMAND = re.compile(r'"?exec python3 ((?:\\.|\S)+)/agy_lane\.py exec -- agy(?: |"?$)')
 STORE_LIB = re.compile(r"/nix/store/[0-9a-z]{32}-scripts/lib")
-# The bottom rule may end in agy's context indicator (`ctx 15.9k/1M`).
-RULE = re.compile(r"\u2500{10,}")
-ANSI = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+# The bottom rule may carry agy's context indicator: `──── ctx 15.9k/1M ──`.
+RULE = re.compile(r"\u2500{10,}(?:.*\u2500)?")
 
 
 def running(pid, start):
     """Whether this agy process still runs: a zombie has exited."""
     procs = session_map.Procs()
     fields = procs.stat(pid)
-    return procs.start(pid) == start and fields[0] not in ("Z", "X")
+    return bool(fields) and start is not None and procs.start(pid) == start and fields[0] not in ("Z", "X")
 
 
 def tmux(*words):
@@ -434,28 +445,31 @@ def tmux_lane(target):
 
 
 def screen(pane):
-    """The pane's lines without escape sequences, agy's input box, and the lines under it.
+    """agy's input box, the lines under it, and where agy's cursor stands in the box.
 
-    Measured on agy 1.5.28: the input box is the text between the last two rules, after its `>`;
-    the first line under it is the footer `? for shortcuts` only while the box is empty, in every
-    colour scheme (a draft removes it, and the placeholder's colour follows the scheme), and the
-    completion list `> /exit` once /exit is typed.
+    Measured on agy 1.5.28: the input box is the text between the last two rules, after its `>`
+    prompt. The first line under it is the footer `? for shortcuts` only while the box is empty (a
+    draft removes it; the placeholder's colour follows the colour scheme), and the completion list
+    `> /exit` once /exit is typed. While agy takes input its cursor shows in the box, after `> ` and
+    what is typed; a dialog or a viewer hides it.
     """
-    lines = [ANSI.sub("", line).rstrip() for line in tmux("capture-pane", "-p", "-e", "-t", pane).splitlines()]
-    while lines and not lines[-1]:
-        lines.pop()
-    rules = [index for index, line in enumerate(lines) if RULE.match(line.strip())]
-    box = None
-    if len(rules) >= 2:
-        typed = [line.strip() for line in lines[rules[-2] + 1:rules[-1]]]
-        box = "\n".join(typed).removeprefix(">").strip()
+    lines = [line.rstrip() for line in tmux("capture-pane", "-p", "-t", pane).splitlines()]
+    shown, x, y = (tmux("display-message", "-p", "-t", pane, "#{cursor_flag} #{cursor_x} #{cursor_y}").split()
+                   + ["", "", ""])[:3]
+    rules = [index for index, line in enumerate(lines) if RULE.fullmatch(line.strip())]
+    box = cursor = None
+    if len(rules) >= 2 and rules[-1] - rules[-2] > 1 and lines[rules[-2] + 1].lstrip().startswith(">"):
+        first = rules[-2] + 1
+        box = "\n".join(line.strip() for line in lines[first:rules[-1]]).removeprefix(">").strip()
+        if shown == "1" and x.isdigit() and y.isdigit() and first <= int(y) < rules[-1]:
+            cursor = (int(x) - lines[first].index(">") - 2, int(y) - first)
     after = [line.strip() for line in lines[rules[-1] + 1:]] if rules else []
-    return {"lines": lines, "box": box, "after": after}
+    return {"box": box, "cursor": cursor, "after": after}
 
 
 def tmux_state(lane):
-    """The hooks' state; idle only while agy shows its empty input box and prompt footer, which a
-    dialog, a picker or a draft replaces."""
+    """The hooks' state; idle only while agy's cursor waits in its empty input box above the footer
+    `? for shortcuts`, which a dialog, a viewer or a draft changes."""
     if lane["state"] not in ("idle", "starting"):
         return lane["state"]
     try:
@@ -463,7 +477,7 @@ def tmux_state(lane):
     except subprocess.CalledProcessError:  # the pane is gone
         return "exited"
     # No hook has run in a new or resumed agy yet, so the screen alone says it waits for input.
-    if (not lane.get("unnamed") and not lane["in_mode"] and seen["box"] is not None
+    if (lane.get("pid") and not lane.get("unnamed") and not lane["in_mode"] and seen["cursor"] == (0, 0)
             and seen["after"][:1] and seen["after"][0].startswith("? for shortcuts")):
         return "idle"
     return "blocked" if lane["state"] == "idle" else "starting"
@@ -500,17 +514,19 @@ def tmux_close(target):
     try:
         seen = screen(lane["pane"])
     except subprocess.CalledProcessError:
-        seen = {"lines": [], "box": None, "after": []}
+        seen = {"box": None, "cursor": None, "after": []}
     try:
         again = tmux_lane(lane["window"])  # last, nearest the Enter
     except Refusal:  # another conversation or a second pane
         again = None
-    same = bool(again) and all(again.get(key) == lane.get(key) for key in ("pid", "start", "session"))
+    same = (bool(again) and lane.get("pid") is not None
+            and all(again.get(key) == lane.get(key) for key in ("pid", "start", "session")))
     if (not same or again["state"] != lane["state"] or again["in_mode"] or seen["box"] != "/exit"
+            or seen["cursor"] != (len("/exit"), 0)
             or not (seen["after"][:1] and seen["after"][0].startswith("> /exit"))
             or not any(line.startswith("esc to cancel") for line in seen["after"])):
-        # Erased only in the same agy, out of copy mode, where the box still ends in what was typed.
-        if same and not again["in_mode"] and (seen["box"] or "").endswith("/exit"):
+        # Erased only in the same agy, out of copy mode, whose cursor is in a box that ends in what was typed.
+        if same and not again["in_mode"] and seen["cursor"] and (seen["box"] or "").endswith("/exit"):
             try:
                 keys(lane["pane"], *["BSpace"] * len("/exit"))
             except subprocess.CalledProcessError:  # the pane is gone
