@@ -16,8 +16,9 @@ set -uo pipefail
 # title from agy's list and skips a conversation agy has open; the folder,
 # which agy leaves, goes after it. Nothing is pulled back, so a cleaned
 # conversation stays gone here. Everything else stays and is counted: held
-# open, changed during the check or of unreadable age as young; without a
-# transcript or a complete copy as unsynced. One line out, counts only:
+# open, changed during the check, of unreadable age or with a link on the way
+# to its files as young; without a transcript or a complete copy as unsynced.
+# One line out, counts only:
 #   agy-cleanup: scanned=N deleted=N kept_unsynced=N kept_young=N
 # Nothing else reaches stdout or stderr: a tool's message would name a path.
 # Environment: AGY_CLEANUP_PERIOD_DAYS and FLAKELAB_STATE_ROOT (the timer's
@@ -101,6 +102,12 @@ for id in "${(@ko)IDS}"; do
   scanned+=1
   db="${CONV}/${id}.db"
   tx="${TX_HOME}/${id}/.system_generated/logs/transcript_full.jsonl"
+  # A link anywhere on these paths would date and prove another file.
+  if path_linked "${TX_HOME}" "${id}/.system_generated/logs/transcript_full.jsonl" \
+    || [[ -L "${db}" || -L "${db}-wal" || -L "${db}-shm" ]]; then
+    kept_young+=1
+    continue
+  fi
   before="$(conversation_state "${id}")" || { kept_young+=1; continue }
   newest=0
   for f in "${db}" "${db}-wal" "${tx}"; do

@@ -657,11 +657,12 @@ ensure_private_dir() {
 
 # Copy <src> onto <dst> via a temp BESIDE dst and one rename, so a sync client
 # never replicates a half-written file; the temp is a SYNC_ARTIFACT_GLOBS name,
-# so a killed run leaves nothing that is mirrored, verified or restored.
+# so a killed run leaves nothing that is mirrored, verified or restored. The
+# temp is verified before the rename: a short copy never replaces dst.
 place_atomically() {
   local src="$1" dst="$2" tmp
   tmp="$(mktemp "${dst:h}/.${dst:t}.flakelab-tmp.XXXXXX")" || return 1
-  if cp "${src}" "${tmp}" && mv "${tmp}" "${dst}"; then
+  if cp "${src}" "${tmp}" && verify_copy "${src}" "${tmp}" && mv "${tmp}" "${dst}"; then
     return 0
   fi
   rm -f "${tmp}"
@@ -840,7 +841,8 @@ restore_dir_unlinked() { local MIRROR_SKIP_LINKS=true; restore_dir "$@" }
 link_filters() {
   local rel
   reply=(--no-links)
-  while IFS= read -r rel; do
+  # NUL-separated: a name may hold a newline, which one --exclude carries whole.
+  while IFS= read -r -d '' rel; do
     [[ -n "${rel}" ]] || continue
     if [[ "${rel}" == *[*?\[]* ]]; then
       rel="${rel//\\/\\\\}"
@@ -849,7 +851,7 @@ link_filters() {
       rel="${rel//\[/\\[}"
     fi
     reply+=("--exclude=/${rel}")
-  done < <(for d in "$@"; do [[ -d "${d}" ]] && find "${d}" -type l -printf '%P\n' 2> /dev/null; done)
+  done < <(for d in "$@"; do [[ -d "${d}" ]] && find "${d}" -type l -printf '%P\0' 2> /dev/null; done)
   return 0
 }
 
@@ -1323,28 +1325,30 @@ do_restore() {
   fi
 
   log_info "--- agy ---"
-  if [[ -d "${BACKUP_AGY}" ]]; then
+  # Like Codex's config.toml: activation merges its declarations back in. A
+  # link, the flake's or not, is never written through or followed, on either
+  # side and at any folder on the way, as on backup.
+  if [[ ! -d "${BACKUP_AGY}" ]]; then
+    :
+  elif path_linked "${BACKUP_AGY:h}" "${BACKUP_AGY:t}/config"; then
+    log_warn "A link in the backup, not restoring from it: ${BACKUP_AGY}"
+  elif path_linked "${HOME_DIR}" .gemini/antigravity-cli || path_linked "${HOME_DIR}" .gemini/config; then
+    log_warn "A link on the way to agy's folders, not restoring: ${HOME_DIR}/.gemini"
+  else
     ensure_private_dir "${HOME_DIR}/.gemini/antigravity-cli"
     ensure_private_dir "${HOME_DIR}/.gemini/config"
-    # Like Codex's config.toml: activation merges its declarations back in. A
-    # link, the flake's or not, is never written through, as on backup.
-    local agy_f agy_dst
-    for agy_f in "${(@k)AGY_FILES}"; do
+    local agy_f agy_dst agy_rel
+    for agy_f in "${(@k)AGY_FILES}" "${AGY_DIRS[@]/#/.gemini/config/}"; do
       agy_dst="${HOME_DIR}/${agy_f}"
-      if [[ -L "${agy_dst}" ]]; then
-        [[ -e "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}" ]] && log_warn "A link, not restoring: ${agy_dst}"
-        continue
+      agy_rel="${AGY_FILES[${agy_f}]:-config/${agy_f:t}}"
+      if path_linked "${HOME_DIR}" "${agy_f}" || path_linked "${BACKUP_AGY}" "${agy_rel}"; then
+        [[ -e "${BACKUP_AGY}/${agy_rel}" || -L "${BACKUP_AGY}/${agy_rel}" ]] && log_warn "A link, not restoring: ${agy_dst}"
+      elif [[ -n "${AGY_FILES[${agy_f}]:-}" ]]; then
+        restore_private_file "${BACKUP_AGY}/${agy_rel}" "${agy_dst}"
+      else
+        restore_dir_unlinked "${BACKUP_AGY}/${agy_rel}" "${agy_dst}" true
+        fix_script_permissions "${agy_dst}"
       fi
-      restore_private_file "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}" "${agy_dst}"
-    done
-    for agy_f in "${AGY_DIRS[@]}"; do
-      agy_dst="${HOME_DIR}/.gemini/config/${agy_f}"
-      if [[ -L "${agy_dst}" ]]; then
-        [[ -e "${BACKUP_AGY}/config/${agy_f}" ]] && log_warn "A link, not restoring: ${agy_dst}"
-        continue
-      fi
-      restore_dir_unlinked "${BACKUP_AGY}/config/${agy_f}" "${agy_dst}" true
-      fix_script_permissions "${agy_dst}"
     done
     # No transcripts: a conversation resumes from its database, which no copy carries.
   fi
@@ -1543,25 +1547,28 @@ do_backup() {
   log_info "--- agy ---"
   if [[ -d "${HOME_DIR}/.gemini" ]]; then
     # 700 and 600: mcp_config.json can carry server headers and environment.
-    ensure_private_dir "${BACKUP_AGY}"
-    ensure_private_dir "${BACKUP_AGY}/config"
-    local agy_f agy_src
-    for agy_f in "${(@k)AGY_FILES}"; do
-      agy_src="${HOME_DIR}/${agy_f}"
-      if [[ -L "${agy_src}" ]]; then
-        drop_payload_copy "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}"
-      elif [[ -f "${agy_src}" ]]; then
-        backup_private_file "${agy_src}" "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}"
-      fi
-    done
-    for agy_f in "${AGY_DIRS[@]}"; do
-      agy_src="${HOME_DIR}/.gemini/config/${agy_f}"
-      if [[ -L "${agy_src}" ]]; then
-        drop_payload_copy "${BACKUP_AGY}/config/${agy_f}"
-      elif [[ -d "${agy_src}" ]]; then
-        backup_dir_unlinked "${agy_src}" "${BACKUP_AGY}/config/${agy_f}"
-      fi
-    done
+    # Nothing is written through a link in the payload; a path with a link at
+    # home, at any folder on the way, counts as a link and loses its copy.
+    if path_linked "${BACKUP_AGY:h}" "${BACKUP_AGY:t}/config"; then
+      record_failure "A link in the backup, not written through: ${BACKUP_AGY}"
+    else
+      ensure_private_dir "${BACKUP_AGY}"
+      ensure_private_dir "${BACKUP_AGY}/config"
+      local agy_f agy_src agy_rel
+      for agy_f in "${(@k)AGY_FILES}" "${AGY_DIRS[@]/#/.gemini/config/}"; do
+        agy_src="${HOME_DIR}/${agy_f}"
+        agy_rel="${AGY_FILES[${agy_f}]:-config/${agy_f:t}}"
+        if path_linked "${BACKUP_AGY}" "${agy_rel}"; then
+          record_failure "A link in the backup, not written through: ${BACKUP_AGY}/${agy_rel}"
+        elif path_linked "${HOME_DIR}" "${agy_f}"; then
+          drop_payload_copy "${BACKUP_AGY}/${agy_rel}"
+        elif [[ -n "${AGY_FILES[${agy_f}]:-}" ]]; then
+          [[ -f "${agy_src}" ]] && backup_private_file "${agy_src}" "${BACKUP_AGY}/${agy_rel}"
+        elif [[ -d "${agy_src}" ]]; then
+          backup_dir_unlinked "${agy_src}" "${BACKUP_AGY}/${agy_rel}"
+        fi
+      done
+    fi
     if state_enabled && ${STATE_TRANSCRIPTS}; then
       transcripts_for agy
       fold_transcript_conflicts

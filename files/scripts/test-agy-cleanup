@@ -173,6 +173,40 @@ run
 absent  "the conversation is deleted"           "${AG}/brain/${ID1}"
 check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
 
+print -r -- "a copy cut inside a last line without created_at stays"
+for cut in '{' '{"status":"DONE","ty'; do
+  fresh
+  conversation "${ID1}" "${OLD}"
+  print -r -- '{"status":"DONE","type":"CHECKPOINT"}' >> "$(tx "${ID1}")"
+  touch -d "@$(( NOW - 30 * 86400 ))" -- "$(tx "${ID1}")"
+  { head -n 3 -- "$(tx "${ID1}")"; print -rn -- "${cut}" } > "${ST}/${ID1}.jsonl"
+  run
+  present "cut to '${cut}', the database stays" "${AG}/conversations/${ID1}.db"
+  check   "and it counts as unsynced"           "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+done
+
+print -r -- "a copy whose last line without created_at is another line stays"
+fresh
+conversation "${ID1}" "${OLD}"
+print -r -- '{"status":"DONE","type":"CHECKPOINT"}' >> "$(tx "${ID1}")"
+touch -d "@$(( NOW - 30 * 86400 ))" -- "$(tx "${ID1}")"
+{ head -n 3 -- "$(tx "${ID1}")"; print -r -- '{"status":"DONE","type":"OTHER"}' } > "${ST}/${ID1}.jsonl"
+run
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+
+print -r -- "a redacted last line without created_at is complete"
+fresh
+conversation "${ID1}" "${OLD}"
+SECRET="sk-0123456789abcdefghijklmnopqrstuvwxyzAB"
+print -r -- "{\"status\":\"DONE\",\"type\":\"CHECKPOINT\",\"content\":\"key ${SECRET}\"}" >> "$(tx "${ID1}")"
+touch -d "@$(( NOW - 30 * 86400 ))" -- "$(tx "${ID1}")"
+synced "${ID1}"
+sed -i "s/${SECRET}/[REDACTED:generic-api-key]/" "${ST}/${ID1}.jsonl"
+run
+absent  "the conversation is deleted"           "${AG}/brain/${ID1}"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
+
 print -r -- "a copy with as many lines but another last created_at stays"
 fresh
 conversation "${ID1}" "${OLD}"
@@ -217,6 +251,39 @@ synced "${ID1}"
 run
 present "the database stays"                    "${AG}/conversations/${ID1}.db"
 check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "a link on the transcript's path is never followed: a backdated one deletes nothing"
+for part in transcript_full.jsonl logs .system_generated "${ID1}"; do
+  fresh
+  conversation "${ID1}" "${OLD}"
+  synced "${ID1}"
+  t="$(tx "${ID1}")"
+  case "${part}" in
+    transcript_full.jsonl) link="${t}"; target="${ST}/${ID1}.jsonl"; rm -f -- "${t}" ;;
+    logs) link="${t:h}" ;;
+    .system_generated) link="${t:h:h}" ;;
+    *) link="${AG}/brain/${ID1}" ;;
+  esac
+  if [[ "${part}" != transcript_full.jsonl ]]; then
+    target="${BASE}/case/elsewhere/${part}"
+    mkdir -p -- "${target:h}"
+    mv -- "${link}" "${target}"
+  fi
+  ln -s -- "${target}" "${link}"
+  touch -h -d "@$(( NOW - 30 * 86400 ))" -- "${link}"
+  run
+  present "a link at ${part}: the database stays" "${AG}/conversations/${ID1}.db"
+  check   "and it counts as young"              "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+done
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+mv -- "${AG}/conversations/${ID1}.db" "${BASE}/case/real.db"
+ln -s -- "${BASE}/case/real.db" "${AG}/conversations/${ID1}.db"
+touch -h -d "@$(( NOW - 30 * 86400 ))" -- "${AG}/conversations/${ID1}.db"
+run
+present "a linked database stays a link"        "${AG}/conversations/${ID1}.db"
+check   "agy is not called"                     "${CALLS}" ""
 
 print -r -- "a conversation whose presence lock a running agy holds stays"
 fresh

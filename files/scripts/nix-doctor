@@ -411,6 +411,14 @@ _check_claude_blockers() {
   return 0
 }
 
+# agy_native <seconds> <arg>...: ~/.local/bin/agy without a terminal or its
+# self-update, stopped after <seconds>: a wedged agy never holds the doctor.
+agy_native() {
+  local secs="$1"
+  shift
+  AGY_CLI_DISABLE_AUTO_UPDATE=true timeout -k 5 "${secs}" "${AGY_NATIVE}" "$@" < /dev/null
+}
+
 # agy.enable: the flakelab plugin as agy's own loader reads it, what agySettings merged into
 # settings.json by its records, and what agy's terminal sandbox needs on NixOS (known-issues.md).
 # The login token beside settings.json is never read.
@@ -428,7 +436,7 @@ _check_agy() {
   elif [[ -x "${AGY_NATIVE}" ]]; then
     # stdout alone is the JSON report; agy's stderr line is the fallback finding.
     errFile="$(mktemp)"
-    out="$(timeout 60 "${AGY_NATIVE}" plugin validate --strict --json "${plugin}" 2> "${errFile}")"
+    out="$(agy_native 60 plugin validate --strict --json "${plugin}" 2> "${errFile}")"
     rc=$?
     err="$(< "${errFile}")"
     rm -f "${errFile}"
@@ -697,7 +705,7 @@ fi
 
 if installs agy; then
   if [[ -x "${AGY_NATIVE}" ]]; then
-    log_ok "agy present (~/.local/bin/agy — $(${AGY_NATIVE} --version 2>/dev/null || echo 'version unknown'))"
+    log_ok "agy present (~/.local/bin/agy — $(agy_native 10 --version 2>/dev/null || echo 'version unknown'))"
   else
     log_fail "agy is not installed at ~/.local/bin/agy"
     log_hint "flakelab update installs it; by hand: curl -fsSL https://antigravity.google/cli/install.sh | bash"
@@ -1264,11 +1272,12 @@ if (( heldCount > 0 )); then
   # A file with a held finding AND no synced copy at all was held back WHOLE —
   # nothing of that session ever reaches the other machines until it is reviewed.
   # Any depth: subagent transcripts and workflow journals sit under the session.
+  # The entry names the copy, in the transcript tree of Claude, Codex or agy.
   if [[ -n "${FLAKELAB_STATE_ROOT:-}" ]]; then
     local heldName
     while IFS= read -r heldName; do
       [[ -n "${heldName}" ]] || continue
-      local -a synced=("${FLAKELAB_STATE_ROOT}"/claude/projects/**/"${heldName}"(N))
+      local -a synced=("${FLAKELAB_STATE_ROOT}"/{claude/projects,codex/sessions,agy/conversations}/**/"${heldName}"(N))
       (( ${#synced} == 0 )) && log_warn "held back whole, never synced: ${heldName}"
     done < <(jq -r 'select(.kind == "transcript") | .file // empty' "${HELD_FILE}" 2>/dev/null | sort -u)
   fi
