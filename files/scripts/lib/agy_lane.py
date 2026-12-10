@@ -465,7 +465,8 @@ def screen(pane):
         prompt = lines[first].index(">") + 2
         if shown == "1" and x.isdigit() and y.isdigit() and first <= int(y) <= last:
             cursor = (int(x) - prompt, int(y) - first)
-            end = int(y) == last and int(x) == len(lines[last])  # after the box's last character
+            # Right after the box's last character; tmux counts cells, so only where each character is one.
+            end = int(y) == last and lines[last].strip() != "" and lines[last].isascii() and int(x) == len(lines[last])
     after = [line.strip() for line in lines[rules[-1] + 1:]] if rules else []
     return {"box": box, "cursor": cursor, "end": end, "after": after}
 

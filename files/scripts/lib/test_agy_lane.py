@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import unicodedata
 import unittest
 from unittest.mock import patch
 
@@ -384,10 +385,13 @@ class Tmux(Base):
         def answer(*words):
             if words[0] == "list-panes":
                 return rows
-            if words[0] == "display-message":
-                lines = current[0].splitlines()
+            if words[0] == "display-message":  # tmux's cursor: row, and column in cells
+                lines = current[0].split("\n")
                 y = next((index for index, line in enumerate(lines) if CURSOR in line), None)
-                return "0 0 0\n" if y is None else f"1 {lines[y].index(CURSOR)} {y}\n"
+                if y is None:
+                    return "0 0 0\n"
+                x = sum(2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in lines[y].split(CURSOR)[0])
+                return f"1 {x} {y}\n"
             current[0] = shown.pop(0) if len(shown) > 1 else shown[0]
             return current[0].replace(CURSOR, "")
         return patch.object(agy_lane, "tmux", side_effect=answer)
@@ -434,6 +438,7 @@ class Tmux(Base):
                        EMPTY.replace("? for shortcuts", "STATUSX"), rule_lines,
                        f"x\n{RULE}\n  {CURSOR}not a prompt\n{RULE}\n? for shortcuts\n",
                        EMPTY.replace(f"{CURSOR}Auto mode", f"Auto{CURSOR} mode"), EMPTY.replace(f"> {CURSOR}", f"{CURSOR}> "),
+                       EMPTY.replace(f"> {CURSOR}Auto mode", f"> Auto mode\n  {CURSOR}"),
                        f"x\n{RULE[:12]} heading\n> {CURSOR}\n{RULE[:12]} tail\n? for shortcuts\n"):
             with self.subTest(screen=screen), self.tmux("", screen):
                 self.assertEqual(agy_lane.tmux_state(lane), "blocked")
@@ -554,12 +559,15 @@ class Tmux(Base):
                                 (TYPED.replace(CURSOR, ""), False),  # a dialog that took the focus
                                 # the cursor moved: no Enter, and no erase that would hit other text
                                 (TYPED.replace(f"/exit{CURSOR}", f"/ex{CURSOR}it"), False),
-                                (TYPED.replace(f"> /exit{CURSOR}", f"> keep {CURSOR}/exit"), False)):
+                                (TYPED.replace(f"> /exit{CURSOR}", f"> keep {CURSOR}/exit"), False),
+                                (TYPED.replace(f"> /exit{CURSOR}", f"> \u65e5\u672c\u8a9e\u6f22\u5b57{CURSOR}/exit"), False),
+                                (TYPED.replace(f"> /exit{CURSOR}", f"> /exit\n{CURSOR}"), False),
+                                (TYPED.replace(f"> /exit{CURSOR}", f"> 12345{CURSOR}\n  /exit"), False)):
             with self.subTest(second=second):
+                shutil.rmtree(self.proc.root, ignore_errors=True)
                 error, sent, _ = self.close(EMPTY, second)
                 self.assertRegex(str(error), "Enter was not sent")
                 self.assertEqual(sent, [["-l", "/exit"]] + ([["BSpace"] * 5] if cleared else []))
-                shutil.rmtree(self.proc.root)
 
     def test_close_sends_no_enter_once_another_agy_or_turn_holds_the_window(self):
         def turn_started(*_):
