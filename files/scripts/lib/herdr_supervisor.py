@@ -36,7 +36,7 @@ def assert_no_live_claude(row):
 
 
 def retry_identity(row):
-    if row.get("tool") not in ("claude", "codex"):
+    if row.get("tool") not in ("claude", "codex", "agy"):
         raise Refusal("The saved conversation has no supported native tool")
     admission.command(row.get("session"))
 
@@ -72,7 +72,7 @@ def supervise(store, key, launch_once, initial=False):
             row = store.find(key)
             if not row["open"]:
                 raise Refusal("This conversation is closed; recovery will not reopen it")
-            if row.get("tool") not in ("claude", "codex"):
+            if row.get("tool") not in ("claude", "codex", "agy"):
                 raise Refusal("The saved conversation has no supported native tool")
             if not initial or row.get("session") is not None:
                 retry_identity(row)
@@ -95,6 +95,11 @@ def supervise(store, key, launch_once, initial=False):
                     assert_no_live_claude(row)
                     if other:
                         assert_no_live_claude(other)
+                elif not initial and row["tool"] == "agy":
+                    import agy_lane
+                    for each in (row, other):
+                        if each and agy_lane.holder(each["session"]):
+                            raise Refusal("This agy conversation already runs in another agy; nothing was resumed")
                 result = launch_once(initial=initial, leased=True)
             except (Refusal, codex.Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
                 failure = error

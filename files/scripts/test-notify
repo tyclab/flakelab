@@ -4,8 +4,8 @@ set -uo pipefail
 
 # Offline suite for notify (files/scripts/notify): a curl stand-in on PATH
 # that records each request, secrets.env and sops-render fixtures, the two
-# targets (ntfy, a JSON webhook) and the three input shapes (a Claude Code
-# Notification hook on stdin, Codex's --codex JSON, --message by hand). No network.
+# targets (ntfy, a JSON webhook) and the input shapes (a Claude Code Notification
+# hook on stdin, Codex's --codex JSON, agy's Stop hook, --message by hand). No network.
 #
 # Usage: files/scripts/test-notify
 
@@ -43,6 +43,7 @@ while (( $# > 0 )); do
   shift
 done
 [[ -n "${FAKE_CURL_DOWN:-}" ]] && exit 7
+[[ -n "${FAKE_CURL_SLEEP:-}" ]] && sleep "${FAKE_CURL_SLEEP}"
 { print -r -- "URL ${url}"; print -r -- "ARGV ${args}"; print -rn -- "${hdrs}"; print -r -- "BODY ${body}"; } >> "${FAKE_LOG}"
 [[ -n "${FAKE_CURL_FAIL_ON:-}" && "${url}" == *"${FAKE_CURL_FAIL_ON}"* ]] && { print -n -- 500; exit 0 }
 print -n -- "${FAKE_CURL_CODE:-200}"
@@ -125,6 +126,28 @@ contains "and the resume line" "${REQ}" "codex resume 0a0a0a0a-1111-2222-3333-44
 run --codex 'not json'
 check "a malformed payload still exits 0" "${RC}" "0"
 contains "and sends a bare turn-complete" "$(logged)" "BODY turn-complete"
+
+print -r -- ""
+print -r -- "agy's Stop hook"
+AGY_STOP='{"hookEventName": "Stop", "conversationId": "0f1a7316-b4c8-4ae4-a724-884beade03d4", "cwd": "/home/u/git/lamps", "fullyIdle": true, "terminationReason": "NO_TOOL_CALL", "error": ""}'
+run_in "${AGY_STOP}" --agy --dry-run
+check "exits 0" "${RC}" "0"
+check "{} on stdout first, which lets the turn end" "${OUT%%$'\n'*}" "{}"
+contains "the title names agy and the folder" "${OUT}" "Title: agy - lamps"
+contains "the body has the termination reason" "${OUT}" $'\nNO_TOOL_CALL\nin /home/u/git/lamps'
+contains "and the attach line" "${OUT}" "flakelab sessions --attach 0f1a7316-b4c8-4ae4-a724-884beade03d4"
+run_in "$(jq -c '.error = "quota exhausted"' <<<"${AGY_STOP}")" --agy --dry-run
+contains "an error is named" "${OUT}" "NO_TOOL_CALL: quota exhausted"
+run_in "$(jq -c '.fullyIdle = false' <<<"${AGY_STOP}")" --agy --dry-run
+check "a turn that queued more work is no push" "${RC}/${OUT}" "0/{}"
+run_in 'not json' --agy
+check "a malformed payload exits 0 with {} and no push" "${RC}/${OUT}/$(logged)" "0/{}/"
+# agy keeps the turn open until its Stop hooks have ended: the post must not hold it.
+SECONDS=0
+FAKE_CURL_SLEEP=3 run_in "${AGY_STOP}" --agy
+check "the hook ends before its post" "${RC}/${OUT}/$(( SECONDS < 3 ))" "0/{}/1"
+for i in {1..50}; do grep -q '^BODY' "${FAKE_LOG}" 2>/dev/null && break; sleep 0.2; done
+contains "and the post arrives after it" "$(logged)" "Title: agy - lamps"
 
 print -r -- ""
 print -r -- "by hand"

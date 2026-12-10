@@ -53,8 +53,8 @@ def await_release(store, key, admission, announce=None):
             row = rows[key]
             if not row["open"]:
                 raise Refusal("This saved conversation closed before the hold was installed")
-            if row.get("tool") not in ("claude", "codex"):
-                raise Refusal("Only native Claude or Codex conversations can be held")
+            if row.get("tool") not in ("claude", "codex", "agy"):
+                raise Refusal("Only native Claude, Codex or agy conversations can be held")
             if admission.get("kind") != "launch_failure":
                 raise Refusal("Only a failed native launch can hold a conversation")
             resume = command(row.get("session"))
@@ -98,7 +98,7 @@ def release(store, session):
     command(session)
     row = store.find(session, open_only=True)
     hold = row.get("restore_hold") or {}
-    if row["session"] != session or row["tool"] not in ("claude", "codex") or row.get("phase") != "held":
+    if row["session"] != session or row["tool"] not in ("claude", "codex", "agy") or row.get("phase") != "held":
         raise Refusal("That exact native conversation has no active restore hold")
     if hold.get("tool", row["tool"]) != row["tool"]:
         raise Refusal("The saved hold's native tool changed; nothing was signaled")

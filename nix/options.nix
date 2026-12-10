@@ -499,7 +499,7 @@ in
     agy.instructions = mkOption {
       type = types.bool;
       default = false;
-      description = "Include flakelab's shared instructions (files/config/agent-instructions.md, the target file and claudeMdExtra, without Claude-only permission tiers) in the Antigravity CLI plugin's always-on rule file ~/.gemini/config/plugins/flakelab/rules/AGENTS.md, beside the question-tool rule when questions.enable is also on.";
+      description = "Include flakelab's shared instructions (files/config/agent-instructions.md, the target file and claudeMdExtra, without Claude-only permission tiers) in the Antigravity CLI plugin's always-on rule file ~/.gemini/config/plugins/flakelab/rules/AGENTS.md, beside the question-tool rule when questions.enable is also on. The plugin (with this or questions.enable) also carries hooks.json: the turn state `flakelab sessions` reads for an agy lane, and the notify.enable push.";
     };
 
     questions.enable = mkOption {
@@ -513,7 +513,7 @@ in
       enable = mkOption {
         type = types.bool;
         default = false;
-        description = "Write a Claude Code Notification hook that runs `flakelab notify`, which posts the event, the directory and the `flakelab sessions --attach <id>` line to an ntfy topic (NTFY_URL, NTFY_TOKEN), a JSON webhook such as Home Assistant's /api/webhook/<id> (NOTIFY_WEBHOOK_URL), or both. A target the environment lacks is read at use time from the sops render /run/secrets/flakelab-env or ~/.config/flakelab/secrets.env, never from the store; with sopsSecretsFile, set sopsKeyFiles.NOTIFY_WEBHOOK_URL = null so the webhook URL, its credential, stays out of every process's environment. Redundant with the Claude app's own push where Remote Control is on; it is for Codex (whose `notify` hook in ~/.codex/config.toml calls `flakelab notify --codex`) and for anyone without the app. Off, a hook this option wrote is removed again; a hand-added one is left alone.";
+        description = "Write a Claude Code Notification hook that runs `flakelab notify`, which posts the event, the directory and the `flakelab sessions --attach <id>` line to an ntfy topic (NTFY_URL, NTFY_TOKEN), a JSON webhook such as Home Assistant's /api/webhook/<id> (NOTIFY_WEBHOOK_URL), or both. A target the environment lacks is read at use time from the sops render /run/secrets/flakelab-env or ~/.config/flakelab/secrets.env, never from the store; with sopsSecretsFile, set sopsKeyFiles.NOTIFY_WEBHOOK_URL = null so the webhook URL, its credential, stays out of every process's environment. Redundant with the Claude app's own push where Remote Control is on; it is for Codex (whose `notify` hook in ~/.codex/config.toml calls `flakelab notify --codex`), for agy (a Stop hook in the flakelab agy plugin, written with agy.instructions or questions.enable, runs `flakelab notify --agy` once a turn has fully ended) and for anyone without the app. Off, a hook this option wrote is removed again; a hand-added one is left alone.";
       };
       events = mkOption {
         type = types.listOf types.str;

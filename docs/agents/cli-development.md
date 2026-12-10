@@ -72,8 +72,34 @@ rules and the measured behaviour the code does not show.
   id as a new space). `snapshot()` alone removes a `flakelab-lead-*`
   space, only when it has no tab and no open record names it, so a listing
   (`flakelab sessions`, `--json`, `--autosave`) can write the doc.
-- Suites: `test-claude-sessions`, and `test-codex-threads` against recorded
-  answers (`FLAKELAB_CODEX_LIVE=1` runs the live checks after a Codex update).
+- agy (`--start agy`, both hosts, `lib/agy_lane.py`): before the terminal
+  starts, the resolved folder joins `trustedWorkspaces` in
+  `~/.gemini/antigravity-cli/settings.json`, and for a linked git worktree
+  `read_file(<git common dir>)` joins `permissions.allow`; one locked,
+  atomic 0600 write that keeps every other key, never through `--settings`
+  (its permissions replace the user's for the session). An unreadable file
+  starts nothing.
+- An agy lane's conversation is the `presence/<id>.lock` its process holds
+  open, else its open `conversations/<id>.db`; never its argv, nor its crash
+  log, which names another uuid. A new conversation gets its id at its first
+  message. Its turn state comes from the flakelab plugin's hooks
+  (`nix/home/tooling.nix`): PreInvocation writes `working`, Stop `idle` when
+  `fullyIdle`, to `$XDG_RUNTIME_DIR/flakelab-agy/<id>.json` with agy's pid and
+  start; an agy whose own hooks have not run yet is `starting`. Herdr adds
+  agy's own status reports: `blocked` (a dialog), and `idle` before the first
+  turn. On tmux, idle also needs agy's prompt footer (`? for shortcuts`) as
+  the pane's last line. `--send`, `--compact` and `--close` type only while
+  idle (Herdr `terminal.send`; tmux the text, a second, then Enter).
+- Measured on agy 1.5.28: plugin hooks run with the plugin root as cwd and
+  agy as parent; SessionStart fires at a conversation's first message, not at
+  TUI start, and no hook fires on `/exit`; Stop handlers run one after
+  another and the turn ends after the last, while a child they leave behind
+  runs on; `agy --conversation <unknown id>` warns and starts a new
+  conversation, so a resume first checks `conversations/<id>.db`; a resume
+  takes the default model unless `--model` is given.
+- Suites: `test-claude-sessions`, `test-agy-lane`, and `test-codex-threads`
+  against recorded answers (`FLAKELAB_CODEX_LIVE=1` runs the live checks
+  after a Codex update).
 
 ## tycswap glue
 

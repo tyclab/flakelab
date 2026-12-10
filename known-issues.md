@@ -413,6 +413,37 @@ Measured 2026-12-10 with a test server, Claude Code 2.1.341 and agy 1.5.28.
 - **The phone push** carries the first 1,000 bytes of a question (hatyc,
   `flakelab_questions`); the inbox record shows all of it.
 
+## agy lanes: what `flakelab sessions` cannot do
+
+Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).
+
+- **No `--steer`.** agy queues a message typed during a turn, and a dialog
+  takes Enter as its answer, so flakelab types into an agy lane only while it
+  is idle.
+- **`starting` until the first turn.** The hooks name a conversation's state
+  from its first turn on. Before that, a lane counts as idle on Herdr once agy
+  reports idle to it, and on tmux once agy's prompt footer shows. A lane
+  started without a prompt has no conversation id until its first message;
+  its tmux window stays marked `agy:`.
+- **Dialogs after a turn.** A turn's Stop hook cannot see what agy shows after
+  it (the feedback survey, an artifact review). Herdr refuses to type while
+  agy reports a dialog; on tmux the prompt footer must be the pane's last
+  line. Which of these agy reports to Herdr was not measured.
+- **Resume.** agy keeps no model per conversation: a tmux save line has none,
+  so a tmux resume opens on agy's default model; Herdr passes the saved
+  `--model` and `--effort`. `agy --conversation <id>` with an id agy lacks
+  starts a new conversation with a warning only, so flakelab resumes only a
+  conversation whose `conversations/<id>.db` exists.
+- **No helper list.** agy keeps no record of a conversation's helpers that
+  flakelab can read.
+- **Linked git worktrees.** In agy's terminal sandbox every `git` command in a
+  linked worktree fails with `fatal: not a git repository: (null)`: the
+  worktree's `.git` file points into the main clone's git directory, which the
+  sandbox does not mount. `--start agy` adds `read_file(<git common dir>)` to
+  `permissions.allow` in settings.json. `--settings` cannot do it: its
+  `permissions` replace the user's for that session instead of adding to them
+  (agy logs `CLI settings initialized: permissions=...`).
+
 ## Known limitations
 
 Not bugs — things the flake does not do yet:

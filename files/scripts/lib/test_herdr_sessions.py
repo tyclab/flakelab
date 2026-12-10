@@ -20,6 +20,7 @@ import herdr_supervisor
 SID = "01a224d6-a9a0-71b1-a215-e16d13a11d4b"
 LEAD = "0b0e5d1a-2c3d-4e5f-8a9b-0c1d2e3f4a5b"
 LEAD_SPACE = "flakelab-lead-claude-0b0e5d1a"
+AGY = "0f1a7316-b4c8-4ae4-a724-884beade03d4"
 
 
 def lead_caller(terminal=None, tool="claude", session=LEAD):
@@ -1406,6 +1407,146 @@ class Sessions(unittest.TestCase):
                 patch.object(hs.admission, "release") as release, self.assertRaises(hs.Refusal):
             hs.main(["--resume-held", SID])
         release.assert_not_called()
+
+    def agy_home(self, settings=None):
+        home = self.lead_home()
+        cli = home / ".gemini/antigravity-cli"
+        (cli / "conversations").mkdir(parents=True)
+        if settings is not None:
+            (cli / "settings.json").write_text(settings)
+        return cli
+
+    def agy_args(self, **values):
+        folder = self.base / "agy project"
+        folder.mkdir(exist_ok=True)
+        return SimpleNamespace(**{"tool": "agy", "directory": str(folder), "prompt": "the brief", "prompt_file": None,
+                                  "model": "gemini-4-neon", "effort": "high", "name": None, "parent": None,
+                                  "trust": False, "timeout": 0, **values})
+
+    def test_agy_start_trusts_its_folder_first_then_launches_its_brief_once_and_resumes_only_saved(self):
+        cli = self.agy_home('{"colorScheme": "dark"}')
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs, "parent_record", return_value=None):
+            row = hs.start(self.agy_args(), self.store)
+        folder = str((self.base / "agy project").resolve())
+        self.assertEqual(json.loads((cli / "settings.json").read_text()),
+                         {"colorScheme": "dark", "trustedWorkspaces": [folder]})
+        self.assertIn("agy named no conversation within 0 s; the lane runs", row["notice"])
+        self.assertEqual(self.run_labels()[-1]["flakelab.tool"], "agy")
+        child = SimpleNamespace(pid=4321, wait=lambda: -9)
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": row["terminal"], "ANTIGRAVITY_CONVERSATION_ID": AGY}), \
+                patch.object(hs, "for_record", return_value=self.core), \
+                patch.object(hs.agy_lane, "follow", return_value=SimpleNamespace(join=lambda **_: None)) as follow, \
+                patch.object(hs.subprocess, "Popen", return_value=child) as popen:
+            hs.launch(self.store, row["key"], initial=True)
+            first, options = popen.call_args.args[0], popen.call_args.kwargs
+            self.assertEqual(follow.call_args.args[0], 4321)
+            self.store.update(row["key"], session=AGY, open=True, phase="running")
+            with self.assertRaisesRegex(hs.Refusal, "no saved conversation"):
+                hs.launch(self.store, row["key"], initial=False)
+            (cli / f"conversations/{AGY}.db").write_text("")
+            hs.launch(self.store, row["key"], initial=False)
+            again = popen.call_args.args[0]
+        self.assertEqual(first, ["agy", "--model", "gemini-4-neon", "--effort", "high", "-i", "the brief"])
+        self.assertEqual((options["cwd"], options["env"]["PWD"]), (folder, folder))
+        self.assertNotIn("ANTIGRAVITY_CONVERSATION_ID", options["env"])
+        self.assertEqual(again, ["agy", "--conversation", AGY, "--model", "gemini-4-neon", "--effort", "high"])
+
+    def test_agy_start_refuses_an_unreadable_settings_file_before_anything_is_saved(self):
+        self.agy_home('{"trustedWorkspaces": [')
+        before = self.store.read()["sessions"]
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs, "parent_record", return_value=None), \
+                self.assertRaisesRegex(hs.Refusal, "not valid JSON"):
+            hs.start(self.agy_args(), self.store)
+        self.assertEqual(self.store.read()["sessions"], before)
+        self.assertNotIn("terminal.run", [method for method, _ in self.core.calls])
+
+    def agy_lane_row(self):
+        row = {**self.row, "tool": "agy", "session": AGY, "parent": None, "parent_key": None, "model": None,
+               "effort": None}
+        self.store.put(row)
+        self.core.info["status"] = {"app": "antigravity", "state": "done"}
+        sent = []
+        original = self.core.call
+
+        def call(method, params):
+            if method != "terminal.send":
+                return original(method, params)
+            sent.append(params["text"])
+            if self.core.info["status"].get("state") == "blocked":
+                raise hs.RpcError({"data": {"kind": "blocked"}, "message": "terminal is blocked"})
+            if params["text"] == "/exit":
+                self.store.exited(row["key"], 0)
+            return {"started": True, "status": "done", "turn": 1}
+
+        stub = patch.object(self.core, "call", side_effect=call)
+        stub.start()
+        self.addCleanup(stub.stop)
+        return row, sent
+
+    def agy_state(self, state, session=AGY):
+        return patch.object(hs.agy_lane, "observe", return_value={"state": state, "session": session, "pid": 80})
+
+    def test_agy_takes_a_message_compact_and_close_only_while_idle_and_never_a_steer(self):
+        row, sent = self.agy_lane_row()
+        # Before its first hook, agy counts as idle only once it reports idle to Herdr itself.
+        for state, status in (("working", {"app": "antigravity", "state": "done"}), ("starting", None)):
+            self.core.info["status"] = status
+            with self.subTest(state=state), self.agy_state(state), self.assertRaisesRegex(hs.Refusal, state):
+                hs.message(row, self.core, "next")
+        with self.agy_state("idle"), self.assertRaisesRegex(hs.Refusal, "--steer is not supported"):
+            hs.message(row, self.core, "next", steer=True)
+        self.core.info["status"] = {"app": "antigravity", "state": "blocked", "kind": "permission"}
+        with self.agy_state("working"), self.assertRaisesRegex(hs.Refusal, "waiting_for_approval"):
+            hs.compact(row, self.core)
+        with self.agy_state("idle", session="6f1c0d2e-2222-4a2b-8c3d-000000000002"), \
+                self.assertRaisesRegex(hs.Refusal, "No command was sent"):
+            hs.message(row, self.core, "next")
+        self.assertEqual(sent, [])
+        self.core.info["status"] = {"app": "antigravity", "state": "done"}
+        with self.agy_state("idle"):
+            self.assertTrue(hs.message(row, self.core, "next")["submitted"])
+            hs.compact(row, self.core)
+            closed = hs.close(row, self.core, self.store)
+        self.assertEqual(sent, ["next", "/compact", "/exit"])
+        self.assertEqual((closed["state"], self.store.find(row["key"])["open"]), ("closed", False))
+
+    def test_an_agy_lane_without_agy_is_starting_only_while_its_launcher_runs(self):
+        row, sent = self.agy_lane_row()
+        self.core.info["status"] = None
+        for argv, expected in ((["python3", "/x/lib/herdr_sessions.py", "--launch", row["key"]], "starting"),
+                               (["-zsh"], None)):
+            procs = SimpleNamespace(argv=lambda pid, argv=argv: argv)
+            with self.subTest(argv=argv), self.agy_state("exited", session=None), \
+                    patch.object(hs.session_map, "Procs", return_value=procs):
+                if expected:
+                    self.assertEqual(hs.inspect(row, self.core)["state"], expected)
+                else:
+                    with self.assertRaisesRegex(hs.Refusal, "neither agy nor its flakelab launcher"):
+                        hs.message(row, self.core, "next")
+        self.assertEqual(sent, [])
+
+    def test_agy_close_keeps_the_lane_open_when_herdr_typed_nothing(self):
+        row, sent = self.agy_lane_row()
+        original = self.core.call
+
+        def blocked_at_send(method, params):
+            if method == "terminal.send":
+                self.core.info["status"] = {"app": "antigravity", "state": "blocked", "kind": "permission"}
+            return original(method, params)
+
+        with self.agy_state("idle"), patch.object(self.core, "call", side_effect=blocked_at_send), \
+                self.assertRaisesRegex(hs.RpcError, "blocked"):
+            hs.close(row, self.core, self.store)
+        saved = self.store.find(row["key"])
+        self.assertEqual((sent, saved["open"], saved["phase"]), (["/exit"], True, "running"))
+
+    def test_agy_wait_polls_its_hooks_until_the_turn_ends(self):
+        row, _ = self.agy_lane_row()
+        states = iter(["working", "working", "idle"])
+        with patch.object(hs.agy_lane, "observe", side_effect=lambda pid: {"state": next(states), "session": AGY}), \
+                patch.object(hs.time, "sleep"):
+            self.assertEqual(hs.wait(row, self.core, self.store, 30)["state"], "idle")
+        self.assertNotIn("events.subscribe", [method for method, _ in self.core.calls])
 
     def test_native_help_lists_hold_release_and_close_flags_never_fall_into_legacy(self):
         with patch.object(hs, "Store", return_value=self.store), patch("sys.stdout", new_callable=io.StringIO) as output, \

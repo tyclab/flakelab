@@ -195,6 +195,7 @@ in
     (pkgs.python3.withPackages (ps: [ ps.pyte ]))
     pkgs.tmux
   ] "herdr-sessions";
+  agy-lane = suiteCheckWith [ pkgs.python3 ] "agy-lane";
   herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";
   notify = suiteCheck "notify";
   questions = suiteCheckWith [ pkgs.python3 ] "questions";
@@ -335,6 +336,7 @@ in
             {
               flakelab.agy.instructions = true;
               flakelab.questions.enable = false;
+              flakelab.notify.enable = true;
               flakelab.claudeMdExtra = "FIXTURE_AGY_ONLY_RULE";
             }
           ];
@@ -412,6 +414,19 @@ in
           else
             "0"
         }" = "0"
+        # The agy plugin's hooks: the turn state for `flakelab sessions`, and the push only with notify.enable.
+        hooks=${hm.home.file.".gemini/config/plugins/flakelab/hooks.json".source}
+        jq -e '.flakelab | (.PreInvocation | map(.command) | length == 1 and (.[0] | endswith("/bin/agy-hook")))
+          and (.Stop | map(.command) | length == 1 and (.[0] | endswith("/bin/agy-hook")))' "$hooks"
+        jq -e '.flakelab.Stop | map(.command) | length == 2 and (.[0] | endswith("/bin/agy-hook")) and (.[1] | endswith("/bin/notify --agy"))' ${
+          agyOnlyHm.home.file.".gemini/config/plugins/flakelab/hooks.json".source
+        }
+        agyHook="$(jq -r '.flakelab.Stop[0].command' "$hooks")"
+        mkdir -p "$TMPDIR/run"
+        test "$(echo '{"hookEventName": "Stop", "conversationId": "0f1a7316-b4c8-4ae4-a724-884beade03d4", "fullyIdle": true}' \
+          | XDG_RUNTIME_DIR="$TMPDIR/run" "$agyHook")" = "{}"
+        jq -e '.state == "idle"' "$TMPDIR/run/flakelab-agy/0f1a7316-b4c8-4ae4-a724-884beade03d4.json"
+        test "$(echo 'not json' | XDG_RUNTIME_DIR="$TMPDIR/run" "$agyHook")" = "{}"
         toml2json ${codexSettings} | jq -e '.developer_instructions | contains("the recommendation with its reason on its") and (contains("AskUserQuestion") | not)'
         config="$(grep -o '/nix/store/[^ ]*-flakelab-mcp.json' "$(jq -r .mcpServers.fixture.command "$fixtureHome/.claude.json")")"
         jq -e '.gateway == "operator@devbox" and .servers.fixture.callbackPort == 18871' "$config"

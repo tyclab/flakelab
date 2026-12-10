@@ -12,13 +12,13 @@ fi
 
 #
 # claude-sessions — the agent sessions running in this distro (Claude Code,
-# Codex): list them, host them in tmux so they outlive their
+# Codex, agy): list them, host them in tmux so they outlive their
 # terminal, save the list, print what brings each one back after a restart.
 #
 # A `wsl --shutdown` or a reboot kills every shell, and each tool keeps its
 # conversation on disk — Claude Code under ~/.claude/projects/<slug>/<id>.jsonl,
-# Codex under ~/.codex/sessions/<date>/rollout-<stamp>-<id>.jsonl — so the
-# sessions survive, but only if the session ids are known. That is what this
+# Codex under ~/.codex/sessions/<date>/rollout-<stamp>-<id>.jsonl, agy under
+# ~/.gemini/antigravity-cli/conversations/<id>.db — so the sessions survive, but only if the session ids are known. That is what this
 # command records before the restart.
 #
 # Process candidates come from exact names and Claude's PID registry (Claude
@@ -35,7 +35,7 @@ fi
 # Usage:
 #   claude-sessions                    table: tool, pid, age, session id, host, directory
 #   claude-sessions --start <tool> [dir] [--detach] [-- args...]
-#                                      a new session of claude|codex in dir
+#                                      a new session of claude|codex|agy in dir
 #                                      (default: here) in its own tmux window,
 #                                      attached unless --detach or no terminal
 #   claude-sessions --start codex [dir] (--prompt TEXT | --prompt-file FILE)
@@ -96,6 +96,10 @@ fi
 # holds no decision for, so a lane starts only where it holds one, or with
 # --trust. Measured Codex behaviour: docs/agents/cli-development.md.
 #
+# An agy window runs agy through lib/agy_lane.py, which also reads the
+# conversation it holds and the turn state its hooks recorded; the mark is
+# agy:<id>, or agy: until agy names its conversation.
+#
 
 # The terminal prompts: --start without a tool and --attach without a target
 # ask at a terminal, and are the error and the whole-server attach they always
@@ -142,24 +146,24 @@ WAIT_SECONDS=""
 # conversation ended within 1.0 s in three runs. The env var is a test seam.
 LANE_SETTLE="${FLAKELAB_SESSIONS_SETTLE:-3}"
 
-typeset -a TOOLS=(claude codex)
+typeset -a TOOLS=(claude codex agy)
 # The process name each tool runs as, and the command that starts a session.
-typeset -A TOOL_PROC=(claude claude codex codex)
-typeset -A TOOL_CMD=(claude claude codex codex)
+typeset -A TOOL_PROC=(claude claude codex codex agy agy)
+typeset -A TOOL_CMD=(claude claude codex codex agy agy)
 
 usage() {
   cat <<'USAGE'
 Usage: flakelab sessions [--start <tool> [dir] [--detach] [-- args...]]
                          [--start <tool> [dir] (--prompt TEXT | --prompt-file FILE)
                             [--model M] [--effort E] [--name NAME] [--detach]]
-                         [--wait <claude-session-id> [--timeout SECONDS] | --read <claude-session-id>]
+                         [--wait <session-id> [--timeout SECONDS] | --read <session-id>]
                          [--close [--force] [--archive] <window|session-id>...]
                          [--attach [id|window]] [--save [file]] [--resume [file]]
                          [--open [file]] [--autosave] [--recent [hours]] [--json]
 
-  (no flag)         list the running agent sessions (Claude Code, Codex)
+  (no flag)         list the running agent sessions (Claude Code, Codex, agy)
   --start <tool> [dir] [--detach] [-- args...]
-                    start claude|codex in dir (default: here) in its own
+                    start claude|codex|agy in dir (default: here) in its own
                     window of the `agents` tmux session, and attach to it —
                     unless --detach, or there is no terminal. At a terminal,
                     with no tool, the tool and the directory are asked for
@@ -174,13 +178,19 @@ Usage: flakelab sessions [--start <tool> [dir] [--detach] [-- args...]]
                     start an interactive Claude task with optional --model,
                     --effort and --name; stdout gives its native session and
                     window as JSON. Use --detach to leave the terminal free.
-  --wait <claude-session-id> [--timeout SECONDS]
+  --start agy [dir] [--prompt TEXT | --prompt-file FILE] [--timeout SECONDS]
+                    agy, with optional --model, --effort and --name, after
+                    its folder is added to agy's trustedWorkspaces; stdout
+                    gives its conversation (once agy names it within
+                    --timeout, default 30) and window as JSON
+  --wait <claude-or-agy-session-id> [--timeout SECONDS]
                     wait for idle, blocked, error or exit; print the state as
                     JSON. A timeout is distinct and leaves the session alone.
-  --read <claude-session-id>
-                    print the managed Claude pane's terminal output and history
-  --close <claude-session-id>
-                    ask an idle Claude task to exit and print its resume command
+  --read <claude-or-agy-session-id>
+                    print the managed pane's terminal output and history
+  --close <claude-or-agy-session-id>
+                    ask an idle Claude or agy task to exit and print its
+                    resume command
   --close [--force] [--archive] <window|session-id>...
                     remove a lane's window when its session is finished, and
                     print the command that reopens it. A session that works,
@@ -208,8 +218,9 @@ Usage: flakelab sessions [--start <tool> [dir] [--detach] [-- args...]]
   --map [--json]    every running Claude, Codex and agy session and who
                     started or messaged which, as JSON (reads only)
 
-The table's STATE (for a lane, and for sessions on Codex's shared server):
-idle, working, approval, question, unloaded, error; - not asked, ? no answer.
+The table's STATE (for a lane, sessions on Codex's shared server, and agy by
+its hooks from its first turn on): idle, working, approval, question,
+unloaded, error; - not asked, ? no answer.
 USAGE
 }
 
@@ -244,7 +255,7 @@ while (( $# > 0 )); do
     --trust) LANE_TRUST=true; LANE_FLAGS+=("$1") ;;
     --wait|--read)
       MODE="${1#--}"
-      [[ -n "${2:-}" && "$2" != -* ]] || { print -ru2 -- "Error: $1 needs a Claude session id"; exit 2 }
+      [[ -n "${2:-}" && "$2" != -* ]] || { print -ru2 -- "Error: $1 needs a Claude or agy session id"; exit 2 }
       CLAUDE_TARGET="$2"; shift ;;
     --timeout)
       [[ "${2:-}" == <0-> ]] || { print -ru2 -- "Error: --timeout needs a nonnegative number of seconds"; exit 2 }
@@ -274,10 +285,10 @@ while (( $# > 0 )); do
 done
 
 if (( ${#LANE_FLAGS} > 0 )) && [[ "$MODE" != start ]]; then
-  print -ru2 -- "Error: ${LANE_FLAGS[1]} belongs to --start claude or --start codex"; exit 2
+  print -ru2 -- "Error: ${LANE_FLAGS[1]} belongs to --start claude, codex or agy"; exit 2
 fi
-if [[ -n "$WAIT_SECONDS" && "$MODE" != wait ]]; then
-  print -ru2 -- "Error: --timeout belongs to --wait"; exit 2
+if [[ -n "$WAIT_SECONDS" && "$MODE" != wait && "$MODE $START_TOOL" != "start agy" ]]; then
+  print -ru2 -- "Error: --timeout belongs to --wait or --start agy"; exit 2
 fi
 if [[ "$MODE" != close ]] && { $CLOSE_FORCE || $CLOSE_ARCHIVE }; then
   print -ru2 -- "Error: --force and --archive belong to --close"; exit 2
@@ -474,6 +485,10 @@ US=$'\x1f'
 typeset -A ASK=()
 typeset -A STATE_OF=() MODEL_OF=() EFFORT_OF=()
 
+agy_lane() { python3 "${SCRIPT_DIR}/lib/agy_lane.py" "$@" }
+# An agy process's conversation (lib/agy_lane.py sessions), and the pid an agy id's state is asked of.
+typeset -A AGY_SID=() AGY_ASK=()
+
 # lib/codex_threads.py; FLAKELAB_CODEX_THREADS is the suite's seam.
 codex_threads() {
   if [[ -n "${FLAKELAB_CODEX_THREADS:-}" ]]; then
@@ -487,8 +502,15 @@ codex_threads() {
 # must not wait on a server: 5 s for all ids together, because the dashboard
 # gives this command 60 s and polls every 15.
 load_states() {
-  local out sid st model effort
+  local out sid st model effort p
   local -i unanswered=0
+  local -a pairs=()
+  for sid p in "${(@kv)AGY_ASK}"; do pairs+=("${p}:${sid}"); done
+  if (( ${#pairs} > 0 )); then
+    while IFS="$US" read -r sid st; do
+      [[ -n "$sid" ]] && STATE_OF[$sid]="$st"
+    done < <(agy_lane state "${pairs[@]}" 2>/dev/null)
+  fi
   (( ${#ASK} > 0 )) || return 0
   for sid in "${(@k)ASK}"; do STATE_OF[$sid]="?"; done
   out="$(codex_threads state --deadline 5 "${(@k)ASK}" 2>/dev/null)" || {
@@ -596,6 +618,12 @@ gather() {
     else
       pids=( $(pgrep -x "${TOOL_PROC[$tool]}" 2>/dev/null) )
     fi
+    if [[ "$tool" == agy ]] && (( ${#pids} > 0 )); then
+      AGY_SID=()
+      while IFS="$US" read -r p sid; do
+        [[ -n "$p" ]] && AGY_SID[$p]="$sid"
+      done < <(agy_lane sessions "${pids[@]}" 2>/dev/null)
+    fi
     for p in "${pids[@]}"; do
       cwd="$(readlink "${PROC_ROOT}/${p}/cwd" 2>/dev/null)" || continue
       args=()
@@ -633,6 +661,13 @@ gather() {
             [[ "${args[2]:-}" == app-server ]] && continue
             sessions=("${US}${cwd}")
           fi
+          ;;
+        agy)
+          # An agy subcommand (agy mcp, agy plugin ...) holds no conversation.
+          (( ${+AGY_SID[$p]} )) || continue
+          sid="${AGY_SID[$p]}"
+          [[ -n "$sid" ]] && AGY_ASK[$sid]="$p"
+          sessions=("${sid}${US}${cwd}")
           ;;
       esac
       [[ -n "$age" ]] || age="$(ps -o etimes= -p "$p" 2>/dev/null | tr -d ' ')"
@@ -897,10 +932,15 @@ resume_args() {
     RESUME_ARGS=(env "CLAUDE_CONFIG_DIR=${profile}" claude --resume "$sid")
   elif [[ "$tool" == claude ]]; then
     RESUME_ARGS=(claude --resume "$sid")
+  elif [[ "$tool" == agy ]]; then
+    RESUME_ARGS=(agy --conversation "$sid")
   else
     RESUME_ARGS=(codex resume "$sid")
   fi
 }
+
+# agy starts a new conversation, with a warning only, for an id it has not saved.
+agy_saved() { [[ -f "${HOME}/.gemini/antigravity-cli/conversations/${1}.db" ]] }
 
 default_copy() {
   local -a copies=("${HOME}"/.claude/projects/*/${1}.jsonl(N))
@@ -939,6 +979,11 @@ resume_window() {
     command=(python3 "${SCRIPT_DIR}/lib/claude_lane.py" launch "${provider_keys[@]}" -- --resume "$sid")
     cmd="exec ${(j: :)${(@q)command}}"
     mark="claude:${sid}"
+  elif [[ "$tool" == agy ]]; then
+    agy_saved "$sid" || { print -ru2 -- "agy has no saved conversation ${sid}; not resumed"; return 1 }
+    command=(python3 "${SCRIPT_DIR}/lib/agy_lane.py" exec -- "${RESUME_ARGS[@]}")
+    cmd="exec ${(j: :)${(@q)command}}"
+    mark="agy:${sid}"
   else
     cmd="${(j: :)${(@q)RESUME_ARGS}}"
     [[ -z "${CODEX_HOME:-}" ]] || WINDOW_ENV=(-e "CODEX_HOME=${CODEX_HOME}")
@@ -956,6 +1001,7 @@ resume_window() {
 resume_line() {
   local tool="$1" cwd="$2" sid="$3" note="${4:-}" group="${5:-}" profile="${6:-}" cmd
   cmd="$(resume_cmd "$tool" "$sid" "$group" "$profile")"
+  [[ "$tool" == agy ]] && ! agy_saved "$sid" && note="${note:+${note}, }not saved on this box: agy would start a new conversation"
   if [[ -n "$cwd" && -d "$cwd" ]]; then
     print -r -- "cd ${(q)cwd} && ${cmd}${note:+  # ${note}}"
   elif [[ -n "$cwd" ]]; then
@@ -1102,6 +1148,19 @@ print_recent() {
     cwd="$(head -n 5 "$f" | jq -R -r 'fromjson? | select(.type? == "session_meta") | .payload.cwd? // empty' 2>/dev/null | head -n 1)"
     recent_add "$f" codex "$cwd" "$sid"
   done
+  # agy's conversation database, and its folder from agy's metadata cache; agy's own internal ones are left out.
+  # A conversation that just ended is not in that cache yet; its folder's last conversation names it.
+  local agy_meta="${HOME}/.gemini/antigravity-cli/cache/conversation_metadata.json"
+  local agy_last="${HOME}/.gemini/antigravity-cli/cache/last_conversations.json"
+  for f in "${HOME}"/.gemini/antigravity-cli/conversations/*.db(N.mh-${RECENT_HOURS}om); do
+    sid="${f:t:r}"
+    [[ "$sid" =~ '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' && -z "${live[agy${US}${sid}${US}]:-}" ]] || continue
+    [[ ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
+    cwd="$(jq -r --arg id "$sid" '.conversations[$id] // {} | if .is_internal == true then "-" else (.summary.WorkspaceURIs[0]? // "" | ltrimstr("file://")) end' "$agy_meta" 2>/dev/null)"
+    [[ "$cwd" == - ]] && continue
+    [[ -n "$cwd" ]] || cwd="$(jq -r --arg id "$sid" 'first(to_entries[] | select(.value == $id) | .key) // ""' "$agy_last" 2>/dev/null)"
+    recent_add "$f" agy "$cwd" "$sid"
+  done
   # The state root's synced transcripts (remote-sessions.md): what
   # another box left there and this one has not pulled yet. Resuming one
   # needs the pull first; the line says so. A session already listed from
@@ -1190,13 +1249,52 @@ start_claude_lane() {
   $START_DETACH || [[ ! -t 0 || ! -t 1 ]] || attach_window "$wid"
 }
 
+# agy: its exact folder is trusted first (an untrusted one opens a dialog in the detached window), then
+# its window runs agy through lib/agy_lane.py without the caller's agent identity. The window is marked
+# agy: at once, and agy:<id> once agy holds its conversation, within --timeout of a first prompt.
+start_agy_lane() {
+  local dir="$1" name="$2" wid pid sid=""
+  local -a command=(python3 "${SCRIPT_DIR}/lib/agy_lane.py" exec -- agy)
+  $LANE_TRUST && { print -ru2 -- "Error: --trust is for --start codex; flakelab adds agy's folder to its trustedWorkspaces"; return 2 }
+  command -v agy >/dev/null 2>&1 || { print -ru2 -- "Error: agy is not on PATH"; return 2 }
+  agy_lane trust "$dir" || return 1
+  [[ -n "$LANE_MODEL" ]] && command+=(--model "$LANE_MODEL")
+  [[ -n "$LANE_EFFORT" ]] && command+=(--effort "$LANE_EFFORT")
+  command+=("${START_ARGS[@]}")
+  local cmd="exec ${(j: :)${(@q)command}}"
+  if [[ -n "$LANE_PROMPT_FILE" ]]; then
+    cmd+=' -i "$(cat -- '${(q)${LANE_PROMPT_FILE:a}}')"'
+  elif [[ -n "$LANE_PROMPT" ]]; then
+    cmd+=" -i ${(q)LANE_PROMPT}"
+  fi
+  wid="$(new_window "$name" "$dir" "$cmd")" || return 1
+  if ! tmux set-option -w -t "$wid" @flakelab_session "agy:" ||
+    [[ "$(tmux show-options -w -v -t "$wid" @flakelab_session 2>/dev/null)" != "agy:" ]]; then
+    print -ru2 -- "Error: window ${wid} started agy, but tmux could not mark it"; return 1
+  fi
+  mark_caller "$wid"
+  if [[ -n "$LANE_PROMPT$LANE_PROMPT_FILE" ]]; then
+    pid="$(tmux display-message -p -t "$wid" '#{pane_pid}' 2>/dev/null)"
+    [[ "$pid" == <-> ]] && sid="$(agy_lane wait "$pid" "${WAIT_SECONDS:-30}" | jq -r '.session // empty' 2>/dev/null)"
+  fi
+  if [[ -n "$sid" ]]; then
+    tmux set-option -w -t "$wid" @flakelab_session "agy:${sid}" >/dev/null 2>&1 ||
+      print -ru2 -- "note: window ${wid} runs agy conversation ${sid}, but tmux could not record it"
+  elif [[ -n "$LANE_PROMPT$LANE_PROMPT_FILE" ]]; then
+    print -ru2 -- "note: agy named no conversation within ${WAIT_SECONDS:-30} s; its window ${name} (${wid}) runs on"
+  fi
+  jq -nc --arg window "$wid" --arg session "$sid" '{window:$window,session:(if $session == "" then null else $session end)}'
+  $START_DETACH || [[ ! -t 0 || ! -t 1 ]] || attach_window "$wid"
+}
+
 start_lane() {
   local dir="${START_DIR:-$PWD}" name out sid model effort wid
   local -a helper_args=() taken=() alive=()
   is_tool "$START_TOOL" || { print -ru2 -- "Error: unknown tool: ${START_TOOL}"; return 2 }
-  (( ${#START_ARGS} == 0 )) || { print -ru2 -- "Error: ${LANE_FLAGS[1]} cannot be combined with -- args"; return 2 }
+  (( ${#START_ARGS} == 0 || ${#LANE_FLAGS} == 0 )) || { print -ru2 -- "Error: ${LANE_FLAGS[1]} cannot be combined with -- args"; return 2 }
   (( ${LANE_FLAGS[(Ie)--prompt]} && ${LANE_FLAGS[(Ie)--prompt-file]} )) && { print -ru2 -- "Error: --prompt and --prompt-file exclude each other"; return 2 }
-  [[ -n "$LANE_PROMPT" || -n "$LANE_PROMPT_FILE" ]] || { print -ru2 -- "Error: ${LANE_FLAGS[1]} needs --prompt or --prompt-file"; return 2 }
+  # agy starts without a first prompt too: it then names its conversation at the first message.
+  [[ -n "$LANE_PROMPT" || -n "$LANE_PROMPT_FILE" || "$START_TOOL" == agy ]] || { print -ru2 -- "Error: ${LANE_FLAGS[1]} needs --prompt or --prompt-file"; return 2 }
   if [[ -n "$LANE_PROMPT_FILE" ]]; then
     [[ -f "$LANE_PROMPT_FILE" && -r "$LANE_PROMPT_FILE" && -s "$LANE_PROMPT_FILE" ]] || { print -ru2 -- "Error: --prompt-file ${LANE_PROMPT_FILE} is missing, unreadable or empty"; return 2 }
   fi
@@ -1215,6 +1313,7 @@ start_lane() {
     print -ru2 -- "Error: a window named ${LANE_NAME} exists in ${TMUX_SESSION}"; return 1
   fi
   if [[ "$START_TOOL" == claude ]]; then start_claude_lane "$dir" "$name"; return $?; fi
+  if [[ "$START_TOOL" == agy ]]; then start_agy_lane "${dir:A}" "$name"; return $?; fi
   helper_args=(start --cwd "$dir")
   # As one word each: a value that begins with a dash stays a value.
   [[ -n "$LANE_MODEL" ]] && helper_args+=("--model=${LANE_MODEL}")
@@ -1430,6 +1529,28 @@ kill_lane() {
   lane_absent "$wid"
 }
 
+# Whether target names an agy lane: by its window's mark, or for a window marked before agy named
+# its conversation, by the conversation its agy holds (lib/agy_lane.py).
+agy_target() {
+  local line wid wname wsid panes startcmd unnamed=false
+  (( ${#LANE_ROWS} > 0 )) || lane_rows || return 1
+  for line in "${LANE_ROWS[@]}"; do
+    IFS="$US" read -r wid wname wsid panes startcmd <<<"$line"
+    [[ "$wsid" == "agy:$1" ]] && return 0
+    [[ "$wsid" == agy: ]] && unnamed=true
+  done
+  $unnamed && agy_lane tmux has "$1" 2>/dev/null
+}
+
+# Close an agy lane by window id or conversation (lib/agy_lane.py), and print what reopens it.
+close_agy() {
+  local out cwd sid
+  out="$(agy_lane tmux close "$1")" || return 1
+  IFS="$US" read -r cwd sid <<<"$out"
+  [[ -n "$sid" ]] && resume_line agy "$cwd" "$sid"
+  print -ru2 -- "closed agy ${sid:-$1}"
+}
+
 lane_absent() {
   local rows
   local -a alive=()
@@ -1468,8 +1589,9 @@ close_sessions() {
     bad=true
     for line in "${LANE_ROWS[@]}"; do
       IFS="$US" read -r wid wname wsid panes startcmd <<<"$line"
-      [[ "$wid" == "$target" || "$wname" == "$target" || ( -n "$wsid" && ( "$wsid" == "$target" || "$wsid" == "claude:$target" ) ) ]] && { bad=false; break }
+      [[ "$wid" == "$target" || "$wname" == "$target" || ( -n "$wsid" && ( "$wsid" == "$target" || "$wsid" == "claude:$target" || "$wsid" == "agy:$target" ) ) ]] && { bad=false; break }
     done
+    $bad && agy_target "$target" && bad=false
     $bad && { print -ru2 -- "Error: no window of ${TMUX_SESSION} is named '${target}' or holds that session — flakelab sessions lists them"; return 2 }
   done
   for target in "${CLOSE_TARGETS[@]}"; do
@@ -1478,8 +1600,13 @@ close_sessions() {
       IFS="$US" read -r wid wname wsid panes startcmd <<<"$line"
       [[ "$wid" == "$target" ]] && by_id+=("$line")
       [[ "$wname" == "$target" ]] && by_name+=("$line")
-      [[ -n "$wsid" && ( "$wsid" == "$target" || "$wsid" == "claude:$target" ) ]] && by_session+=("$line")
+      [[ -n "$wsid" && ( "$wsid" == "$target" || "$wsid" == "claude:$target" || "$wsid" == "agy:$target" ) ]] && by_session+=("$line")
     done
+    if (( ${#by_id} + ${#by_name} + ${#by_session} == 0 )); then
+      $CLOSE_FORCE || $CLOSE_ARCHIVE && { print -ru2 -- "not closed: --force and --archive are not for agy"; rc=1; continue }
+      close_agy "$target" || rc=1
+      continue
+    fi
     if (( ${#by_id} > 0 )); then chosen=("${by_id[@]}")
     elif (( ${#by_name} == 1 )); then chosen=("${by_name[@]}")
     elif (( ${#by_name} > 1 )); then
@@ -1495,6 +1622,14 @@ close_sessions() {
           print -ru2 -- "not closed: use --close ${wsid#claude:} for this Claude session"; rc=1
         else
           claude_lifecycle close "$target" || rc=1
+        fi
+        continue 2
+      fi
+      if [[ "$wsid" == agy:* ]]; then
+        if $CLOSE_FORCE || $CLOSE_ARCHIVE; then
+          print -ru2 -- "not closed: --force and --archive are not for agy"; rc=1
+        else
+          close_agy "$wid" || rc=1
         fi
         continue 2
       fi
@@ -1588,7 +1723,7 @@ start_session() {
       WINDOW_ENV+=(-e TYCSWAP_NO_PROMPT=1)
     fi
   fi
-  if (( ${#LANE_FLAGS} > 0 )); then start_lane; return $?; fi
+  if (( ${#LANE_FLAGS} > 0 )) || [[ "$START_TOOL" == agy ]]; then start_lane; return $?; fi
   local dir="${START_DIR:-$PWD}" name cmd wid
   is_tool "$START_TOOL" || { print -ru2 -- "Error: unknown tool '${START_TOOL}' (${(j:|:)TOOLS})"; return 2 }
   have_tmux || { print -ru2 -- "Error: --start needs tmux on PATH"; return 2 }
@@ -1679,5 +1814,10 @@ case "$MODE" in
   start)    start_session ;;
   attach)   attach_session ;;
   close)    close_sessions ;;
-  wait|read) claude_lifecycle "$MODE" "$CLAUDE_TARGET" ;;
+  wait|read)
+    if agy_target "$CLAUDE_TARGET"; then
+      agy_lane tmux "$MODE" "$CLAUDE_TARGET" ${WAIT_SECONDS}
+    else
+      claude_lifecycle "$MODE" "$CLAUDE_TARGET"
+    fi ;;
 esac

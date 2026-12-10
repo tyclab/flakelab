@@ -23,6 +23,7 @@ let
   inherit (cfg) bitwardenServer;
 
   questionServer = (import ../mcp-clients.nix { inherit pkgs cfg; }).servers.flakelab-questions;
+  scripts = import ../scripts.nix { inherit pkgs cfg; };
   agyPlugin = cfg.questions.enable || cfg.agy.instructions;
 in
 {
@@ -66,6 +67,34 @@ in
   };
   home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md" = lib.mkIf agyPlugin {
     source = flakelab.agentInstructions.agy;
+  };
+  # The turn state `flakelab sessions` reads for an agy lane, by conversation id, and the push
+  # (notify.enable) once a turn has fully ended. agy runs the Stop handlers in turn and ends the
+  # turn after the last; each fails open, so neither can hold or break agy's turn.
+  home.file.".gemini/config/plugins/flakelab/hooks.json" = lib.mkIf agyPlugin {
+    text = builtins.toJSON {
+      flakelab = {
+        PreInvocation = [
+          {
+            type = "command";
+            command = "${scripts.agy-hook}/bin/agy-hook";
+            timeout = 5;
+          }
+        ];
+        Stop = [
+          {
+            type = "command";
+            command = "${scripts.agy-hook}/bin/agy-hook";
+            timeout = 5;
+          }
+        ]
+        ++ lib.optional cfg.notify.enable {
+          type = "command";
+          command = "${scripts.notify}/bin/notify --agy";
+          timeout = 15;
+        };
+      };
+    };
   };
   home.file.".gemini/config/plugins/flakelab/mcp_config.json" = lib.mkIf cfg.questions.enable {
     text = builtins.toJSON {

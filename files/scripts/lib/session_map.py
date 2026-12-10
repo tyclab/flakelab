@@ -26,6 +26,7 @@ AGY_TOOLS = {"acp", "agent", "agents", "changelog", "conversations", "help", "in
              "models", "plugin", "plugins", "remote-control", "update", "usage"}
 # Claude's registry status, as Herdr names an agent's state.
 CLAUDE_STATUS = {"busy": "working", "waiting": "blocked", "idle": "idle", "shell": "idle"}
+AGY_HELD = re.compile(r"/antigravity-cli/(presence|conversations)/(" + UUID.pattern + r")\.(?:lock|db)$")
 APPS = {"claude-code": "claude", "claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy"}
 TMUX_FIELDS = "#{pane_pid}\x1f#{session_name}\x1f#{window_name}\x1f#{@flakelab_session}\x1f#{@flakelab_caller}"
 
@@ -219,6 +220,20 @@ def agy_titles(home):
         return {}
 
 
+def agy_session(procs, pid):
+    """The conversation a running agy holds: its presence lock, else its open database.
+
+    Measured on agy 1.5.28. Not its argv: `--conversation` with an id agy lacks starts a fresh
+    conversation, and a new one gets its id at its first message. Its crash log names another uuid.
+    """
+    held = {"presence": set(), "conversations": set()}
+    for target in procs.fds(pid):
+        match = AGY_HELD.search(target)
+        if match:
+            held[match[1]].add(match[2])
+    return next((found.pop() for found in held.values() if len(found) == 1), None)
+
+
 def agent_processes(procs, home):
     """{tool, pid, session, cwd, start, name, status} of each running conversation's own process."""
     found = []
@@ -251,12 +266,7 @@ def agent_processes(procs, home):
         else:
             if argv[1:2] and argv[1] in AGY_TOOLS:
                 continue
-            for flag in ("--conversation", "--resume", "-r"):
-                if flag in argv[:-1]:
-                    session = exact(argv[argv.index(flag) + 1])
-            if not session:
-                held = {m for t in procs.fds(pid) if "/antigravity-cli/" in t for m in UUID.findall(t)}
-                session = held.pop() if len(held) == 1 else None
+            session = agy_session(procs, pid)
             if session:
                 titles = agy_titles(home) if titles is None else titles
                 name = titles.get(session)
