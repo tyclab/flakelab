@@ -240,6 +240,11 @@ rec {
     exec ${zsh} ${s}/flakelab-menu "$@"
   '';
 
+  # agy's PreInvocation and Stop hook (nix/home/tooling.nix): the turn state `flakelab sessions` reads.
+  agy-hook = pkgs.writeShellScriptBin "agy-hook" ''
+    exec ${pkgs.python3}/bin/python3 ${s}/lib/agy_lane.py hook
+  '';
+
   # The endpoints are read from the secrets at use time; nothing is baked in.
   notify = pkgs.writeShellScriptBin "notify" ''
     export PATH=${
@@ -564,7 +569,9 @@ rec {
       )
     }"
     # As tooling.nix writes agy's flakelab plugin.
-    export FLAKELAB_AGY_PLUGIN=${lib.boolToString (cfg.questions.enable || cfg.agy.instructions)}
+    export FLAKELAB_AGY_PLUGIN=${
+      lib.boolToString (cfg.questions.enable || cfg.agy.instructions || cfg.agy.enable)
+    }
     export FLAKELAB_INSTALL_TYCSWAP=${lib.boolToString cfg.installTycswap}
     export FLAKELAB_TYCSWAP_AUTOSWITCH=${lib.boolToString (cfg.tycswapAutoSwitchInterval != null)}
     ${trayEnv}

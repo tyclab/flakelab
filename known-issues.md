@@ -490,6 +490,51 @@ Measured 2026-12-10 with agy 1.5.28.
   database, `transcript.jsonl`, `logs/chunks/` and step outputs keep the
   secret until the conversation is cleaned.
 
+## agy lanes: what `flakelab sessions` cannot do
+
+Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).
+
+- **No `--steer`.** agy queues a message typed during a turn, and a dialog
+  takes Enter as its answer, so flakelab types into an agy lane only while it
+  is idle.
+- **No slash command as `--send`.** `/usage` and most other slash commands
+  run without a turn, so no hook would report the lane idle again; some open
+  a viewer that takes the next keys. `--compact` and `--close` type `/compact`
+  and `/exit`; type others in the terminal.
+- **`starting` until the first turn.** The hooks name a conversation's state
+  from its first turn on. Before that, a lane counts as idle on Herdr once agy
+  reports idle to it, and on tmux once agy's cursor waits in its empty input
+  box above the prompt footer. A lane started without a prompt has no
+  conversation id until its first message; its tmux window stays marked
+  `agy:`.
+- **Dialogs after a turn.** A turn's Stop hook cannot see what agy shows after
+  it (the feedback survey, an artifact review). Herdr refuses to type while
+  agy reports a dialog; on tmux agy's cursor must show in its empty input box
+  above the prompt footer, and a permission dialog or a viewer hides it.
+  Which of these agy reports to Herdr was not measured.
+- **A custom `statusLine` on tmux.** Without `stack_with_default`, it
+  replaces the footer `? for shortcuts` that a tmux lane needs to read idle:
+  `--wait` then times out and `--close` refuses. Herdr lanes are unaffected.
+- **Herdr's idle precondition.** agy reports `done` to Herdr after every turn
+  and `idle` only before the first (herdr-core 0.1.22). `terminal.send`'s
+  `if` takes `idle` or `working` alone, so flakelab passes `if: "idle"` only
+  while agy reports `idle`; after a turn its own check of the hooks' state
+  and Herdr's refusal of a blocked terminal guard the typing.
+- **Resume.** agy keeps no model per conversation: a tmux save line has none,
+  so a tmux resume opens on agy's default model; Herdr passes the saved
+  `--model` and `--effort`. `agy --conversation <id>` with an id agy lacks
+  starts a new conversation with a warning only, so flakelab resumes only a
+  conversation whose `conversations/<id>.db` exists.
+- **No helper list.** agy keeps no record of a conversation's helpers that
+  flakelab can read.
+- **Linked git worktrees.** In agy's terminal sandbox every `git` command in a
+  linked worktree fails with `fatal: not a git repository: (null)`: the
+  worktree's `.git` file points into the main clone's git directory, which the
+  sandbox does not mount. `--start agy` adds `read_file(<git common dir>)` to
+  `permissions.allow` in settings.json. `--settings` cannot do it: its
+  `permissions` replace the user's for that session instead of adding to them
+  (agy logs `CLI settings initialized: permissions=...`).
+
 ## Known limitations
 
 Not bugs — things the flake does not do yet:

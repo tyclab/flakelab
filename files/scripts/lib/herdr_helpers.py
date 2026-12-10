@@ -96,6 +96,8 @@ def inventory(record, *, home=None):
         session = record["session"]
         if not isinstance(session, str) or str(uuid.UUID(session)) != session:
             raise ValueError("An exact native parent UUID is required")
+        if record["tool"] == "agy":
+            raise ValueError("agy keeps no helper record flakelab can read")
         reader = {"claude": _claude, "codex": _codex}[record["tool"]]
         helpers = reader(session, Path.home() if home is None else Path(home))
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:

@@ -1,0 +1,3 @@
+#!/usr/bin/env zsh
+# lib/agy_lane.py, the agy lanes of both session hosts: lib/test_agy_lane.py.
+exec python3 "${0:A:h}/lib/test_agy_lane.py" "$@"
