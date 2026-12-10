@@ -1,5 +1,5 @@
 # lib/prompt.zsh: terminal prompts (pick, type a line, yes/no) in pure zsh plus stty. prompt_tty is the gate:
-# no terminal, FLAKELAB_NO_PROMPT=1 or an agent shell (CODEX_THREAD_ID, CLAUDECODE) means no prompt;
+# no terminal, FLAKELAB_NO_PROMPT=1 or an agent shell (CODEX_THREAD_ID, CLAUDECODE, ANTIGRAVITY_CONVERSATION_ID) means no prompt;
 # Codex can run a command on a pty.
 #
 # Everything is drawn on stderr and answers land in globals, not on stdout, so
@@ -16,7 +16,7 @@ typeset -g _PC_PENDING=""
 
 prompt_tty() {
   [[ -t 0 && -t 2 && -z "${FLAKELAB_NO_PROMPT:-}" && "${TERM:-dumb}" != dumb &&
-     -z "${CLAUDECODE:-}" && -z "${CODEX_THREAD_ID:-}" ]]
+     -z "${CLAUDECODE:-}" && -z "${CODEX_THREAD_ID:-}" && -z "${ANTIGRAVITY_CONVERSATION_ID:-}" ]]
 }
 
 # Colour only on a terminal and without NO_COLOR (no-color.org).

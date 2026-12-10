@@ -319,6 +319,26 @@ in
         ];
       };
       hm = fixture.config.home-manager.users.${fixture.config.flakelab.username};
+      agyBothHm =
+        (fixture.extendModules {
+          modules = [
+            {
+              flakelab.agy.instructions = true;
+              flakelab.claudeMdExtra = "FIXTURE_AGY_EXTRA_RULE";
+              flakelab.installHerdrCore = true;
+            }
+          ];
+        }).config.home-manager.users.${fixture.config.flakelab.username};
+      agyOnlyHm =
+        (self.nixosConfigurations.default.extendModules {
+          modules = [
+            {
+              flakelab.agy.instructions = true;
+              flakelab.questions.enable = false;
+              flakelab.claudeMdExtra = "FIXTURE_AGY_ONLY_RULE";
+            }
+          ];
+        }).config.home-manager.users.${fixture.config.flakelab.username};
       claudeMerge = pkgs.writeText "mcp-claude-activation" (
         nixpkgs.lib.replaceStrings [ "$HOME" ] [ "$fixtureHome" ] hm.home.activation.claudeMcpMerge.data
       );
@@ -352,16 +372,46 @@ in
         toml2json ${codexSettings} | jq -e '.mcp_servers.fixture | (.command | endswith("/bin/flakelab-mcp")) and .args == ["connect", "fixture"]'
         jq -e '.mcpServers."flakelab-questions" | .env.FLAKELAB_QUESTIONS_AGENT == "claude" and .timeout == 1560000' "$fixtureHome/.claude.json"
         toml2json ${codexSettings} | jq -e '.mcp_servers."flakelab-questions" | .env.FLAKELAB_QUESTIONS_AGENT == "codex" and .tool_timeout_sec == 1560'
-        jq -e '.mcpServers.questions | .env.FLAKELAB_QUESTIONS_AGENT == "agy" and .timeoutSeconds == 1560 and (.command | endswith("/bin/flakelab-questions"))' ${
+        jq -e '.name == "flakelab" and .version == "1.0.0"' ${
+          hm.home.file.".gemini/config/plugins/flakelab/plugin.json".source
+        }
+        jq -e '.mcpServers.questions | .env.FLAKELAB_QUESTIONS_AGENT == "agy" and .timeoutSeconds == 1560 and .tools.ask_question.eager == true and (.command | endswith("/bin/flakelab-questions"))' ${
           hm.home.file.".gemini/config/plugins/flakelab/mcp_config.json".source
         }
         # agy cancels the tool's dialog and its own question has no phone: the plugin's always-on rule says so.
         grep -q '^Use flakelab-questions `ask_question` for decisions' ${
           hm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
         }
-        grep -q 'MCP server `flakelab_questions`' ${
+        grep -q '`mcp_flakelab_questions_ask_question` on the MCP server `flakelab_questions`' ${
           hm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
         }
+        if grep -q '^## Environment' ${
+          hm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
+        }; then exit 1; fi
+        grep -q '^## Environment' ${
+          agyBothHm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
+        }
+        grep -q 'FIXTURE_AGY_EXTRA_RULE' ${
+          agyBothHm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
+        }
+        grep -q '^Use flakelab-questions `ask_question` for decisions' ${
+          agyBothHm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
+        }
+        grep -q 'ANTIGRAVITY_CONVERSATION_ID' ${
+          agyBothHm.xdg.configFile."systemd/user/hc-serve-.service.d/10-flakelab-environment.conf".source
+        }
+        grep -q 'FIXTURE_AGY_ONLY_RULE' ${
+          agyOnlyHm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
+        }
+        if grep -q 'flakelab_questions' ${
+          agyOnlyHm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
+        }; then exit 1; fi
+        test "${
+          if (agyOnlyHm.home.file.".gemini/config/plugins/flakelab/mcp_config.json".enable or false) then
+            "1"
+          else
+            "0"
+        }" = "0"
         toml2json ${codexSettings} | jq -e '.developer_instructions | contains("the recommendation with its reason on its") and (contains("AskUserQuestion") | not)'
         config="$(grep -o '/nix/store/[^ ]*-flakelab-mcp.json' "$(jq -r .mcpServers.fixture.command "$fixtureHome/.claude.json")")"
         jq -e '.gateway == "operator@devbox" and .servers.fixture.callbackPort == 18871' "$config"

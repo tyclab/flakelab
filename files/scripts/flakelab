@@ -214,9 +214,9 @@ _suggest() {
 # No arguments exits 0 like --help; the menu opens only when all three ends are a terminal.
 if (( $# == 0 )); then
   # The same test as lib/prompt.zsh's prompt_tty, stdout added: no menu in an
-  # agent's shell (CLAUDECODE, CODEX_THREAD_ID) even when it has a pty.
+  # agent's shell (CLAUDECODE, CODEX_THREAD_ID, ANTIGRAVITY_CONVERSATION_ID) even when it has a pty.
   if [[ -t 0 && -t 1 && -t 2 && -z "${FLAKELAB_NO_PROMPT:-}" && "${TERM:-dumb}" != dumb &&
-        -z "${CLAUDECODE:-}" && -z "${CODEX_THREAD_ID:-}" ]]; then
+        -z "${CLAUDECODE:-}" && -z "${CODEX_THREAD_ID:-}" && -z "${ANTIGRAVITY_CONVERSATION_ID:-}" ]]; then
     if [[ -n "${FLAKELAB_DISPATCH_DIR:-}" ]]; then
       _menu="${FLAKELAB_DISPATCH_DIR}/flakelab-menu"
     else

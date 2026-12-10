@@ -113,6 +113,14 @@ let
       codex = pkgs.writeText "codex-agents-md-managed.md" (
         read "agent-instructions.md" + "\n" + target + extra
       );
+      agy = pkgs.writeText "agy-agents-md-managed.md" (
+        lib.concatStringsSep "\n" (
+          lib.optional cfg.agy.instructions (read "agent-instructions.md" + "\n" + target + extra)
+          ++ lib.optional cfg.questions.enable (
+            read "question-instructions.md" + read "agy-question-instructions.md"
+          )
+        )
+      );
     };
 
   # A marker block, not a home.file: the tools and the user write these files too,

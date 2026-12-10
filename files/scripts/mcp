@@ -11,8 +11,9 @@ set -uo pipefail
 # Usage:
 #   mcp status                       per account: stored or login-required, no token printed
 #   mcp doctor [--live]              check a fresh native MCP invocation; --live also lists tools
-#   mcp connect <account>            MCP over stdio: the adapter on the credential
-#                                    host, else ssh -T to the gateway
+#   mcp connect <account|server>     MCP over stdio: OAuth adapter on the credential host
+#                                    (else ssh -T to the gateway), or a local HTTP-only
+#                                    mcp-remote bridge for a native http_headers_helper server
 #   mcp login [--fresh] [account...] authorize from a desktop browser, the callback
 #                                    forwarded on loopback; --fresh registers again
 #   mcp import-codex                 move Codex's file-store grants once, Codex stopped
