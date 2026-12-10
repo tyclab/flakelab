@@ -56,6 +56,7 @@ in
         "codexWritableConfig"
         "pinNpm"
         "bwConfigServer"
+        "agySettings"
         "flakelabSecretsDir"
       ]
       ''
