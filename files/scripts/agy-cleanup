@@ -2,32 +2,18 @@
 
 set -uo pipefail
 
-# agy-cleanup — the daily cleanup behind agy.cleanupPeriodDays (the
-# flakelab-agy-cleanup user timer). An agy conversation is its database,
-#   ~/.gemini/antigravity-cli/conversations/<uuid>.db{,-wal,-shm}
-# and its folder ~/.gemini/antigravity-cli/brain/<uuid>/, whose transcript
-# .system_generated/logs/transcript_full.jsonl the state sync copies to
-# <FLAKELAB_STATE_ROOT>/agy/conversations/<uuid>.jsonl. A conversation goes when
-# its last change (the transcript's last `created_at`, the database's and the
-# transcript's mtimes, whichever is newest) is older than AGY_CLEANUP_PERIOD_DAYS
-# days, that copy is complete (transcript_copy_complete), while its database is
-# there its <uuid>.meta.json is beside the copy (agy's clean takes it out of
-# conversation_summaries.db, the one place that names its workspace and
-# parent), and, read just before the delete, no process holds its database,
-# presence lock or transcript open.
-# The database goes through `agy conversations clean`, which also drops its
-# title from agy's list and skips a conversation agy has open; the folder,
-# which agy leaves, goes after it. Nothing is pulled back, so a cleaned
-# conversation stays gone here. Everything else stays and is counted: held
-# open, changed during the check, of unreadable age or with a link on the way
-# to its files as young; without a transcript, a complete copy or, while its
-# database is there, the metadata beside it as unsynced.
-# One line out, counts only:
-#   agy-cleanup: scanned=N deleted=N kept_unsynced=N kept_young=N
-# Nothing else reaches stdout or stderr: a tool's message would name a path.
-# Environment: AGY_CLEANUP_PERIOD_DAYS and FLAKELAB_STATE_ROOT (the timer's
-# wrapper sets both); FLAKELAB_HOME_DIR and FLAKELAB_PROC_ROOT are test seams.
-# Exit: 0 done, 1 no state root or a delete failed, 2 a usage error.
+# agy-cleanup — the daily cleanup behind agy.cleanupPeriodDays. A conversation
+# (~/.gemini/antigravity-cli: conversations/<uuid>.db{,-wal,-shm}, brain/<uuid>/)
+# goes when its last change is older than AGY_CLEANUP_PERIOD_DAYS days, its
+# state-root copy is complete (transcript_copy_complete), one that agy's
+# conversation_summaries.db lists has its <uuid>.meta.json beside the copy (agy's
+# clean deletes that row), and no process holds its files open. agy's own
+# `agy conversations clean` deletes the database, then the folder goes. Kept and
+# counted: open, changed, of unreadable age or behind a link as young; without a
+# transcript, a complete copy or its metadata as unsynced. One line out, counts
+# only; no output names a path. FLAKELAB_HOME_DIR and FLAKELAB_PROC_ROOT are test
+# seams. Exit: 0 done, 1 no state root, an unreadable list or a failed delete,
+# 2 a usage error.
 
 usage() {
   print -r -- "Usage: agy-cleanup"
@@ -80,6 +66,23 @@ for f in "${TX_HOME}"/*(N/); do
   [[ "${f:t}" =~ ${SIDE_UUID_RE} ]] && IDS[${f:t}]=1
 done
 
+typeset -A LISTED=()
+listed_ok=true
+SUMMARIES="${AGY_HOME}/conversation_summaries.db"
+if [[ -L "${SUMMARIES}" ]] || { [[ -e "${SUMMARIES}" ]] && ! rows="$(sqlite3 -readonly -cmd '.timeout 5000' \
+  "${SUMMARIES}" 'SELECT conversation_id FROM conversation_summaries' 2> /dev/null)" }; then
+  listed_ok=false
+elif [[ -e "${SUMMARIES}" ]]; then
+  for f in "${(@f)rows}"; do
+    [[ "${f}" =~ ${SIDE_UUID_RE} ]] && LISTED[${f}]=1
+  done
+fi
+# meta_placed <id>: its metadata is a plain, non-empty file beside its copy.
+meta_placed() {
+  local m="${TX_STATE}/$1.meta.json"
+  [[ -f "${m}" && ! -L "${m}" && -s "${m}" ]]
+}
+
 # held_open <file>...: whether a process holds one of them open, read afresh.
 held_open() {
   local -A want=()
@@ -128,7 +131,7 @@ for id in "${(@ko)IDS}"; do
     continue
   fi
   if [[ ! -f "${tx}" ]] || ! transcript_copy_complete "${tx}" "${TX_STATE}/${id}.jsonl" \
-    || [[ -e "${db}" && ! -f "${TX_STATE}/${id}.meta.json" ]]; then
+    || { { ! ${listed_ok} || [[ -n "${LISTED[${id}]:-}" ]] } && ! meta_placed "${id}" }; then
     kept_unsynced+=1
     continue
   fi
@@ -165,9 +168,11 @@ for id in "${(@ko)IDS}"; do
 done
 
 print -r -- "agy-cleanup: scanned=${scanned} deleted=${deleted} kept_unsynced=${kept_unsynced} kept_young=${kept_young}"
+${listed_ok} || print -r -u2 -- "agy-cleanup: agy's conversation list cannot be read; conversations without their metadata stay"
 if (( failed > 0 )); then
   (( no_agy > 0 )) && print -r -u2 -- "agy-cleanup: agy is not on PATH"
   print -r -u2 -- "agy-cleanup: ${failed} conversation(s) could not be deleted"
   exit 1
 fi
+${listed_ok} || exit 1
 exit 0

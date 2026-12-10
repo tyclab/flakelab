@@ -515,7 +515,7 @@ in
   ] "web";
   # The compressed-rollout cases make and read .zst files; stdenv has no zstd.
   codex-cleanup = suiteCheckWith [ pkgs.zstd ] "codex-cleanup";
-  agy-cleanup = suiteCheck "agy-cleanup";
+  agy-cleanup = suiteCheckWith [ pkgs.sqlite ] "agy-cleanup";
   # The foreign-owned case fakes a second owner: CI's sandbox has no user namespace.
   lane-cleanup = suiteCheckWith [ pkgs.fakeroot ] "lane-cleanup";
   # The input report reads the lock with `nix eval`, which is under test too.
@@ -2966,6 +2966,7 @@ in
       grep -q '^export FLAKELAB_STATE_ROOT=/tmp/flakelab-check-state$' ${wrapper}
       grep -q -- '-jq-[^/:]*/bin' ${wrapper}
       grep -q -- '-gawk-[^/:]*/bin' ${wrapper}
+      grep -q -- '-sqlite-[^/:]*-bin/bin' ${wrapper}
       grep -q -- ':"$HOME/.local/bin"$' ${wrapper}
       grep -q -- '-scripts/agy-cleanup "\$@"$' ${wrapper}
       touch $out

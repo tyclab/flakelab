@@ -1276,7 +1276,7 @@ backup_transcript_copies() {
     # The held entry names the LIVE transcript: the staging tree is gone by the review.
     if gate_redact_transcript "${staged}" "${findings}" "${candidate}" "${held_file}" "" "${srcs[i]}" "${name}"; then
       sync_transcript "${candidate}" "${dsts[i]}"
-      [[ -f "${dsts[i]}" ]] && TX_COPIED+=("${dsts[i]#${TX_STATE}/}")
+      { ${DRY_RUN} || [[ -f "${dsts[i]}" ]] } && TX_COPIED+=("${dsts[i]#${TX_STATE}/}")
       if (( GATE_REDACT_HELD > 0 )); then
         GATE_HELD_COUNT=$(( GATE_HELD_COUNT + GATE_REDACT_COUNTABLE ))
         if ${DRY_RUN}; then
@@ -1318,18 +1318,20 @@ backup_transcript_copies() {
 }
 
 # No agy transcript record names its conversation's workspace folders or its
-# parent conversation: agy keeps both in conversation_summaries.db, which stays
-# on its box. Beside each copy in TX_COPIED goes <uuid>.meta.json,
-#   {"workspaces":["<absolute path>",...],"parent":"<uuid>"|null}
-# the folders in agy's order (its file:// URIs decoded), from that database
-# opened read-only: a reader joins agy's write-ahead log, so it sees what a
-# running agy committed, and creates the log's files when agy has none open.
-# Written in one rename and only when it changes, grow-only: a known folder
-# list or parent is never replaced by an empty one, and none is removed. A
-# conversation agy no longer lists gets none.
+# parent: agy keeps both in conversation_summaries.db. Beside each copy in
+# TX_COPIED goes <uuid>.meta.json, {"workspaces":[<path>,...],"parent":<uuid>|null},
+# the folders in agy's order (its file:// URIs decoded), read with sqlite3
+# -readonly, which sees what a running agy committed to its write-ahead log.
+# Grow-only and written in one rename when it changes: a known list or parent
+# is never emptied, and a file that cannot be read is reported, never replaced.
+# A row that cannot be read fails its own conversation's file only.
 write_agy_meta() {
   (( ${#TX_COPIED} )) || return 0
   local db="${TX_HOME:h}/conversation_summaries.db"
+  if [[ -L "${db}" ]]; then
+    record_failure "agy's conversation list is a link, not read; no conversation metadata written this run"
+    return 0
+  fi
   [[ -f "${db}" ]] || return 0
   if (( ! ${+commands[sqlite3]} || ! ${+commands[jq]} )); then
     record_failure "agy conversation metadata: sqlite3 or jq is not on PATH; none written this run"
@@ -1339,14 +1341,13 @@ write_agy_meta() {
   if ! rows="$(sqlite3 -readonly -json -cmd '.timeout 5000' "${db}" \
     'SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries' 2> /dev/null)" \
     || ! lines="$(print -r -- "${rows:-[]}" | jq -r --arg re "${SIDE_UUID_RE}" '
-      .[] | select((.conversation_id // "") | test($re))
-      | ((.workspace_uris // "") | try fromjson catch null) as $uris
-      | "\(.conversation_id) \({
-          workspaces: (if ($uris | type) == "array"
-            then [$uris[] | select(type == "string" and startswith("file:///")) | ltrimstr("file://") | @urid]
-            else [] end),
-          parent: ((.parent_conversation_id // "") | if test($re) then . else null end)
-        } | tojson)"' 2> /dev/null)"; then
+      .[] | (.conversation_id | strings | select(test($re))) as $id
+      | "\($id) \(try ({
+          workspaces: ((.workspace_uris // "") | if . == "" then [] else fromjson end
+            | if type == "array" then . else error("not a list") end
+            | [.[] | strings | select(startswith("file:///")) | ltrimstr("file://") | @urid]),
+          parent: ((.parent_conversation_id // "") | if . == "" then null elif test($re) then . else error end)
+        } | tojson) catch "!")"' 2> /dev/null)"; then
     record_failure "Could not read agy's conversation list; no conversation metadata written this run"
     return 0
   fi
@@ -1362,13 +1363,27 @@ write_agy_meta() {
     json="${meta[${id}]:-}"
     [[ -n "${json}" ]] || continue
     dst="${TX_STATE}/${id}.meta.json"
-    if [[ -f "${dst}" ]]; then
-      old="$(< "${dst}")" || old=""
+    if [[ "${json}" == "!" ]]; then
+      record_failure "agy's conversation list holds a row that cannot be read; no metadata for ${id}"
+      continue
+    fi
+    if [[ -L "${dst}" ]]; then
+      record_failure "agy conversation metadata is a link, left as it is: ${dst}"
+      continue
+    fi
+    if [[ -e "${dst}" ]]; then
+      if ! old="$(cat -- "${dst}" 2> /dev/null)"; then
+        record_failure "agy conversation metadata cannot be read, left as it is: ${dst}"
+        continue
+      fi
       [[ "${json}" == "${old}" ]] && continue
-      json="$(jq -cn --argjson new "${json}" --argjson old "${old}" '{
+      if ! json="$(jq -cn --argjson new "${json}" --argjson old "${old}" '{
         workspaces: (if ($new.workspaces | length) > 0 then $new.workspaces else ($old.workspaces // []) end),
         parent: ($new.parent // $old.parent)
-      }' 2> /dev/null)" || json="${meta[${id}]}"
+      }' 2> /dev/null)"; then
+        record_failure "agy conversation metadata is not flakelab's JSON, left as it is: ${dst}"
+        continue
+      fi
       [[ "${json}" == "${old}" ]] && continue
     fi
     if ${DRY_RUN}; then

@@ -29,6 +29,8 @@ let
         # jq; awk counts the lines.
         pkgs.jq
         pkgs.gawk
+        # Which conversations agy's conversation_summaries.db lists.
+        pkgs.sqlite
       ]
     }:"$HOME/.local/bin"
     exec ${pkgs.zsh}/bin/zsh ${../../files/scripts}/agy-cleanup "$@"
