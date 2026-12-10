@@ -70,12 +70,15 @@ flakelab writes no entry into agy's own `~/.gemini/config/mcp_config.json`;
 its servers reach agy only through the plugin `flakelab`
 (`flakelab_questions`). With `agy.enable`, `flakelab mcp doctor` reads both
 files and changes neither. An entry for a helper server is optional; when
-present it must run `flakelab mcp connect <name>` and not be `disabled`, and
+present it must run `flakelab mcp connect <name>` (else
+`agy-client-config-mismatch`), not be `disabled` (`agy-server-disabled`) and
+name an executable, looked up on `PATH` when bare (`agy-command-missing`), and
 that server's row says `"agy": "present"` or `"absent"`. Every other entry
 that runs `flakelab mcp connect`, and each plugin server, gets an agy row:
 `configured`, `agy-server-disabled`, `agy-command-missing`,
-`agy-server-not-served` (connect refuses that name),
-`agy-plugin-server-missing` or `agy-client-config-invalid`.
+`agy-server-not-served` (connect refuses that name) or
+`agy-plugin-server-missing`. A file agy cannot read is one
+`agy-client-config-invalid` row.
 
 ## Headless browser
 

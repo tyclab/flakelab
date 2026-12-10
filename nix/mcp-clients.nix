@@ -39,16 +39,17 @@ let
             let
               claudeDisabled = builtins.elem name cfg.claudeMcpDisabledServers;
               claudeEnabled = cfg.installClaude && !claudeDisabled && cfg.claudeMcpServers ? ${name};
+              helper = server.http_headers_helper or null;
             in
             {
               inherit (server) url;
-              inherit claudeEnabled claudeDisabled;
+              inherit claudeEnabled claudeDisabled helper;
               claudeInstalled = cfg.installClaude;
               codexEnabled = cfg.installCodex;
-              # `flakelab mcp connect` serves agy a helper server only.
-              agyEnabled = agyEnabled && server ? http_headers_helper;
+              # `flakelab mcp connect` serves agy a helper server only: as mcp_native.py's
+              # is_helper, a helper that is more than blanks.
+              agyEnabled = agyEnabled && builtins.isString helper && builtins.match "[[:space:]]*" helper == null;
               tokenEnv = server.bearer_token_env_var or null;
-              helper = server.http_headers_helper or null;
               clientsAgree =
                 !claudeEnabled
                 || (

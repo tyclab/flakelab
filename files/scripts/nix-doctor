@@ -43,7 +43,8 @@ while (( $# > 0 )); do
       echo "it runs in (WSL target only), the AI CLIs the overlay installs (Claude Code"
       echo "as the native ~/.local/bin/claude; Codex; with agy.enable agy as"
       echo "~/.local/bin/agy), with agy.enable the flakelab plugin as 'agy plugin"
-      echo "validate --strict' reads it, a valid ~/.gemini/antigravity-cli/settings.json"
+      echo "validate --strict' reads it (there with questions.enable or agy.instructions),"
+      echo "a valid ~/.gemini/antigravity-cli/settings.json"
       echo "holding every rule and folder flakelab merged and read_file(/nix) and"
       echo "read_file(/run/current-system), without which agy's terminal sandbox runs"
       echo "nothing, the switcher (tycswap), its"
@@ -124,6 +125,8 @@ esac
 CLAUDE_SETTINGS="${HOME}/.claude/settings.json"
 CLAUDE_NATIVE="${HOME}/.local/bin/claude"
 AGY_NATIVE="${HOME}/.local/bin/agy"
+# Whether the overlay writes agy's flakelab plugin (questions.enable or agy.instructions); unset, it is not required.
+AGY_PLUGIN="${FLAKELAB_AGY_PLUGIN:-false}"
 # The one competing install a box makes itself: ~/.npmrc's prefix.
 CLAUDE_NPM_GLOBAL="${HOME}/.npm-global/bin/claude"
 CLAUDE_REMOTE_CONTROL="${FLAKELAB_CLAUDE_REMOTE_CONTROL:-false}"
@@ -413,19 +416,28 @@ _check_claude_blockers() {
 # The login token beside settings.json is never read.
 _check_agy() {
   local plugin="${HOME}/.gemini/config/plugins/flakelab" settings="${HOME}/.gemini/antigravity-cli/settings.json"
-  local rendered="${HOME}/.local/state/flakelab/activation-rendered" out rc findings line mode name key missing
-  local sandbox='["read_file(/nix)","read_file(/run/current-system)"]'
+  local rendered="${HOME}/.local/state/flakelab/activation-rendered" out err errFile rc findings line mode name key skip missing
+  local sandbox='["read_file(/nix)","read_file(/run/current-system)"]' sandboxMissing sandboxRc
   if [[ ! -d "${plugin}" ]]; then
-    log_ok "note: no flakelab plugin for agy (questions.enable or agy.instructions writes it)"
+    if [[ "${AGY_PLUGIN}" == true ]]; then
+      log_fail "no flakelab plugin for agy at ${plugin}, which questions.enable or agy.instructions writes"
+      log_hint "flakelab update writes it"
+    else
+      log_ok "note: no flakelab plugin for agy (questions.enable or agy.instructions writes it)"
+    fi
   elif [[ -x "${AGY_NATIVE}" ]]; then
-    out="$(timeout 60 "${AGY_NATIVE}" plugin validate --strict --json "${plugin}" 2>&1)"
+    # stdout alone is the JSON report; agy's stderr line is the fallback finding.
+    errFile="$(mktemp)"
+    out="$(timeout 60 "${AGY_NATIVE}" plugin validate --strict --json "${plugin}" 2> "${errFile}")"
     rc=$?
+    err="$(< "${errFile}")"
+    rm -f "${errFile}"
     if (( rc == 0 )); then
       log_ok "the flakelab plugin passes agy plugin validate --strict"
     else
       log_fail "agy plugin validate --strict fails on ${plugin} (exit ${rc})"
       findings="$(print -r -- "${out}" | jq -r '.findings[]? | select(.severity != "note") | "\(.severity): \(.file // "-"): \(.message)"' 2> /dev/null)"
-      [[ -n "${findings}" ]] || findings="${out##*$'\n'}"
+      [[ -n "${findings}" ]] || findings="${${err:-${out}}##*$'\n'}"
       for line in "${(@f)findings}"; do log_hint "${line}"; done
       log_hint "flakelab update rewrites the plugin; the full report: agy plugin validate --strict ${plugin}"
     fi
@@ -433,7 +445,11 @@ _check_agy() {
   if [[ ! -e "${settings}" ]]; then
     log_fail "no ${settings}: the rules and folders agy.enable declares were never merged"
     log_hint "flakelab update writes it"
-  elif ! jq -e 'type == "object" and ((.permissions.allow // []) | type) == "array" and ((.trustedWorkspaces // []) | type) == "array"' "${settings}" > /dev/null 2>&1; then
+  # What agySettings merges into: one object, permissions an object, both lists lists, null as none.
+  elif ! jq -es 'length == 1 and (.[0] | type == "object"
+      and (.permissions | type | IN("null", "object"))
+      and (.permissions.allow | type | IN("null", "array"))
+      and (.trustedWorkspaces | type | IN("null", "array")))' "${settings}" > /dev/null 2>&1; then
     log_fail "${settings} is not one JSON object with lists in permissions.allow and trustedWorkspaces; agy shows its Settings Error screen and nothing is merged"
     log_hint "repair it, then: flakelab update"
   else
@@ -444,22 +460,27 @@ _check_agy() {
       log_warn "${settings} is mode ${mode:-?}, expected 600"
       log_hint "chmod 600 ${settings}"
     fi
-    for name key in agy-permissions-allow .permissions.allow agy-trusted-workspaces .trustedWorkspaces; do
-      # The two sandbox rules have their own line below.
-      if ! missing="$(jq -nr --slurpfile want "${rendered}/${name}.json" --slurpfile have "${settings}" --argjson sandbox "${sandbox}" \
-          "(\$want[0] | map(strings)) - (\$have[0] | ${key} // []) - \$sandbox | .[]" 2> /dev/null)"; then
+    sandboxMissing="$(jq -r --argjson sandbox "${sandbox}" '$sandbox - (.permissions.allow // []) | .[]' "${settings}" 2> /dev/null)"
+    sandboxRc=$?
+    # The sandbox rules have their own line below, and permissions.allow no OK line
+    # above it while one is missing.
+    for name key skip in agy-permissions-allow .permissions.allow "${sandbox}" agy-trusted-workspaces .trustedWorkspaces '[]'; do
+      if ! missing="$(jq -nr --slurpfile want "${rendered}/${name}.json" --slurpfile have "${settings}" --argjson skip "${skip}" \
+          "(\$want[0] | map(strings)) - (\$have[0] | ${key} // []) - \$skip | .[]" 2> /dev/null)"; then
         log_warn "no record of what flakelab merged into ${key#.} (${rendered}/${name}.json)"
         log_hint "flakelab update merges and records it"
       elif [[ -n "${missing}" ]]; then
         log_fail "${settings} ${key#.} lacks what flakelab merged: ${(j:, :)${(@f)missing}}"
         log_hint "flakelab update merges it again"
-      else
+      elif [[ "${key}" != .permissions.allow || ( "${sandboxRc}" == 0 && -z "${sandboxMissing}" ) ]]; then
         log_ok "every entry flakelab merged into ${key#.} is there"
       fi
     done
-    missing="$(jq -r --argjson sandbox "${sandbox}" '$sandbox - (.permissions.allow // []) | .[]' "${settings}" 2> /dev/null)"
-    if [[ -n "${missing}" ]]; then
-      log_fail "permissions.allow lacks ${(j:, :)${(@f)missing}}: every command in agy's terminal sandbox fails with 'sbox: exec /proc/self/exe: no such file or directory'"
+    if (( sandboxRc != 0 )); then
+      log_fail "could not read permissions.allow in ${settings} (jq exit ${sandboxRc}), so the rules agy's terminal sandbox needs are unchecked"
+      log_hint "run flakelab doctor again"
+    elif [[ -n "${sandboxMissing}" ]]; then
+      log_fail "permissions.allow lacks ${(j:, :)${(@f)sandboxMissing}}: every command in agy's terminal sandbox fails with 'sbox: exec /proc/self/exe: no such file or directory'"
       log_hint "flakelab update adds both (agy.enable)"
     else
       log_ok "agy's terminal sandbox may read /nix and /run/current-system, which its re-executed binary needs"

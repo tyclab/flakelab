@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import time
 import tomllib
@@ -186,6 +187,11 @@ def _client_status(name, server, files, env):
     return None
 
 
+def is_helper(server):
+    """A native server `flakelab mcp connect` serves through its headers helper: one that is more than blanks."""
+    return isinstance(server, dict) and isinstance(server.get("helper"), str) and bool(server["helper"].strip())
+
+
 def _agy_servers(path):
     """The mcpServers map of an agy mcp_config.json; {} when the file is absent."""
     try:
@@ -209,27 +215,28 @@ def _connect_target(entry):
 
 
 def _agy_launch_status(entry):
-    """What keeps agy from starting a stdio entry: disabled, or a command that is not there."""
+    """What keeps agy from starting a stdio entry: disabled, or a command that is no executable file."""
     if not isinstance(entry, dict) or not isinstance(entry.get("command"), str) or not entry["command"]:
         return "agy-client-config-invalid"
     if entry.get("disabled") is True:
         return "agy-server-disabled"
-    command = Path(entry["command"])
-    if command.is_absolute() and not os.access(command, os.X_OK):
+    # A bare name is looked up on PATH.
+    if shutil.which(entry["command"]) is None:
         return "agy-command-missing"
     return None
 
 
 def _agy_status(name, server, files):
     """agy's own entry for a native server, which flakelab does not write: (status, presence)."""
-    if not files or not server.get("agyEnabled") or "agy" not in files:
+    if not files or not server.get("agyEnabled") or not is_helper(server) or "agy" not in files:
         return None, None
     try:
-        entry = _agy_servers(files["agy"]).get(name)
+        servers = _agy_servers(files["agy"])
     except (OSError, ValueError, TypeError):
         return "agy-client-config-invalid", None
-    if entry is None:
+    if name not in servers:
         return None, "absent"
+    entry = servers[name]
     if _connect_target(entry) != name:
         return "agy-client-config-mismatch", "present"
     return _agy_launch_status(entry), "present"
@@ -240,19 +247,21 @@ def _agy_row(name, status):
             "runningClients": "unverified", "otherConfigLayers": "unverified"}
 
 
-def agy_check(config):
+def agy_check(config, native_rows=()):
     """agy's servers that flakelab starts and no native row covers: its plugin's and other connect entries."""
     agy, files = config.get("agy") or {}, config.get("nativeClientFiles") or {}
     if not agy.get("enable") or "agy" not in files or "agyPlugin" not in files:
         return []
     native = config.get("nativeServers") or {}
-    helpers = {name for name, server in native.items() if isinstance(server, dict) and server.get("helper")}
+    helpers = {name for name, server in native.items() if is_helper(server)}
     served = set(config.get("servers") or {}) | helpers
     rows = []
     try:
         servers = _agy_servers(files["agy"])
     except (OSError, ValueError, TypeError):
-        rows.append(_agy_row("mcp_config.json", "agy-client-config-invalid"))
+        # One row for the file: a helper server's row may say it already.
+        if not any(row.get("status") == "agy-client-config-invalid" for row in native_rows):
+            rows.append(_agy_row("mcp_config.json", "agy-client-config-invalid"))
         servers = {}
     for name, entry in servers.items():
         target = _connect_target(entry)
@@ -366,6 +375,7 @@ def check(servers, live=False, env=None, secret_file="/run/secrets/flakelab-env"
 
 def doctor(config, live=False):
     results = check(config.get("nativeServers", {}), live, secret_file=config.get("nativeSecretFile", "/run/secrets/flakelab-env"),
-                    client_files=config.get("nativeClientFiles")) + agy_check(config)
+                    client_files=config.get("nativeClientFiles"))
+    results += agy_check(config, results)
     print(json.dumps(results))
     return int(any(r["status"] not in {"configured", "authenticated"} for r in results))

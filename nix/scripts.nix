@@ -561,6 +561,8 @@ rec {
         ++ lib.optional cfg.agy.enable "agy"
       )
     }"
+    # As tooling.nix writes agy's flakelab plugin.
+    export FLAKELAB_AGY_PLUGIN=${lib.boolToString (cfg.questions.enable || cfg.agy.instructions)}
     export FLAKELAB_INSTALL_TYCSWAP=${lib.boolToString cfg.installTycswap}
     export FLAKELAB_TYCSWAP_AUTOSWITCH=${lib.boolToString (cfg.tycswapAutoSwitchInterval != null)}
     ${trayEnv}

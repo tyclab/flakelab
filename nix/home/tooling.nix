@@ -115,9 +115,17 @@ in
           ]
         }:$HOME/.local/bin:$PATH"
         export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-        # pipefail: a failed fetch otherwise pipes an empty script into bash, which exits 0.
-        $DRY_RUN_CMD ${pkgs.bash}/bin/bash -o pipefail -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash' || \
-          ${flakelabDefer} "agy not installed (offline?). Retry: flakelab update"
+        _agyUrl=https://antigravity.google/cli/install.sh
+        _agyThen=". Retry: flakelab update, or curl -fsSL $_agyUrl | bash"
+        # Fetched to a file, not piped: a cut-off fetch never reaches bash, and curl's
+        # own error (a 404, no DNS) goes into the deferral.
+        _agySh="$(mktemp)"
+        if ! _agyErr="$($DRY_RUN_CMD curl -fsSL -o "$_agySh" "$_agyUrl" 2>&1)"; then
+          ${flakelabDefer} "agy not installed: ''${_agyErr:-its installer could not be fetched}$_agyThen"
+        elif ! $DRY_RUN_CMD bash "$_agySh"; then
+          ${flakelabDefer} "agy not installed: its installer failed$_agyThen"
+        fi
+        rm -f "$_agySh"
       fi
     ''
   );

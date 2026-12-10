@@ -104,8 +104,7 @@ def status(cfg):
 
 
 def is_helper_server(cfg, name):
-    server = (cfg.get("nativeServers") or {}).get(name)
-    return isinstance(server, dict) and isinstance(server.get("helper"), str) and bool(server["helper"].strip())
+    return mcp_native.is_helper((cfg.get("nativeServers") or {}).get(name))
 
 
 def helper_adapter(cfg, name):

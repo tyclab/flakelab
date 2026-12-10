@@ -191,7 +191,7 @@ class NativeMcpTest(unittest.TestCase):
         self.assertEqual((row['status'], row['agy']), ('configured', 'present'))
         mismatched = [{'serverUrl': 'https://mcp.example.test/mcp', 'headers': {'Authorization': 'Bearer fixture-secret-value'}},
                       self.connect('other'), self.connect('hub', serverUrl='https://mcp.example.test/mcp'),
-                      {'command': 'npx', 'args': ['mcp', 'connect', 'hub']}, 'hub']
+                      {'command': 'npx', 'args': ['mcp', 'connect', 'hub']}, 'hub', None]
         with patch.object(mcp.mcp_native, 'probe') as probe:
             for entry in mismatched:
                 agy.write_text(json.dumps({'mcpServers': {'hub': entry}}))
@@ -205,6 +205,15 @@ class NativeMcpTest(unittest.TestCase):
         self.assertEqual(self.check(env={}, client_files=files)[0]['status'], 'agy-client-config-mismatch')
         agy.write_text(json.dumps({'mcpServers': {'hub': dict(self.connect('hub'), command='/nonexistent/bin/flakelab')}}))
         self.assertEqual(self.check(env={}, client_files=files)[0]['status'], 'agy-command-missing')
+        folder = Path(self.temp.name) / 'folder' / 'flakelab'
+        folder.mkdir(parents=True)
+        agy.write_text(json.dumps({'mcpServers': {'hub': dict(self.connect('hub'), command=str(folder))}}))
+        self.assertEqual(self.check(env={}, client_files=files)[0]['status'], 'agy-command-missing')
+        agy.write_text(json.dumps({'mcpServers': {'hub': dict(self.connect('hub'), command='flakelab')}}))
+        with patch.dict(os.environ, {'PATH': str(folder.parent)}):
+            self.assertEqual(self.check(env={}, client_files=files)[0]['status'], 'agy-command-missing')
+        with patch.dict(os.environ, {'PATH': str(self.flakelab.parent)}):
+            self.assertEqual(self.check(env={}, client_files=files)[0]['status'], 'configured')
         for invalid in ('invalid-fixture-secret-value', '[]', '{"mcpServers": []}'):
             agy.write_text(invalid)
             result = self.check(env={}, client_files=files)
@@ -214,6 +223,11 @@ class NativeMcpTest(unittest.TestCase):
         row = self.check(env={}, client_files=files)[0]
         self.assertEqual(row['status'], 'configured')
         self.assertNotIn('agy', row)
+
+    def test_a_helper_server_is_one_whose_helper_is_more_than_blanks(self):
+        for helper, served in (('printf x', True), ('  \t', False), ('', False), (None, False), (['printf'], False)):
+            self.assertEqual(mcp.mcp_native.is_helper({'helper': helper}), served)
+            self.assertEqual(mcp.is_helper_server({'nativeServers': {'ws': {'helper': helper}}}, 'ws'), served)
 
     def agy_config(self, files):
         native = dict(self.servers, tokenhub={'url': 'https://token.example.test/mcp', 'tokenEnv': 'FIXTURE_KEY'})
@@ -227,11 +241,14 @@ class NativeMcpTest(unittest.TestCase):
         Path(files['agy']).write_text(json.dumps({'mcpServers': {
             'hub': self.connect('hub'), 'mail': self.connect('mail'), 'stale': self.connect('stale'),
             'tokenhub': self.connect('tokenhub'), 'off': self.connect('mail', disabled=True),
-            'mine': {'command': 'node', 'args': ['server.js']}, 'remote': {'serverUrl': 'https://elsewhere.test/mcp'}}}))
+            'mine': {'command': 'node', 'args': ['server.js']}, 'remote': {'serverUrl': 'https://elsewhere.test/mcp'},
+            'blank': self.connect('ws')}}))
+        config['nativeServers']['ws'] = {'url': 'https://ws.example.test/mcp', 'helper': '   ', 'agyEnabled': True}
         plugin = Path(files['agyPlugin'])
         statuses = lambda: {r['name']: r['status'] for r in mcp.mcp_native.agy_check(config)}
         self.assertEqual(statuses(), {'mail': 'configured', 'stale': 'agy-server-not-served', 'tokenhub': 'agy-server-not-served',
-                                      'off': 'agy-server-disabled', 'flakelab_questions': 'agy-plugin-server-missing'})
+                                      'off': 'agy-server-disabled', 'blank': 'agy-server-not-served',
+                                      'flakelab_questions': 'agy-plugin-server-missing'})
         self.assertTrue(all(r['client'] == 'agy' for r in mcp.mcp_native.agy_check(config)))
         plugin.parent.mkdir()
         plugin.write_text(json.dumps({'mcpServers': {'questions': {'command': str(self.flakelab), 'args': []}}}))
@@ -259,6 +276,16 @@ class NativeMcpTest(unittest.TestCase):
         with patch('builtins.print') as output:
             self.assertEqual(mcp.mcp_native.doctor(config), 1)
         self.assertEqual(json.loads(output.call_args.args[0])[-1]['status'], 'agy-plugin-server-missing')
+        config['agy']['pluginServers'] = []
+        Path(files['agy']).write_text('not json')
+        rows = lambda: [(r['name'], r['status']) for r in json.loads(output.call_args.args[0])]
+        with patch('builtins.print') as output:
+            self.assertEqual(mcp.mcp_native.doctor(config), 1)
+        self.assertEqual(rows(), [('hub', 'agy-client-config-invalid')])
+        self.servers['hub']['clientsAgree'] = False
+        with patch('builtins.print') as output:
+            self.assertEqual(mcp.mcp_native.doctor(config), 1)
+        self.assertEqual(rows(), [('hub', 'client-config-mismatch'), ('mcp_config.json', 'agy-client-config-invalid')])
 
     def test_sse_multiline_events_are_assembled_before_json_parsing(self):
         class Response(io.BytesIO):
