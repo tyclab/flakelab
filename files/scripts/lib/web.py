@@ -32,12 +32,15 @@ Environment (set by the zsh wrapper):
   FLAKELAB_WEB_LOGO                         optional: an image served at /logo, the
                                             page's heading mark and tab icon
   FLAKELAB_WEB_TIMEOUT                      seconds per CLI call (default 60)
+  FLAKELAB_WEB_CLAUDE_DIR, FLAKELAB_WEB_AGY_DIR  optional transcript dir overrides
 
-Without the token: GET / (the page), GET /logo (the configured image, 404
-without one), GET /api/health {ok, logo}.
+Without the token: GET / (the page), GET /agents and /agents.js (the agent
+explorer assets), GET /logo (the configured image, 404 without one),
+GET /api/health {ok, logo}.
 
 API (all JSON, the bearer required):
   GET  /api/state                {accounts (tycswap list --json), sessions, terminal}
+  GET  /api/agents               cached agent dependency explorer payload (v2)
   POST /api/switch {entry}       tycswap switch <entry> [--force]
   POST /api/sessions/start {tool, dir}   claude-sessions --start <tool> <dir> --detach
   POST /api/terminal             a session cookie for /terminal/ (204)
@@ -61,6 +64,17 @@ from concurrent.futures import ThreadPoolExecutor
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_explorer
+
+EXPLORER_LOCK = threading.Lock()
+EXPLORER_CACHE = agent_explorer.ExplorerCache()
+EXPLORER_STATIC = {
+    "/agents": ("agents.html", "text/html; charset=utf-8"),
+    "/agents.html": ("agents.html", "text/html; charset=utf-8"),
+    "/agents.js": ("agents.js", "application/javascript; charset=utf-8"),
+}
 
 BIND = os.environ.get("FLAKELAB_WEB_BIND", "127.0.0.1")
 PORT = int(os.environ.get("FLAKELAB_WEB_PORT", "8321"))
@@ -232,6 +246,19 @@ def state():
     }
 
 
+def agents_graph():
+    r = run([SESSIONS, "--map", "--json"])
+    if not r["ok"]:
+        return None, r
+    map_data = parse(r["stdout"], None)
+    if not isinstance(map_data, dict):
+        return None, r
+    home = Path.home()
+    claude_dir = Path(os.environ.get("FLAKELAB_WEB_CLAUDE_DIR", str(home / ".claude" / "projects")))
+    agy_dir = Path(os.environ.get("FLAKELAB_WEB_AGY_DIR", str(home / ".gemini" / "antigravity-cli" / "brain")))
+    with EXPLORER_LOCK:
+        doc = agent_explorer.build_data(map_data, claude_dir, home, agy_dir=agy_dir, cache=EXPLORER_CACHE)
+    return doc, r
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -405,6 +432,20 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if path in EXPLORER_STATIC:
+            fname, ctype = EXPLORER_STATIC[path]
+            asset = STATIC / fname
+            if not asset.is_file():
+                self.send_json(500, {"error": f"{fname} is missing"})
+                return
+            data = asset.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path == "/api/health":
             self.send_json(200, {"ok": True, "logo": bool(LOGO)})
             return
@@ -430,6 +471,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/state":
             self.send_json(200, state())
+            return
+        if path == "/api/agents":
+            doc, call = agents_graph()
+            if doc is None:
+                self.send_json(502, {"error": "session map unavailable", "call": call})
+                return
+            self.send_json(200, doc)
             return
         self.send_json(404, {"error": "not found"})
 
