@@ -114,6 +114,8 @@ rules and the measured behaviour the code does not show.
   is complete: at least as many lines and the same timestamp on the last
   timestamped line. Never compare bytes: the secret scan's redaction makes a
   complete copy shorter.
+- The local copy has to go: while a box keeps a rollout, the push leg puts it
+  back into a state root that pruned it.
 - The backup wrapper exports the same `CODEX_CLEANUP_PERIOD_DAYS`. Keep the two
   on one window, or a deleted rollout is pulled straight back.
 

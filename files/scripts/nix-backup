@@ -329,6 +329,20 @@ typeset -gA AGY_FILES=(
 )
 AGY_DIRS=(rules skills plugins)
 
+# drop_payload_copy <path>: remove the payload's copy of an agy file or folder
+# that is a link at home now; a restore would lay it over that link.
+drop_payload_copy() {
+  [[ -e "$1" || -L "$1" ]] || return 0
+  if ${DRY_RUN}; then
+    log_dry "Would remove ${1}: a link at home now"
+  elif rm -rf -- "$1"; then
+    log_ok "Removed ${1}: a link at home now"
+  else
+    record_failure "Cannot remove ${1}"
+  fi
+  return 0
+}
+
 # Codex keeps one memory tree, not one per project.
 codex_memory_root() {
   if state_enabled; then
@@ -482,7 +496,7 @@ verify_tree() {
   local keep_newer="${3:-false}"
   local -a opts=(-rlcn -8 --out-format='%i %n' "--exclude=${^SYNC_ARTIFACT_GLOBS[@]}")
   ${keep_newer} && opts+=(--update)
-  ${MIRROR_SKIP_LINKS} && link_filters "${dst}" && opts+=("${reply[@]}")
+  ${MIRROR_SKIP_LINKS} && link_filters "${src}" "${dst}" && opts+=("${reply[@]}")
 
   local -i mismatches=0
   rsync_tree "${opts[@]}" "${src}/" "${dst}/" || mismatches=1
@@ -795,7 +809,7 @@ mirror_tree() {
   local -a opts=(-rltE -8 --force "--exclude=${^SYNC_ARTIFACT_GLOBS[@]}")
   ${purge} && opts+=(--delete --delete-excluded)
   ${keep_newer} && opts+=(--update --info=skip1)
-  ${MIRROR_SKIP_LINKS} && link_filters "${dst}" && opts+=("${reply[@]}")
+  ${MIRROR_SKIP_LINKS} && link_filters "${src}" "${dst}" && opts+=("${reply[@]}")
 
   MIRROR_KEPT_RELS=()
   MIRROR_STARTED=$(( $(date +%s) - 1 ))
@@ -808,26 +822,34 @@ mirror_tree() {
   ${ok}
 }
 
-# true for a mirror that leaves every symlink alone, on either side, rebound
-# for one call by backup_dir_unlinked and restore_dir_unlinked. home-manager's
-# links into the store are the flake's: a copy of one restores a link into
-# another box's store, and a file put over one fails the next activation.
+# true while a mirror keeps symlinks out, rebound for one call by
+# backup_dir_unlinked and restore_dir_unlinked: every path that is a link on
+# either side is excluded, so a link is never copied and a link at the
+# destination is never written over; with purge, --delete-excluded drops what
+# the destination holds at those paths, such as the copy of a file that has
+# since become a link. home-manager's links into the store are the flake's: a
+# copy of one restores a link into another box's store, and a file put over
+# one fails the next activation.
 MIRROR_SKIP_LINKS=false
 backup_dir_unlinked() { local MIRROR_SKIP_LINKS=true; backup_dir "$@" }
 restore_dir_unlinked() { local MIRROR_SKIP_LINKS=true; restore_dir "$@" }
 
-# reply = the rsync filters for that: skip the source's links, exclude each of
-# <dst>'s by its path, wildcards escaped.
+# link_filters <src> <dst>: reply = the rsync filters for that. rsync reads a
+# backslash as an escape only in a pattern with a wildcard, so a name is
+# escaped only when it holds *, ? or [.
 link_filters() {
   local rel
   reply=(--no-links)
   while IFS= read -r rel; do
-    rel="${rel//\\/\\\\}"
-    rel="${rel//\*/\\*}"
-    rel="${rel//\?/\\?}"
-    rel="${rel//\[/\\[}"
+    [[ -n "${rel}" ]] || continue
+    if [[ "${rel}" == *[*?\[]* ]]; then
+      rel="${rel//\\/\\\\}"
+      rel="${rel//\*/\\*}"
+      rel="${rel//\?/\\?}"
+      rel="${rel//\[/\\[}"
+    fi
     reply+=("--exclude=/${rel}")
-  done < <([[ -d "$1" ]] && find "$1" -type l -printf '%P\n' 2> /dev/null)
+  done < <(for d in "$@"; do [[ -d "${d}" ]] && find "${d}" -type l -printf '%P\n' 2> /dev/null; done)
   return 0
 }
 
@@ -1302,16 +1324,27 @@ do_restore() {
 
   log_info "--- agy ---"
   if [[ -d "${BACKUP_AGY}" ]]; then
-    ensure_dir "${HOME_DIR}/.gemini/antigravity-cli"
-    ensure_dir "${HOME_DIR}/.gemini/config"
-    # Like Codex's config.toml: activation merges its declarations back in.
-    local agy_f
+    ensure_private_dir "${HOME_DIR}/.gemini/antigravity-cli"
+    ensure_private_dir "${HOME_DIR}/.gemini/config"
+    # Like Codex's config.toml: activation merges its declarations back in. A
+    # link, the flake's or not, is never written through, as on backup.
+    local agy_f agy_dst
     for agy_f in "${(@k)AGY_FILES}"; do
-      restore_private_file "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}" "${HOME_DIR}/${agy_f}"
+      agy_dst="${HOME_DIR}/${agy_f}"
+      if [[ -L "${agy_dst}" ]]; then
+        [[ -e "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}" ]] && log_warn "A link, not restoring: ${agy_dst}"
+        continue
+      fi
+      restore_private_file "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}" "${agy_dst}"
     done
     for agy_f in "${AGY_DIRS[@]}"; do
-      restore_dir_unlinked "${BACKUP_AGY}/config/${agy_f}" "${HOME_DIR}/.gemini/config/${agy_f}" true
-      fix_script_permissions "${HOME_DIR}/.gemini/config/${agy_f}"
+      agy_dst="${HOME_DIR}/.gemini/config/${agy_f}"
+      if [[ -L "${agy_dst}" ]]; then
+        [[ -e "${BACKUP_AGY}/config/${agy_f}" ]] && log_warn "A link, not restoring: ${agy_dst}"
+        continue
+      fi
+      restore_dir_unlinked "${BACKUP_AGY}/config/${agy_f}" "${agy_dst}" true
+      fix_script_permissions "${agy_dst}"
     done
     # No transcripts: a conversation resumes from its database, which no copy carries.
   fi
@@ -1512,14 +1545,22 @@ do_backup() {
     # 700 and 600: mcp_config.json can carry server headers and environment.
     ensure_private_dir "${BACKUP_AGY}"
     ensure_private_dir "${BACKUP_AGY}/config"
-    local agy_f
+    local agy_f agy_src
     for agy_f in "${(@k)AGY_FILES}"; do
-      [[ -f "${HOME_DIR}/${agy_f}" && ! -L "${HOME_DIR}/${agy_f}" ]] || continue
-      backup_private_file "${HOME_DIR}/${agy_f}" "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}"
+      agy_src="${HOME_DIR}/${agy_f}"
+      if [[ -L "${agy_src}" ]]; then
+        drop_payload_copy "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}"
+      elif [[ -f "${agy_src}" ]]; then
+        backup_private_file "${agy_src}" "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}"
+      fi
     done
     for agy_f in "${AGY_DIRS[@]}"; do
-      [[ -d "${HOME_DIR}/.gemini/config/${agy_f}" && ! -L "${HOME_DIR}/.gemini/config/${agy_f}" ]] || continue
-      backup_dir_unlinked "${HOME_DIR}/.gemini/config/${agy_f}" "${BACKUP_AGY}/config/${agy_f}"
+      agy_src="${HOME_DIR}/.gemini/config/${agy_f}"
+      if [[ -L "${agy_src}" ]]; then
+        drop_payload_copy "${BACKUP_AGY}/config/${agy_f}"
+      elif [[ -d "${agy_src}" ]]; then
+        backup_dir_unlinked "${agy_src}" "${BACKUP_AGY}/config/${agy_f}"
+      fi
     done
     if state_enabled && ${STATE_TRANSCRIPTS}; then
       transcripts_for agy

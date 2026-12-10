@@ -2,7 +2,6 @@
 
 set -uo pipefail
 
-#
 # agy-cleanup — the daily cleanup behind agy.cleanupPeriodDays (the
 # flakelab-agy-cleanup user timer). An agy conversation is its database,
 #   ~/.gemini/antigravity-cli/conversations/<uuid>.db{,-wal,-shm}
@@ -11,21 +10,19 @@ set -uo pipefail
 # <FLAKELAB_STATE_ROOT>/agy/conversations/<uuid>.jsonl. A conversation goes when
 # its last change (the transcript's last `created_at`, the database's and the
 # transcript's mtimes, whichever is newest) is older than AGY_CLEANUP_PERIOD_DAYS
-# days, no process holds its database or its presence lock open, and that copy
-# is complete (transcript_copy_complete). The database goes through
-# `agy conversations clean`, which also drops its title from agy's list and
-# skips a conversation agy has open; the folder, which agy leaves, goes after
-# it. Nothing is pulled back, so a cleaned conversation stays gone here.
-# Everything else stays and is counted: held open, changed during the check or
-# of unreadable age as young; without a transcript or a complete copy as
-# unsynced. One line out, counts only:
+# days, that copy is complete (transcript_copy_complete), and, read just before
+# the delete, no process holds its database, presence lock or transcript open.
+# The database goes through `agy conversations clean`, which also drops its
+# title from agy's list and skips a conversation agy has open; the folder,
+# which agy leaves, goes after it. Nothing is pulled back, so a cleaned
+# conversation stays gone here. Everything else stays and is counted: held
+# open, changed during the check or of unreadable age as young; without a
+# transcript or a complete copy as unsynced. One line out, counts only:
 #   agy-cleanup: scanned=N deleted=N kept_unsynced=N kept_young=N
 # Nothing else reaches stdout or stderr: a tool's message would name a path.
-#
 # Environment: AGY_CLEANUP_PERIOD_DAYS and FLAKELAB_STATE_ROOT (the timer's
 # wrapper sets both); FLAKELAB_HOME_DIR and FLAKELAB_PROC_ROOT are test seams.
 # Exit: 0 done, 1 no state root or a delete failed, 2 a usage error.
-#
 
 usage() {
   print -r -- "Usage: agy-cleanup"
@@ -78,12 +75,18 @@ for f in "${TX_HOME}"/*(N/); do
   [[ "${f:t}" =~ ${SIDE_UUID_RE} ]] && IDS[${f:t}]=1
 done
 
-typeset -A OPEN=()
-for pid in "${PROC_ROOT}"/<->(N/); do
-  for f in "${(@f)$(readlink -- "${pid}"/fd/*(N@) 2> /dev/null)}"; do
-    [[ -n "${f}" ]] && OPEN[${f}]=1
+# held_open <file>...: whether a process holds one of them open, read afresh.
+held_open() {
+  local -A want=()
+  local f pid
+  for f in "$@"; do want[${f:A}]=1; done
+  for pid in "${PROC_ROOT}"/<->(N/); do
+    for f in "${(@f)$(readlink -- "${pid}"/fd/*(N@) 2> /dev/null)}"; do
+      [[ -n "${f}" && -n "${want[${f}]:-}" ]] && return 0
+    done
   done
-done
+  return 1
+}
 
 # conversation_state <id>: device, inode, size and mtime of its database files
 # and transcript, the ones that exist; empty when none does.
@@ -98,14 +101,6 @@ for id in "${(@ko)IDS}"; do
   scanned+=1
   db="${CONV}/${id}.db"
   tx="${TX_HOME}/${id}/.system_generated/logs/transcript_full.jsonl"
-  held=false
-  for f in "${db}" "${db}-wal" "${db}-shm" "${AGY_HOME}/presence/${id}.lock"; do
-    [[ -n "${OPEN[${f:A}]:-}" ]] && held=true
-  done
-  if ${held}; then
-    kept_young+=1
-    continue
-  fi
   before="$(conversation_state "${id}")" || { kept_young+=1; continue }
   newest=0
   for f in "${db}" "${db}-wal" "${tx}"; do
@@ -125,8 +120,10 @@ for id in "${(@ko)IDS}"; do
     kept_unsynced+=1
     continue
   fi
-  # A conversation resumed while it was measured carries on in these files.
-  if [[ "$(conversation_state "${id}")" != "${before}" ]]; then
+  # Resumed while it was measured, or open now: it carries on in these files.
+  after="$(conversation_state "${id}")" || { kept_young+=1; continue }
+  if [[ "${after}" != "${before}" ]] \
+    || held_open "${db}" "${db}-wal" "${db}-shm" "${AGY_HOME}/presence/${id}.lock" "${tx}"; then
     kept_young+=1
     continue
   fi

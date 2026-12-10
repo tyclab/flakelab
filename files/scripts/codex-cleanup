@@ -2,28 +2,21 @@
 
 set -uo pipefail
 
-#
-# codex-cleanup — the daily cleanup behind codexCleanupPeriodDays (the
-# flakelab-codex-cleanup user timer). While a box keeps a rollout, the state
-# sync's push leg puts it back into a state root that pruned it, so the local
-# copy has to go first; nix-backup gets the same window, so its pull leaves
-# what is older in the state root instead of bringing it back. A local rollout
+# codex-cleanup — the flakelab-codex-cleanup timer behind codexCleanupPeriodDays
+# (why: docs/agents/cli-development.md). A local rollout
 #   ~/.codex/sessions/**/rollout-*.jsonl{,.zst}
 #   ~/.codex/archived_sessions/**/*.jsonl{,.zst}
 # is deleted when its last entry is older than CODEX_CLEANUP_PERIOD_DAYS days
-# AND its state-root copy, <FLAKELAB_STATE_ROOT>/codex/sessions/**/<name without
-# .zst>, is complete (transcript_copy_complete in lib/state-sync.zsh, on the
-# top-level `timestamp`). Everything else stays and is counted: an age that
-# cannot be read, or a rollout a running process holds open or wrote to during
-# the check, as young; a copy that is missing, short, on another branch or
-# unreadable, as unsynced. One line out, counts only:
+# AND its copy, <FLAKELAB_STATE_ROOT>/codex/sessions/**/<name without .zst>,
+# is complete (transcript_copy_complete, on the top-level `timestamp`). The
+# rest stays and is counted: young when its age cannot be read or a process
+# holds it open or wrote to it during the check; unsynced when its copy is
+# missing, short, on another branch or unreadable. One line out, counts only,
+# since a tool's message would name a path:
 #   codex-cleanup: scanned=N deleted=N kept_unsynced=N kept_young=N
-# Nothing else reaches stdout or stderr: a tool's message would name a path.
-#
 # Environment: CODEX_CLEANUP_PERIOD_DAYS and FLAKELAB_STATE_ROOT (the timer's
 # wrapper sets both); FLAKELAB_HOME_DIR and FLAKELAB_PROC_ROOT are test seams.
 # Exit: 0 done, 1 no state root or a delete failed, 2 a usage error.
-#
 
 usage() {
   print -r -- "Usage: codex-cleanup"
@@ -56,9 +49,7 @@ if [[ ! -d "${STATE_ROOT}" ]]; then
   exit 1
 fi
 
-# transcript_epoch (the tail rule), transcripts_for (the two trees) and
-# transcript_copy_complete: the state sync's own, so the age, the paths and the
-# proof are the ones its legs and agy-cleanup use.
+# The state sync's own tail rule, trees and proof (transcript_copy_complete).
 source "${0:A:h}/lib/state-sync.zsh" || exit 1
 transcripts_for codex
 

@@ -4229,6 +4229,79 @@ is_link "the flake's link stays a link"          "${GC}/rules/flake.md"
 check   "and points where it did"                "$(readlink "${GC}/rules/flake.md")" "${AG_STORE}/rule.md"
 check   "its target is untouched"                "$(< "${AG_STORE}/rule.md")" "from the flake"
 
+print -r -- "a restore writes through no link, the flake's or not"
+fixture agy-restore-links
+agy_home
+run_backup --force
+check   "the backup exits clean"                 "${RC}" "0"
+# An older payload with a file and a folder where this box now has links that
+# lead out of the store.
+print -r -- '{"old":"hooks"}'                    > "${AG_BAK}/config/hooks.json"
+chmod 644 "${AG_STORE}/hooks.json"
+mkdir -p "${AG_STORE}/skills-elsewhere"
+rm -rf "${GC}/skills"
+ln -s "${AG_STORE}/skills-elsewhere" "${GC}/skills"
+mkdir -p "${GC}/rules"
+ln -s "${AG_STORE}/rule.md" "${GC}/rules/back\\slash.md"
+print -r -- "an old copy" > "${AG_BAK}/config/rules/back\\slash.md"
+# --force: without it a differing file is only kept, never written.
+run_restore --force
+check   "the restore exits clean"                "${RC}" "0"
+is_link "hooks.json stays a link"                "${GC}/hooks.json"
+check   "its target is untouched"                "$(< "${AG_STORE}/hooks.json")" "from the flake"
+check   "and keeps its mode"                     "$(stat -c '%a' "${AG_STORE}/hooks.json")" "644"
+is_link "the skills folder stays a link"         "${GC}/skills"
+absent  "and nothing is written into its target" "${AG_STORE}/skills-elsewhere/deploy"
+is_link "a linked rule with a backslash in its name stays a link" "${GC}/rules/back\\slash.md"
+
+print -r -- "the payload drops the copy of a file or folder that has become a link at home"
+fixture agy-became-links
+agy_home
+run_backup --force
+check   "the backup exits clean"                 "${RC}" "0"
+exists  "the rule is archived first"             "${AG_BAK}/config/rules/mine.md"
+exists  "and config.json"                        "${AG_BAK}/config/config.json"
+exists  "and the plugins folder"                 "${AG_BAK}/config/plugins/mine/plugin.json"
+for f in rules/mine.md config.json; do
+  rm -f -- "${GC}/${f}"
+  ln -s "${AG_STORE}/rule.md" "${GC}/${f}"
+done
+rm -rf -- "${GC}/plugins"
+ln -s "${AG_STORE}" "${GC}/plugins"
+run_backup --force
+check   "the next backup exits clean"            "${RC}" "0"
+absent  "the rule's copy is gone"                "${AG_BAK}/config/rules/mine.md"
+absent  "config.json's too"                      "${AG_BAK}/config/config.json"
+absent  "and the plugins folder's"               "${AG_BAK}/config/plugins"
+exists  "the files still at home stay"           "${AG_BAK}/config/mcp_config.json"
+
+print -r -- "a restore onto a box without ~/.gemini makes agy's folders owner-only"
+fixture agy-restore-fresh
+agy_home
+run_backup --force
+check   "the backup exits clean"                 "${RC}" "0"
+rm -rf -- "${FIX_HOME}/.gemini"
+run_restore
+check   "the restore exits clean"                "${RC}" "0"
+check   "both folders are owner-only"            "$(stat -c '%a' "${AG}") $(stat -c '%a' "${GC}")" "700 700"
+
+print -r -- "the agy kind has no pull window and its pull leg moves nothing"
+state_fixture agy-no-pull
+mkdir -p "${FIX_STATE}/agy/conversations"
+print -r -- '{"created_at":"2026-09-20T10:00:00Z"}' > "${FIX_STATE}/agy/conversations/${AGY_ID3}.jsonl"
+pulled="$(STATE_ROOT="${FIX_STATE}" HOME_DIR="${FIX_HOME}" zsh -fc '
+  set -uo pipefail
+  source "$1"
+  transcripts_for agy
+  transcript_window; print -r -- "window rc=$? reply=${REPLY}"
+  sync_transcript() { print -r -- "pulled $2" }
+  transcript_age_skip() { return 1 }
+  DRY_RUN=false; FAILURES=0
+  pull_transcripts; restore_transcripts
+  print -r -- "pull rc=$?"' pull "${SCRIPT_DIR}/lib/state-sync.zsh" 2>&1)"
+check   "no window, refused"                     "${pulled}" "window rc=1 reply=
+pull rc=0"
+
 print -r -- "without a ~/.gemini directory nothing is archived"
 fixture agy-none
 run_backup --force
@@ -4270,6 +4343,7 @@ check    "the run exits clean"                   "${RC}" "0"
 same     "a conversation's full transcript is its copy" \
   "${AG}/brain/${AGY_ID1}/.system_generated/logs/transcript_full.jsonl" "${AGS}/${AGY_ID1}.jsonl"
 excludes "a secret is redacted out of the copy"  "$(< "${AGS}/${AGY_ID2}.jsonl")" "sk-hunter2"
+contains "which carries the marker in its place" "$(< "${AGS}/${AGY_ID2}.jsonl")" "[REDACTED:fake-rule]"
 contains "the local transcript is untouched"     "$(< "${AG}/brain/${AGY_ID2}/.system_generated/logs/transcript_full.jsonl")" "sk-hunter2"
 check    "the copy is owner-only"                "$(stat -c '%a' "${AGS}/${AGY_ID1}.jsonl")" "600"
 check    "one copy per conversation, the other box's included" \
@@ -4302,6 +4376,8 @@ check    "the review exits clean"                "${RC}" "0"
 for id in "${AGY_ID2}" "${AGY_ID3}"; do
   excludes "the secret left ${id[1,8]}'s transcript" \
     "$(< "${AG}/brain/${id}/.system_generated/logs/transcript_full.jsonl")" "sk-hunter2"
+  contains "the marker took its place" \
+    "$(< "${AG}/brain/${id}/.system_generated/logs/transcript_full.jsonl")" "[REDACTED:fake-rule]"
   has_match "and its pre-scrub copy is named by it" \
     "${FIX_HOME}/.local/state/flakelab/state-gate/pre-scrub" "transcript-${id}.jsonl.*"
 done

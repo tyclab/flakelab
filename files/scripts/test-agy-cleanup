@@ -319,6 +319,65 @@ unset REAL_AWK TOUCHED
 present "the database stays"                    "${AG}/conversations/${ID1}.db"
 check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
 
+print -r -- "a database a process opens during the run is seen just before the delete"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+# An awk that, once read, leaves a process holding the database, as a reader
+# that starts after the run did.
+cat > "${BASE}/stubs/awk" <<'STUB'
+#!/usr/bin/env zsh
+"${REAL_AWK}" "$@"
+rc=$?
+mkdir -p "${OPENS_IN}"
+ln -sf "${OPENED}" "${OPENS_IN}/5"
+exit ${rc}
+STUB
+chmod +x "${BASE}/stubs/awk"
+export REAL_AWK="$(command -v awk)" OPENED="${AG:A}/conversations/${ID1}.db" OPENS_IN="${P}/4242/fd"
+RUN_PATH="${BASE}/stubs:${BASE}/bin:${NOAGY_PATH}" run
+unset REAL_AWK OPENED OPENS_IN
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "agy is not called"                     "${CALLS}" ""
+check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "a brain folder whose transcript a process holds open stays"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+rm -f -- "${AG}/conversations/${ID1}".db{,-wal,-shm}
+mkdir -p "${P}/4242/fd"
+ln -s "${AG:A}/brain/${ID1}/.system_generated/logs/transcript_full.jsonl" "${P}/4242/fd/3"
+run
+present "the brain folder stays"                "${AG}/brain/${ID1}"
+check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "a conversation whose files cannot be read again before the delete stays"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+# A stat that answers the first full read and fails the second, its output unchanged.
+cat > "${BASE}/stubs/stat" <<'STUB'
+#!/usr/bin/env zsh
+"${REAL_STAT}" "$@"
+rc=$?
+if [[ "$*" == *%n:%d:%i:%s:%Y* ]]; then
+  n=$(( $(cat -- "${STAT_COUNT}" 2> /dev/null || print 0) + 1 ))
+  print -r -- "${n}" > "${STAT_COUNT}"
+  (( n >= 2 )) && exit 1
+fi
+exit ${rc}
+STUB
+chmod +x "${BASE}/stubs/stat"
+rm -f -- "${BASE}/stat-count"
+mkdir -p "${BASE}/stat-only"
+ln -sf "${BASE}/stubs/stat" "${BASE}/stat-only/stat"
+export REAL_STAT="$(command -v stat)" STAT_COUNT="${BASE}/stat-count"
+RUN_PATH="${BASE}/stat-only:${BASE}/bin:${NOAGY_PATH}" run
+unset REAL_STAT STAT_COUNT
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
 print -r -- "only conversations are scanned"
 fresh
 mkdir -p "${AG}/brain/not-a-conversation" "${AG}/conversations"

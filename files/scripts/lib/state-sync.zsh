@@ -727,8 +727,10 @@ transcript_epoch() {
 # With one, codex-cleanup deletes what is older and this keeps it gone.
 transcript_window() {
   local days
+  REPLY=""
+  # agy has no pull leg (transcripts_for), so no window either.
+  [[ "${TX_KIND}" == agy ]] && return 1
   if [[ "${TX_KIND}" == codex ]]; then
-    REPLY=""
     days="${CODEX_CLEANUP_PERIOD_DAYS:-}"
     [[ "${days}" == <1-> ]] && REPLY=$(( days * 86400 ))
     return 0
@@ -1131,6 +1133,7 @@ pull_transcript_tree() {
   local restore="$1" transcript rel dst mtime now window
   local -i skipped=0 failures_before
   CLAUDE_PULL_PLANNED=()
+  [[ "${TX_KIND}" == agy ]] && return 0
   if ! now="$(date +%s)"; then
     record_failure "Could not read the clock; transcripts not pulled this run"
     return 0
