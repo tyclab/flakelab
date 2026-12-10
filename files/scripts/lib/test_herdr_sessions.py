@@ -772,15 +772,23 @@ class Sessions(unittest.TestCase):
                 self.assertNotIn(saved, self.spaces())
         self.assertEqual(self.spaces()[LEAD_SPACE]["name"], "Lead title")
 
-    def open_with_closed_space(self):
-        """--open over this lead, its saved space closed; the record's space at each doc write and label."""
+    def closed_space_lead(self):
+        """This lead in Herdr, its saved space and its terminal's label naming a space since closed."""
         self.lead_home()
         self.store.update(self.row["key"], parent=None, parent_key=None, space="sp-closed", caller=lead_caller(),
                           tool="claude")
         self.core.info["labels"]["herdr.space"] = "sp-closed"
-        original, order = self.core.call, []
+        self.core.document = {"value": {"spaces": [{"id": "private", "name": "Private", "tabs": []}]}, "version": 4}
+
+    def open_views(self, refuse=None):
+        """--open; refuse names a method refused at its first call. The record's space at each doc write
+        and label, and whether the lead space is in the doc then."""
+        original, order, refused = self.core.call, [], []
 
         def recording(method, params):
+            if method == refuse and not refused:
+                refused.append(method)
+                raise hs.RpcError({"data": {"kind": "invalid"}, "message": "refused"})
             if method in ("doc.set", "terminal.label"):
                 in_doc = LEAD_SPACE in {item["id"] for item in (params.get("value") or self.core.document["value"])["spaces"]}
                 order.append((method, self.store.find(self.row["key"])["space"], in_doc))
@@ -793,19 +801,44 @@ class Sessions(unittest.TestCase):
         return order
 
     def test_a_saved_space_that_is_gone_and_not_flakelabs_falls_back_at_open(self):
-        order = self.open_with_closed_space()
+        self.closed_space_lead()
+        order = self.open_views()
         self.assertEqual(self.store.find(self.row["key"])["space"], LEAD_SPACE)
         self.assertNotIn("sp-closed", self.spaces())
         self.assertEqual([tab["id"] for tab in self.spaces()[LEAD_SPACE]["tabs"]], ["lead-" + self.row["key"]])
         # As create() places a lane: the record, then the space in the doc, then the live terminal's label.
         self.assertEqual(self.core.info["labels"]["herdr.space"], LEAD_SPACE)
         self.assertEqual(order[:2], [("doc.set", LEAD_SPACE, True), ("terminal.label", LEAD_SPACE, True)])
+        self.assertNotIn("terminal.label", [method for method, *_ in self.open_views()], "nothing left to move")
+
+    def test_an_interrupted_move_is_finished_at_the_next_open(self):
+        for refuse in ("terminal.label", "doc.set"):
+            with self.subTest(refused=refuse):
+                self.closed_space_lead()
+                self.open_views(refuse)
+                self.assertEqual(self.store.find(self.row["key"])["space"], LEAD_SPACE, "the record moved first")
+                self.assertEqual(self.core.info["labels"]["herdr.space"], "sp-closed")
+                order = self.open_views()
+                self.assertEqual(self.core.info["labels"]["herdr.space"], LEAD_SPACE)
+                self.assertEqual(order[:2], [("doc.set", LEAD_SPACE, True), ("terminal.label", LEAD_SPACE, True)])
+                self.assertNotIn("sp-closed", self.spaces())
 
     def test_a_finished_terminal_is_not_relabelled_when_its_space_falls_back(self):
+        self.closed_space_lead()
         self.core.info.update(state="finished", reason="exited", exit_code=0)
-        order = self.open_with_closed_space()
+        order = self.open_views()
         self.assertNotIn("terminal.label", [method for method, *_ in order])
         self.assertEqual(self.core.info["labels"]["herdr.space"], "sp-closed")
+
+    def test_reconcile_moves_and_relabels_a_reused_lane(self):
+        # At login a lane whose restore reply was lost is reused, not restored: it moves here.
+        self.closed_space_lead()
+        result = [{"key": self.row["key"], "session": SID, "state": "reused", "terminal": "t2"}]
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs.recovery, "reconcile", return_value=result):
+            hs.reconcile(self.store)
+        self.assertEqual(self.store.find(self.row["key"])["space"], LEAD_SPACE)
+        self.assertEqual(self.core.info["labels"]["herdr.space"], LEAD_SPACE)
+        self.assertEqual([tab["id"] for tab in self.spaces()[LEAD_SPACE]["tabs"]], ["lead-" + self.row["key"]])
 
     def test_here_takes_no_space_choice_and_removes_nothing(self):
         empty = "flakelab-lead-claude-aaaaaaaa"

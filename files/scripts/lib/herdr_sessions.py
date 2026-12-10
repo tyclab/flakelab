@@ -366,13 +366,17 @@ def settle_space(store, core, row):
 def follow_space(store, core, row):
     """A lead whose saved space is gone moves as create() places one: record, doc, then its live terminal's
     label, since the app shows a terminal in its herdr.space and adds an unknown id unnamed."""
-    if row.get("parent") or target_space(core.call("doc.get", {"name": "herdr-app"})["value"] or {},
-                                         row) == space_of(row):
+    if row.get("parent"):
         return row
-    moved = settle_space(store, core, row)
-    if row.get("terminal") and core.call("terminal.get", {"terminal": row["terminal"]}).get("state") == "live":
-        core.call("terminal.label", {"terminal": row["terminal"], "labels": {"herdr.space": space_of(moved)}})
-    return moved
+    target = target_space(core.call("doc.get", {"name": "herdr-app"})["value"] or {}, row)
+    info = core.call("terminal.get", {"terminal": row["terminal"]}) if row.get("terminal") else {}
+    # Read from the terminal, not the record: a move whose doc write or label failed is finished later.
+    relabel = info.get("state") == "live" and info.get("labels", {}).get("herdr.space") != target
+    if target != space_of(row) or relabel:
+        row = settle_space(store, core, row)
+    if relabel:
+        core.call("terminal.label", {"terminal": row["terminal"], "labels": {"herdr.space": space_of(row)}})
+    return row
 
 
 def settled(store, core, row):

@@ -65,9 +65,10 @@ rules and the measured behaviour the code does not show.
   unnamed. flakelab adds or names only the record's own lead space and
   `flakelab-agents`; a saved space that is gone and neither of those is not
   brought back: restore and `--open` move the record to its own lead space,
-  else `flakelab-agents`, and relabel its terminal if it is live, after the
-  doc (the app shows a terminal in its `herdr.space` and adds an unknown id
-  as a new space). `snapshot()` alone removes a `flakelab-lead-*`
+  else `flakelab-agents`; after the doc, a live terminal whose `herdr.space`
+  differs from the record's is relabelled, so a cut-off move is finished
+  later (the app shows a terminal in its `herdr.space` and adds an unknown
+  id as a new space). `snapshot()` alone removes a `flakelab-lead-*`
   space, only when it has no tab and no open record names it, so a listing
   (`flakelab sessions`, `--json`, `--autosave`) can write the doc.
 - Suites: `test-claude-sessions`, and `test-codex-threads` against recorded
