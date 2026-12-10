@@ -1,22 +1,32 @@
 """lib/agy_lane.py against a fake /proc, a private HOME and git: trust, identity, hook state, tmux guards."""
 
+import fcntl
 import io
 import json
 import os
 import shutil
+import stat
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 import agy_lane
-from herdr_core import Refusal
+from herdr_core import Refusal, RpcError
 from test_session_map import FakeProc
 
 SID = "0f1a7316-b4c8-4ae4-a724-884beade03d4"
 OTHER = "6f1c0d2e-2222-4a2b-8c3d-000000000002"
-FOOTER = "reply\n> \n? for shortcuts        auto · Gemini 4 Hydrogen · low\n"
+RULE = "\u2500" * 40
+# agy 1.5.28's input box as tmux captures it with -e: the placeholder is gray (SGR 90).
+EMPTY = (f"reply\n{RULE}\n\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved\x1b[39m\n"
+         f"{RULE}\n? for shortcuts        auto · Gemini 4 Hydrogen · low\n")
+DRAFT = f"reply\n{RULE}\n> hello draft\n{RULE}\n                auto · Gemini 4 Hydrogen · low\n"
+TYPED = (f"reply\n{RULE}\n\x1b[94m> /exit\x1b[39m\n{RULE}\n> /exit  Exit the CLI\n"
+         "↑/↓ Navigate · enter Select · tab Complete\nesc to cancel        auto · Gemini 4 Hydrogen · low\n")
+FOOTER = EMPTY
 
 
 class Base(unittest.TestCase):
@@ -42,6 +52,10 @@ class Base(unittest.TestCase):
 
     def settings(self):
         return json.loads((self.cli / "settings.json").read_text())
+
+    def zombie(self, pid):
+        path = self.proc.root / str(pid) / "stat"
+        path.write_text(path.read_text().replace(") S ", ") Z ", 1))
 
 
 class Trust(Base):
@@ -78,6 +92,49 @@ class Trust(Base):
                 with self.assertRaisesRegex(Refusal, "nothing was started"):
                     agy_lane.trust("/work/a")
                 self.assertEqual((self.cli / "settings.json").read_text(), content)
+
+    def test_a_file_that_is_not_utf8_refuses_and_null_counts_as_absent(self):
+        path = self.cli / "settings.json"
+        path.write_bytes(b'{"colorScheme": "\xff"}')
+        with self.assertRaisesRegex(Refusal, "not UTF-8"):
+            agy_lane.trust("/work/a")
+        self.assertEqual(path.read_bytes(), b'{"colorScheme": "\xff"}')
+        for content in ({"trustedWorkspaces": None, "permissions": {"allow": None}}, {"permissions": None}):
+            with self.subTest(content=content):
+                path.write_text(json.dumps(content))
+                self.assertTrue(agy_lane.trust("/work/a"))
+                self.assertEqual(self.settings()["trustedWorkspaces"], ["/work/a"])
+
+    def test_a_save_between_the_read_and_the_replace_is_merged_again_and_the_folder_synced(self):
+        path = self.cli / "settings.json"
+        path.write_text("{}")
+        real, synced = json.dump, []
+
+        def racing(value, stream, **words):
+            if not synced:  # agy saves its own key while flakelab merges
+                path.write_text('{"colorScheme": "agy"}')
+            real(value, stream, **words)
+
+        def fsync(fd):
+            synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+
+        with patch.object(agy_lane.json, "dump", side_effect=racing), patch.object(agy_lane.os, "fsync", side_effect=fsync):
+            self.assertTrue(agy_lane.trust("/work/a"))
+        self.assertEqual(self.settings(), {"colorScheme": "agy", "trustedWorkspaces": ["/work/a"]})
+        self.assertEqual(synced[-1], True, "the folder is synced after the replace")
+
+    def test_it_waits_for_the_folders_lock_the_activation_takes(self):
+        held = os.open(self.cli, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        writer = threading.Thread(target=agy_lane.trust, args=("/work/a",))
+        writer.start()
+        writer.join(0.3)
+        self.assertTrue(writer.is_alive())
+        self.assertFalse((self.cli / "settings.json").exists())
+        fcntl.flock(held, fcntl.LOCK_UN)
+        writer.join(5)
+        self.assertEqual(self.settings(), {"trustedWorkspaces": ["/work/a"]})
 
     def git(self, *words, cwd):
         subprocess.run(["git", *words], cwd=cwd, check=True, capture_output=True,
@@ -119,6 +176,13 @@ class Identity(Base):
         self.assertEqual(agy_lane.session_map.agy_session(procs, 82), OTHER)
         self.agy(83, session=None)
         self.assertIsNone(agy_lane.session_map.agy_session(procs, 83))
+        # Two presence locks name no one conversation, whatever database is open.
+        self.proc.add(84, "agy", 1, fds=[f"{self.cli}/presence/{SID}.lock", f"{self.cli}/presence/{OTHER}.lock",
+                                         f"{self.cli}/conversations/{SID}.db"])
+        self.assertIsNone(agy_lane.session_map.agy_session(procs, 84))
+        # A lock is a presence file, a database a conversation file: not the other way round.
+        self.proc.add(85, "agy", 1, fds=[f"{self.cli}/presence/{SID}.db", f"{self.cli}/conversations/{OTHER}.lock"])
+        self.assertIsNone(agy_lane.session_map.agy_session(procs, 85))
 
     def test_the_lane_finds_its_agy_below_the_launcher_and_skips_subcommands(self):
         self.proc.add(70, "python3", 1)
@@ -128,6 +192,10 @@ class Identity(Base):
         self.assertEqual(agy_lane.observe(70)["session"], SID)
         self.assertEqual(agy_lane.observe(71)["state"], "exited")
         self.assertEqual(agy_lane.holder(SID), 72)
+        # A zombie holds nothing and runs no turn.
+        self.zombie(72)
+        self.assertEqual(agy_lane.observe(70)["state"], "exited")
+        self.assertIsNone(agy_lane.holder(SID))
 
     def test_argv_starts_new_with_its_prompt_and_resumes_only_a_saved_conversation(self):
         self.assertEqual(agy_lane.argv("gemini-4-neon", "high", "do -x"),
@@ -160,14 +228,18 @@ class Identity(Base):
 
 
 class Hook(Base):
-    def run_hook(self, event):
+    def run_hook(self, event, parent=80):
         # The hook's own process is a child of agy, as agy runs it.
         if not (self.proc.root / str(os.getpid())).exists():
-            self.proc.add(os.getpid(), "python3", 80)
+            self.proc.add(os.getpid(), "python3", parent)
         out = io.StringIO()
         with patch("sys.stdout", out):
             self.assertEqual(agy_lane.hook(io.StringIO(event if isinstance(event, str) else json.dumps(event))), 0)
-        self.assertEqual(out.getvalue(), "{}\n")
+        stop = isinstance(event, dict) and event.get("hookEventName") == "Stop"
+        self.assertEqual(out.getvalue(), '{"decision": "stop"}\n' if stop else "{}\n")
+
+    def saved(self):
+        return sorted(path.name for path in (self.base / "run/flakelab-agy").glob("*.json"))
 
     def test_turn_state_follows_pre_invocation_and_a_fully_idle_stop(self):
         self.agy(80)
@@ -179,8 +251,8 @@ class Hook(Base):
                        "terminationReason": "NO_TOOL_CALL"})
         observed = agy_lane.observe(80)
         self.assertEqual((observed["state"], observed["reason"]), ("idle", "NO_TOOL_CALL"))
-        saved = self.base / "run/flakelab-agy" / f"{SID}.json"
-        self.assertEqual(oct(saved.parent.stat().st_mode & 0o777), oct(0o700))
+        self.assertEqual(self.saved(), [f"{SID}.80.8000.json"])
+        self.assertEqual(oct((self.base / "run/flakelab-agy").stat().st_mode & 0o777), oct(0o700))
 
     def test_bad_input_fails_open_and_writes_nothing(self):
         for event in ("not json", {"hookEventName": "Stop", "conversationId": "../x"},
@@ -188,6 +260,37 @@ class Hook(Base):
             with self.subTest(event=event):
                 self.run_hook(event)
         self.assertFalse((self.base / "run/flakelab-agy").exists())
+
+    def test_only_a_live_conversation_process_with_a_known_start_writes(self):
+        stop = {"hookEventName": "Stop", "conversationId": SID, "fullyIdle": True}
+        self.proc.add(60, "zsh", 1)
+        self.run_hook(stop, parent=60)
+        shutil.rmtree(self.proc.root / str(os.getpid()))
+        self.agy(80, argv=("agy", "mcp", "list"))
+        self.run_hook(stop)
+        shutil.rmtree(self.proc.root / "80")
+        shutil.rmtree(self.proc.root / str(os.getpid()))
+        self.agy(80)
+        self.zombie(80)
+        self.run_hook(stop)
+        (self.proc.root / "80/stat").write_text("80 (agy) S 1 0\n")
+        self.run_hook(stop)
+        self.assertFalse((self.base / "run/flakelab-agy").exists())
+        self.assertEqual(agy_lane.turn(SID, 80, agy_lane.session_map.Procs()), {"state": "unknown"})
+
+    def test_a_stale_or_foreign_stop_never_flips_a_live_lane(self):
+        self.agy(80)
+        self.run_hook({"hookEventName": "PreInvocation", "conversationId": SID})
+        # A dead agy's file of the same conversation, and another live agy on it.
+        directory = self.base / "run/flakelab-agy"
+        (directory / f"{SID}.99.1.json").write_text(json.dumps({"state": "idle", "pid": 99, "start": 1}))
+        (directory / f"{SID}.json").write_text(json.dumps({"state": "idle", "pid": 80, "start": 8000}))
+        self.proc.add(90, "agy", 1, exe="/x/agy", fds=[f"{self.cli}/presence/{SID}.lock"])
+        shutil.rmtree(self.proc.root / str(os.getpid()))
+        self.run_hook({"hookEventName": "Stop", "conversationId": SID, "fullyIdle": True}, parent=90)
+        self.assertEqual(agy_lane.observe(80)["state"], "working")
+        self.assertEqual(agy_lane.observe(90)["state"], "idle")
+        self.assertEqual(self.saved(), [f"{SID}.80.8000.json", f"{SID}.90.9000.json", f"{SID}.json"])
 
     def test_state_from_an_earlier_agy_on_the_same_conversation_is_not_this_ones(self):
         self.agy(80)
@@ -205,22 +308,80 @@ class Hook(Base):
         self.assertEqual(agy_lane.herdr_state({"state": "working"}, {"status": {"state": "done"}}), "working")
 
 
-class Tmux(Base):
-    def lane(self, mark=f"agy:{SID}", panes="1", command="exec python3 /s/lib/agy_lane.py exec -- agy -i go"):
-        return "\x1f".join(("@20", panes, "%40", "80", "0", mark, command)) + "\n"
+class Send(Base):
+    """Herdr: a send marks the lane working before it types, and Herdr's own precondition guards the typing."""
 
-    def tmux(self, rows, screen=FOOTER):
+    def native(self, status):
+        self.agy(80)
+        self.proc.add(os.getpid(), "python3", 80)
+        with patch("sys.stdout", new_callable=io.StringIO):
+            agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "Stop", "conversationId": SID, "fullyIdle": True})))
+        return {"session": SID, "pid": 80, "start": 8000, "status": status}
+
+    def test_typing_needs_idle_where_agy_reports_it_and_marks_the_lane_working_first(self):
+        calls = []
+
+        class Core:
+            def call(self, method, params):
+                calls.append((method, params, agy_lane.observe(80)["state"]))
+                return {"started": True}
+
+        for status, guard in (("idle", {"if": "idle"}), ("done", {})):
+            with self.subTest(status=status):
+                calls.clear()
+                result = agy_lane.herdr_type(Core(), {"terminal": "t1", "session": SID}, "go", self.native(status))
+                self.assertEqual(calls, [("terminal.send", {"terminal": "t1", "text": "go", **guard}, "working")])
+                self.assertEqual(result, {"session": SID, "submitted": True, "started": True})
+                self.assertEqual(agy_lane.observe(80)["state"], "working", "a wait right after reads no earlier idle")
+                shutil.rmtree(self.proc.root)
+
+    def test_a_refused_send_restores_the_state_unless_a_hook_wrote_since(self):
+        class Refused:
+            def __init__(self, hook=None):
+                self.hook = hook
+
+            def call(self, method, params):
+                if self.hook:
+                    agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "PreInvocation", "conversationId": SID})))
+                raise RpcError({"message": "t1 is working, not idle", "data": {"kind": "status_mismatch"}})
+
+        native = self.native("idle")
+        with self.assertRaises(RpcError):
+            agy_lane.herdr_type(Refused(), {"terminal": "t1"}, "go", native)
+        self.assertEqual(agy_lane.observe(80)["state"], "idle")
+        with self.assertRaises(RpcError), patch("sys.stdout", new_callable=io.StringIO):
+            agy_lane.herdr_type(Refused(hook=True), {"terminal": "t1"}, "go", native)
+        self.assertEqual(agy_lane.observe(80)["state"], "working")
+
+
+class Tmux(Base):
+    def command(self):
+        return f"exec python3 {agy_lane.LIB}/agy_lane.py exec -- agy -i go"
+
+    def lane(self, mark=f"agy:{SID}", panes="1", command=None, dead="0"):
+        return "\x1f".join(("@20", panes, "%40", "80", "0", dead, mark, command or self.command())) + "\n"
+
+    def tmux(self, rows, *screens):
+        shown = list(screens or [FOOTER])
+
         def answer(*words):
-            return rows if words[0] == "list-panes" else screen
+            if words[0] == "list-panes":
+                return rows
+            return shown.pop(0) if len(shown) > 1 else shown[0]
         return patch.object(agy_lane, "tmux", side_effect=answer)
 
     def test_a_lane_is_found_by_window_or_conversation_and_only_where_flakelab_started_agy(self):
         self.agy(80)
-        with self.tmux(self.lane()):
-            self.assertEqual(agy_lane.tmux_lane("@20")["session"], SID)
-            self.assertEqual(agy_lane.tmux_lane(SID)["pane"], "%40")
-            self.assertIsNone(agy_lane.tmux_lane(OTHER))
-        for rows in (self.lane(mark=""), self.lane(command="agy")):
+        store = "exec python3 /nix/store/" + "0" * 32 + "-scripts/lib/agy_lane.py exec -- agy"
+        for command in (self.command(), f'"{store}"'):
+            with self.subTest(command=command), self.tmux(self.lane(command=command)):
+                self.assertEqual(agy_lane.tmux_lane("@20")["session"], SID)
+                self.assertEqual(agy_lane.tmux_lane(SID)["pane"], "%40")
+                self.assertIsNone(agy_lane.tmux_lane(OTHER))
+        for rows in (self.lane(mark=""), self.lane(command="agy"), self.lane(dead="1"),
+                     self.lane(command="exec python3 /elsewhere/lib/agy_lane.py exec -- agy"),
+                     self.lane(command=f"sh -c 'make; {self.command()}'"),
+                     self.lane(command=self.command().replace("-- agy -i", "-- agyx -i"))):
             with self.subTest(rows=rows), self.tmux(rows):
                 self.assertIsNone(agy_lane.tmux_lane(SID))
         with self.tmux(self.lane(mark="agy:")):
@@ -230,7 +391,7 @@ class Tmux(Base):
         with self.tmux(self.lane(panes="2")), self.assertRaisesRegex(Refusal, "2 panes"):
             agy_lane.tmux_lane(SID)
 
-    def test_idle_needs_the_prompt_footer_as_well_as_the_hooks(self):
+    def test_idle_needs_the_empty_input_box_and_footer_as_well_as_the_hooks(self):
         self.agy(80)
         lane = {"state": "idle", "pane": "%40", "in_mode": False}
         with self.tmux("", FOOTER):
@@ -238,32 +399,112 @@ class Tmux(Base):
             self.assertEqual(agy_lane.tmux_state({**lane, "state": "starting"}), "idle")
             self.assertEqual(agy_lane.tmux_state({**lane, "in_mode": True}), "blocked")
             self.assertEqual(agy_lane.tmux_state({**lane, "state": "working"}), "working")
-        with self.tmux("", "Allow access to this file?\n> 1. Yes\n  2. No\n"):
-            self.assertEqual(agy_lane.tmux_state(lane), "blocked")
-            self.assertEqual(agy_lane.tmux_state({**lane, "state": "starting"}), "starting")
+            # A lane marked with a conversation its agy no longer holds is not that lane's idle.
+            self.assertEqual(agy_lane.tmux_state({**lane, "state": "starting", "unnamed": True}), "starting")
+        for screen in ("Allow access to this file?\n> 1. Yes\n  2. No\n", DRAFT,
+                       FOOTER.replace("\x1b[90mAuto mode", "half typed \x1b[90mAuto mode")):
+            with self.subTest(screen=screen), self.tmux("", screen):
+                self.assertEqual(agy_lane.tmux_state(lane), "blocked")
+                self.assertEqual(agy_lane.tmux_state({**lane, "state": "starting"}), "starting")
 
-    def test_close_types_exit_only_while_idle_and_waits_for_agy_to_end(self):
+    def test_a_named_lane_whose_agy_holds_no_conversation_is_never_idle(self):
+        self.agy(80, session=None)
+        with self.tmux(self.lane()):
+            lane = agy_lane.tmux_lane(SID)
+            self.assertEqual((lane["session"], lane["unnamed"]), (SID, True))
+            self.assertEqual(agy_lane.tmux_state(lane), "starting")
+        with self.tmux(self.lane(mark="agy:")):
+            self.assertEqual(agy_lane.tmux_state(agy_lane.tmux_lane("@20")), "idle", "a new lane before its first turn")
+
+    def test_wait_reports_exited_when_the_pane_or_session_is_gone(self):
+        self.agy(80, session=None)
+        gone = subprocess.CalledProcessError(1, ["tmux"])
+        seen = [self.lane(mark="agy:")]
+
+        def answer(*words):
+            if words[0] == "list-panes" and seen:
+                return seen.pop()
+            raise gone
+
+        for answer_ in (answer, lambda *words: (_ for _ in ()).throw(gone)):
+            with self.subTest(answer=answer_), patch.object(agy_lane, "tmux", side_effect=answer_), \
+                    patch.object(agy_lane.time, "sleep"), patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(agy_lane.tmux_wait("@20", 5), 1)
+            self.assertIn(json.loads(out.getvalue())["state"], ("exited", "absent"))
+        self.assertEqual(seen, [])
+
+    def close(self, *screens, ends=True):
         self.agy(80)
         self.proc.add(os.getpid(), "python3", 80)
         with patch("sys.stdout", new_callable=io.StringIO):
-            agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "PreInvocation", "conversationId": SID})))
+            agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "Stop", "conversationId": SID, "fullyIdle": True})))
         sent = []
 
         def keys(command, **_):
-            sent.append(command[-1])
-            if command[-1] == "Enter":
+            sent.append(command[4:])
+            if command[-1] == "Enter" and ends:
                 (self.proc.root / "80/stat").unlink()
 
-        with self.tmux(self.lane()), patch.object(agy_lane.subprocess, "run", side_effect=keys), \
+        with self.tmux(self.lane(), *screens), patch.object(agy_lane.subprocess, "run", side_effect=keys), \
                 patch.object(agy_lane.time, "sleep"), patch("sys.stdout", new_callable=io.StringIO) as out:
-            with self.assertRaisesRegex(Refusal, "is working"):
-                agy_lane.tmux_close(SID)
-            self.assertEqual(sent, [])
+            try:
+                return agy_lane.tmux_close(SID), sent, out.getvalue()
+            except Refusal as error:
+                return error, sent, out.getvalue()
+
+    def test_close_types_exit_into_the_empty_box_and_enters_only_under_its_completion(self):
+        code, sent, out = self.close(EMPTY, TYPED)
+        self.assertEqual((code, sent), (0, [["-l", "/exit"], ["Enter"]]))
+        self.assertEqual(out, f"{self.base}\x1f{SID}\n")
+
+    def test_close_types_nothing_while_working_or_into_a_draft(self):
+        for screen in (DRAFT, FOOTER.replace("\x1b[90mAuto", "x \x1b[90mAuto")):
+            with self.subTest(screen=screen):
+                error, sent, _ = self.close(screen)
+                self.assertRegex(str(error), "is blocked")
+                self.assertEqual(sent, [])
+                shutil.rmtree(self.proc.root)
+
+    def test_close_clears_what_it_typed_and_sends_no_enter_when_the_box_changed(self):
+        dialog = "Allow access to this file?\n> 1. Yes\n  2. No\n"
+        for second, cleared in ((DRAFT.replace("hello draft", "hello draft/exit"), True), (dialog, False),
+                                (TYPED.replace("esc to cancel", "? for shortcuts"), True)):
+            with self.subTest(second=second):
+                error, sent, _ = self.close(EMPTY, second)
+                self.assertRegex(str(error), "Enter was not sent")
+                self.assertEqual(sent, [["-l", "/exit"]] + ([["BSpace"] * 5] if cleared else []))
+                shutil.rmtree(self.proc.root)
+
+    def test_close_sends_no_enter_once_another_agy_or_turn_holds_the_window(self):
+        def turn_started(*_):
             with patch("sys.stdout", new_callable=io.StringIO):
-                agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "Stop", "conversationId": SID, "fullyIdle": True})))
-            self.assertEqual(agy_lane.tmux_close(SID), 0)
-        self.assertEqual(sent, ["/exit", "Enter"])
-        self.assertEqual(out.getvalue(), f"{self.base}\x1f{SID}\n")
+                agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "PreInvocation", "conversationId": SID})))
+
+        real, reads = agy_lane.screen, []
+
+        def screen(pane):
+            reads.append(pane)
+            if len(reads) == 2:  # a turn starts while /exit is typed
+                turn_started()
+            return real(pane)
+
+        with patch.object(agy_lane, "screen", side_effect=screen):
+            error, sent, _ = self.close(EMPTY, TYPED)
+        self.assertRegex(str(error), "Enter was not sent")
+        self.assertEqual(sent, [["-l", "/exit"], ["BSpace"] * 5])
+        shutil.rmtree(self.proc.root)
+        lanes, real_lane = [], agy_lane.tmux_lane
+
+        def switched(target):
+            lanes.append(target)
+            if len(lanes) == 2:
+                raise Refusal(f"window @20 runs agy conversation {OTHER}, not {SID}; nothing was typed")
+            return real_lane(target)
+
+        with patch.object(agy_lane, "tmux_lane", side_effect=switched):
+            error, sent, _ = self.close(EMPTY, TYPED)
+        self.assertRegex(str(error), "Enter was not sent")
+        self.assertEqual(sent, [["-l", "/exit"], ["BSpace"] * 5])
 
 
 class Cli(Base):

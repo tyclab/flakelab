@@ -76,8 +76,8 @@ and the watch. The first answer wins. How it is asked depends on the client:
 or a JSON webhook when a session waits; `--dry-run` shows the request. A hook
 run never fails its caller. With `flakelab.notify.enable`, Claude Code's
 Notification hook calls it; agy's Stop hook does too once a turn has fully
-ended, where the flakelab agy plugin is installed (`agy.instructions` or
-`questions.enable`); Codex calls it from the `notify` hook you set in its
+ended, where the flakelab agy plugin is installed (`agy.instructions`,
+`questions.enable` or `agy.enable`); Codex calls it from the `notify` hook you set in its
 `config.toml`.
 
 ## The browser dashboard

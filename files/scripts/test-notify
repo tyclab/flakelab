@@ -132,20 +132,20 @@ print -r -- "agy's Stop hook"
 AGY_STOP='{"hookEventName": "Stop", "conversationId": "0f1a7316-b4c8-4ae4-a724-884beade03d4", "cwd": "/home/u/git/lamps", "fullyIdle": true, "terminationReason": "NO_TOOL_CALL", "error": ""}'
 run_in "${AGY_STOP}" --agy --dry-run
 check "exits 0" "${RC}" "0"
-check "{} on stdout first, which lets the turn end" "${OUT%%$'\n'*}" "{}"
+check "the stop decision on stdout first, which lets the turn end" "${OUT%%$'\n'*}" '{"decision": "stop"}'
 contains "the title names agy and the folder" "${OUT}" "Title: agy - lamps"
 contains "the body has the termination reason" "${OUT}" $'\nNO_TOOL_CALL\nin /home/u/git/lamps'
 contains "and the attach line" "${OUT}" "flakelab sessions --attach 0f1a7316-b4c8-4ae4-a724-884beade03d4"
 run_in "$(jq -c '.error = "quota exhausted"' <<<"${AGY_STOP}")" --agy --dry-run
 contains "an error is named" "${OUT}" "NO_TOOL_CALL: quota exhausted"
 run_in "$(jq -c '.fullyIdle = false' <<<"${AGY_STOP}")" --agy --dry-run
-check "a turn that queued more work is no push" "${RC}/${OUT}" "0/{}"
+check "a turn that queued more work is no push" "${RC}/${OUT}" '0/{"decision": "stop"}'
 run_in 'not json' --agy
-check "a malformed payload exits 0 with {} and no push" "${RC}/${OUT}/$(logged)" "0/{}/"
+check "a malformed payload exits 0 with the stop decision and no push" "${RC}/${OUT}/$(logged)" '0/{"decision": "stop"}/'
 # agy keeps the turn open until its Stop hooks have ended: the post must not hold it.
 SECONDS=0
 FAKE_CURL_SLEEP=3 run_in "${AGY_STOP}" --agy
-check "the hook ends before its post" "${RC}/${OUT}/$(( SECONDS < 3 ))" "0/{}/1"
+check "the hook ends before its post" "${RC}/${OUT}/$(( SECONDS < 3 ))" "0/{\"decision\": \"stop\"}/1"
 for i in {1..50}; do grep -q '^BODY' "${FAKE_LOG}" 2>/dev/null && break; sleep 0.2; done
 contains "and the post arrives after it" "$(logged)" "Title: agy - lamps"
 

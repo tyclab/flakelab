@@ -82,14 +82,29 @@ rules and the measured behaviour the code does not show.
 - An agy lane's conversation is the `presence/<id>.lock` its process holds
   open, else its open `conversations/<id>.db`; never its argv, nor its crash
   log, which names another uuid. A new conversation gets its id at its first
-  message. Its turn state comes from the flakelab plugin's hooks
-  (`nix/home/tooling.nix`): PreInvocation writes `working`, Stop `idle` when
-  `fullyIdle`, to `$XDG_RUNTIME_DIR/flakelab-agy/<id>.json` with agy's pid and
-  start; an agy whose own hooks have not run yet is `starting`. Herdr adds
-  agy's own status reports: `blocked` (a dialog), and `idle` before the first
-  turn. On tmux, idle also needs agy's prompt footer (`? for shortcuts`) as
-  the pane's last line. `--send`, `--compact` and `--close` type only while
-  idle (Herdr `terminal.send`; tmux the text, a second, then Enter).
+  message; two presence locks name none. Its turn state comes from the
+  flakelab plugin's hooks (`nix/home/tooling.nix`): PreInvocation writes
+  `working`, Stop `idle` when `fullyIdle`, to
+  `$XDG_RUNTIME_DIR/flakelab-agy/<id>.<pid>.<start>.json`, only for agy's own
+  conversation process with a known start; Stop answers `{"decision": "stop"}`
+  (agy's hooks.md requires a decision). An agy whose own hooks have not run
+  yet is `starting`, and a lane marked with a conversation its agy does not
+  hold is never idle. Herdr adds agy's own status reports: `blocked` (a
+  dialog), and `idle` before the first turn. On tmux, idle also needs agy's
+  empty input box (the line between the last two rules, its gray placeholder
+  aside) and the footer `? for shortcuts` as the pane's last line; a draft
+  removes the footer.
+- Herdr's `--send`, `--compact` and `--close` type only while idle, with
+  `terminal.send`; it refuses a blocked terminal, and its `if: "idle"`
+  precondition is passed while agy reports `idle`: after a turn agy reports
+  `done`, which the precondition (idle or working) cannot name. A send first
+  marks the lane `working`, so a `--wait` after it does not read the last
+  turn's idle; a refused send restores the mark. A close whose agy still runs
+  after 15 s reopens the record and fails. tmux has `--close` only: `/exit`
+  goes into the empty input box, and Enter follows a second later only while
+  the same agy is idle, out of copy mode, its box holds just `/exit` with
+  `> /exit` under it and the footer `esc to cancel`; otherwise the typed text
+  is erased and nothing is entered.
 - Measured on agy 1.5.28: plugin hooks run with the plugin root as cwd and
   agy as parent; SessionStart fires at a conversation's first message, not at
   TUI start, and no hook fires on `/exit`; Stop handlers run one after

@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ from herdr_core import Refusal
 import session_map
 
 UUID = session_map.UUID
+LIB = Path(__file__).resolve().parent
 
 
 def cli_dir(home=None):
@@ -44,6 +46,19 @@ def git_store(folder):
     return f"read_file({lines[1]})"
 
 
+def identity(path):
+    """What changes when anyone writes or replaces path; None while it is missing."""
+    try:
+        found = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return found.st_dev, found.st_ino, found.st_mtime_ns, found.st_size
+
+
+def absent(value, empty):
+    return empty if value is None else value
+
+
 def trust(folder, home=None):
     """List folder in agy's trustedWorkspaces and, for a linked worktree, its git store in
     permissions.allow; False when both are there already.
@@ -57,41 +72,50 @@ def trust(folder, home=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        # One flakelab writer at a time; a running agy re-reads the file before each of its saves.
+        # The lock flakelab's activation (agySettings) takes too. agy takes none: a save of its own
+        # between the read and the replace changes the file's identity, and the merge starts over.
         fcntl.flock(directory, fcntl.LOCK_EX)
-        try:
-            text = path.read_text()
-        except FileNotFoundError:
-            text = ""
-        try:
-            value = json.loads(text) if text.strip() else {}
-        except ValueError as error:
-            raise Refusal(f"{path} is not valid JSON ({error}); nothing was started") from None
-        listed = value.get("trustedWorkspaces", []) if isinstance(value, dict) else None
-        permissions = value.get("permissions", {}) if isinstance(value, dict) else None
-        allowed = permissions.get("allow", []) if isinstance(permissions, dict) else None
-        if not isinstance(listed, list) or not isinstance(allowed, list):
-            raise Refusal(f"{path} has no trustedWorkspaces or permissions.allow list agy could read; "
-                          "nothing was started")
-        if folder in listed and (not grant or grant in allowed):
-            return False
-        if folder not in listed:
-            value["trustedWorkspaces"] = [*listed, folder]
-        if grant and grant not in allowed:
-            value["permissions"] = {**permissions, "allow": [*allowed, grant]}
-        stream = tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".settings.json.", delete=False)
-        try:
-            with stream:
-                os.fchmod(stream.fileno(), 0o600)
-                json.dump(value, stream, indent=2)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(stream.name, path)
-        except BaseException:
-            Path(stream.name).unlink(missing_ok=True)
-            raise
-        return True
+        for _ in range(5):
+            seen = identity(path)
+            try:
+                text = path.read_bytes().decode()
+            except FileNotFoundError:
+                text = ""
+            except UnicodeDecodeError:
+                raise Refusal(f"{path} is not UTF-8 text; nothing was started") from None
+            try:
+                value = json.loads(text) if text.strip() else {}
+            except ValueError as error:
+                raise Refusal(f"{path} is not valid JSON ({error}); nothing was started") from None
+            # null counts as absent, as the activation reads it.
+            listed = absent(value.get("trustedWorkspaces"), []) if isinstance(value, dict) else None
+            permissions = absent(value.get("permissions"), {}) if isinstance(value, dict) else None
+            allowed = absent(permissions.get("allow"), []) if isinstance(permissions, dict) else None
+            if not isinstance(listed, list) or not isinstance(allowed, list):
+                raise Refusal(f"{path} has no trustedWorkspaces or permissions.allow list agy could read; "
+                              "nothing was started")
+            if folder in listed and (not grant or grant in allowed):
+                return False
+            if folder not in listed:
+                value["trustedWorkspaces"] = [*listed, folder]
+            if grant and grant not in allowed:
+                value["permissions"] = {**permissions, "allow": [*allowed, grant]}
+            stream = tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".settings.json.", delete=False)
+            try:
+                with stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    json.dump(value, stream, indent=2)
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if identity(path) != seen:
+                    continue
+                os.replace(stream.name, path)
+                os.fsync(directory)
+                return True
+            finally:
+                Path(stream.name).unlink(missing_ok=True)
+        raise Refusal(f"{path} changed under every one of five merges; nothing was started")
     finally:
         os.close(directory)
 
@@ -136,6 +160,9 @@ def clean_env(cwd, keep_tmux=False):
 # The running agy.
 
 def conversation_process(procs, pid):
+    fields = procs.stat(pid)
+    if not fields or fields[0] in ("Z", "X"):  # a zombie holds nothing and runs no turn
+        return False
     words = procs.argv(pid)
     return procs.tool(pid) == "agy" and not (words[1:2] and words[1] in session_map.AGY_TOOLS)
 
@@ -169,43 +196,94 @@ def state_dir():
     return (runtime if runtime.is_dir() else session_map.home_dir() / ".local/state") / "flakelab-agy"
 
 
-def hook(stream=None):
-    """The plugin's PreInvocation and Stop handler: the conversation's turn state, by its id.
+def state_file(session, pid, start):
+    """One agy process's turn state for one conversation: another process's hooks never write it."""
+    return state_dir() / f"{session}.{pid}.{start}.json"
 
-    Fails open. agy waits for its Stop handlers before it ends a turn, so this only writes a
-    small file; `{}` neither injects a step nor keeps the turn going.
+
+def record(session, pid, start, state, event, reason=None):
+    directory = state_dir()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = directory / f".{session}.{os.getpid()}.{threading.get_ident()}"
+    temporary.write_text(json.dumps({"state": state, "event": event, "reason": reason, "pid": pid,
+                                     "start": start, "time": time.time()}))
+    target = state_file(session, pid, start)
+    os.replace(temporary, target)
+    return target
+
+
+def hook(stream=None):
+    """The plugin's PreInvocation and Stop handler: the turn state of the agy process that runs it.
+
+    Fails open, and writes only for agy's own conversation process with a known start. agy waits
+    for its Stop handlers before it ends a turn, so this only writes a small file.
     """
+    name = None
     try:
         event = json.load(stream or sys.stdin)
         session, name = event.get("conversationId"), event.get("hookEventName")
         if isinstance(session, str) and UUID.fullmatch(session) and name in ("PreInvocation", "Stop"):
             procs = session_map.Procs()
             agy = next((pid for pid in procs.ancestors(os.getpid()) if procs.tool(pid) == "agy"), None)
-            directory = state_dir()
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            temporary = directory / f".{session}.{os.getpid()}"
-            temporary.write_text(json.dumps({
-                "state": "idle" if name == "Stop" and event.get("fullyIdle") is True else "working",
-                "event": name, "reason": event.get("terminationReason"), "pid": agy,
-                "start": procs.start(agy) if agy else None, "time": time.time()}))
-            os.replace(temporary, directory / f"{session}.json")
+            start = procs.start(agy) if agy and conversation_process(procs, agy) else None
+            if start is not None:
+                record(session, agy, start, "idle" if name == "Stop" and event.get("fullyIdle") is True else "working",
+                       name, event.get("terminationReason"))
+                # Earlier processes' files of this conversation; the folder is cleared at boot anyway.
+                for path in state_dir().glob(f"{session}.*.json"):
+                    pid, _, began = path.name.removeprefix(session + ".").removesuffix(".json").partition(".")
+                    if not pid.isdigit() or str(procs.start(int(pid))) != began:
+                        path.unlink(missing_ok=True)
     except Exception:  # A hook never breaks agy's turn.
         pass
-    print("{}")
+    # hooks.md: a Stop handler's decision is required, and any value but "continue" lets the turn end.
+    print('{"decision": "stop"}' if name == "Stop" else "{}")
     return 0
 
 
 def turn(session, pid, procs):
     """What this agy process's own hooks last said; starting before its first turn."""
+    start = procs.start(pid)
+    if start is None:
+        return {"state": "unknown"}
     try:
-        value = json.loads((state_dir() / f"{session}.json").read_text())
+        value = json.loads(state_file(session, pid, start).read_text())
     except (OSError, ValueError):
-        value = None
-    if not isinstance(value, dict) or value.get("pid") != pid or value.get("start") != procs.start(pid):
+        return {"state": "starting"}
+    if not isinstance(value, dict) or value.get("pid") != pid or value.get("start") != start:
         return {"state": "starting"}
     if value.get("state") not in ("idle", "working"):
         return {"state": "unknown"}
     return {"state": value["state"], "reason": value.get("reason"), "updated": value.get("time")}
+
+
+def sending(observed):
+    """Mark the lane working before text goes in, so no reader takes the last turn's idle for the
+    next; the undo for a send Herdr refused. A hook that wrote since wins over both."""
+    session, pid, start = observed.get("session"), observed.get("pid"), observed.get("start")
+    if not (session and pid and start is not None):
+        return lambda: None
+    path = state_file(session, pid, start)
+    try:
+        previous = path.read_bytes()
+    except OSError:
+        previous = None
+    marked = record(session, pid, start, "working", "send").read_bytes()
+
+    def undo():
+        try:
+            if path.read_bytes() != marked:
+                return
+        except OSError:
+            return
+        if previous is None:
+            path.unlink(missing_ok=True)
+            return
+        temporary = path.with_name(f".{path.name}.{os.getpid()}")
+        temporary.write_bytes(previous)
+        os.replace(temporary, path)
+
+    return undo
 
 
 def observe(root, procs=None):
@@ -262,31 +340,62 @@ def herdr_state(observed, terminal):
     return observed["state"]
 
 
-def herdr_type(core, row, text):
-    """Paste text and press Enter in an idle agy's Herdr terminal; Herdr refuses one that shows a dialog."""
-    result = core.call("terminal.send", {"terminal": row["terminal"], "text": text})
+def herdr_type(core, row, text, native):
+    """Paste text and press Enter in an idle agy's Herdr terminal; Herdr refuses one that shows a dialog.
+
+    Herdr's precondition takes idle or working only, and agy reports done after each turn
+    (measured, agy 1.5.28, herdr-core 0.1.22): idle is required only where agy reports it.
+    """
+    params = {"terminal": row["terminal"], "text": text}
+    if native.get("status") == "idle":
+        params["if"] = "idle"
+    undo = sending(native)
+    try:
+        result = core.call("terminal.send", params)
+    except BaseException:
+        undo()
+        raise
     return {"session": row.get("session"), "submitted": True, "started": result.get("started")}
 
 
 # ---------------------------------------------------------------------------
 # The tmux host: a window of the agents session that `flakelab sessions --start agy` marked.
 
-EXEC = "/lib/agy_lane.py exec -- agy"
+# The window command flakelab writes, from this generation's scripts or an earlier one's.
+COMMAND = re.compile(r'"?exec python3 ((?:\\.|\S)+)/agy_lane\.py exec -- agy(?: |"?$)')
+STORE_LIB = re.compile(r"/nix/store/[0-9a-z]{32}-scripts/lib")
+RULE = re.compile(r"\u2500{10,}")
+GRAY = re.compile(r"\x1b\[90m[^\x1b]*")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 def tmux(*words):
     return subprocess.run(["tmux", *words], capture_output=True, text=True, timeout=10, check=True).stdout
 
 
+def keys(pane, *words):
+    subprocess.run(["tmux", "send-keys", "-t", pane, *words], check=True, timeout=10)
+
+
+def lane_command(command):
+    """flakelab's own window command: this script's folder as zsh quotes it, or a store generation's."""
+    match = COMMAND.match(command)
+    quoted = re.sub(r"([^A-Za-z0-9_./+-])", r"\\\1", str(LIB))
+    return bool(match) and (match[1] == quoted or bool(STORE_LIB.fullmatch(match[1])))
+
+
 def tmux_lane(target):
     """The agy lane whose window id or conversation is target: observe() with window, pane and folder."""
-    rows = tmux("list-panes", "-s", "-t", os.environ.get("FLAKELAB_TMUX_SESSION", "agents"), "-F",
-                "\x1f".join(("#{window_id}", "#{window_panes}", "#{pane_id}", "#{pane_pid}", "#{pane_in_mode}",
-                             "#{@flakelab_session}", "#{pane_start_command}")))
+    try:
+        rows = tmux("list-panes", "-s", "-t", os.environ.get("FLAKELAB_TMUX_SESSION", "agents"), "-F",
+                    "\x1f".join(("#{window_id}", "#{window_panes}", "#{pane_id}", "#{pane_pid}", "#{pane_in_mode}",
+                                 "#{pane_dead}", "#{@flakelab_session}", "#{pane_start_command}")))
+    except subprocess.CalledProcessError:  # no agents session, so no lane
+        return None
     procs = session_map.Procs()
     for line in rows.splitlines():
-        window, panes, pane, pid, mode, mark, command = (line.split("\x1f", 6) + [""] * 7)[:7]
-        if not mark.startswith("agy:") or EXEC not in command or not pid.isdigit():
+        window, panes, pane, pid, mode, dead, mark, command = (line.split("\x1f", 7) + [""] * 8)[:8]
+        if not mark.startswith("agy:") or dead == "1" or not lane_command(command) or not pid.isdigit():
             continue
         observed, marked = observe(int(pid), procs), mark.removeprefix("agy:")
         if target not in (window, marked, observed.get("session")):
@@ -299,18 +408,42 @@ def tmux_lane(target):
             folder = os.readlink(procs.root / str(observed["pid"]) / "cwd")
         except (OSError, TypeError):
             folder = ""
+        # A named lane whose agy holds no conversation (yet, or a new one) is not that lane: never idle.
         return {**observed, "session": observed.get("session") or marked or None,
+                "unnamed": bool(marked) and not observed.get("session"),
                 "window": window, "pane": pane, "in_mode": mode == "1", "cwd": folder}
     return None
 
 
+def screen(pane):
+    """The pane's lines without colour, and the text in agy's input box without its gray placeholder.
+
+    Measured on agy 1.5.28: the input box is the line between the last two rules; the footer is
+    `? for shortcuts` while the box is empty, and `esc to cancel` under a command's completion list.
+    """
+    raw = tmux("capture-pane", "-p", "-e", "-t", pane).rstrip().splitlines()
+    lines = [ANSI.sub("", line).rstrip() for line in raw]
+    rules = [index for index, line in enumerate(lines) if RULE.fullmatch(line.strip())]
+    box = None
+    if len(rules) >= 2:
+        typed = [ANSI.sub("", GRAY.sub("", line)) for line in raw[rules[-2] + 1:rules[-1]]]
+        box = "\n".join(line.removeprefix(">").strip() for line in typed).strip()
+    return {"lines": lines, "box": box, "after": lines[rules[-1] + 1:] if rules else []}
+
+
 def tmux_state(lane):
-    """The hooks' state; idle only while agy shows its prompt footer, which a dialog or picker replaces."""
+    """The hooks' state; idle only while agy shows its empty input box and prompt footer, which a
+    dialog, a picker or a draft replaces."""
     if lane["state"] not in ("idle", "starting"):
         return lane["state"]
-    screen = tmux("capture-pane", "-p", "-t", lane["pane"]).rstrip().splitlines()
-    # Measured on agy 1.5.28: the input box's last line. No hook has run in a new or resumed agy yet.
-    if not lane["in_mode"] and screen and screen[-1].lstrip().startswith("? for shortcuts"):
+    try:
+        seen = screen(lane["pane"])
+    except subprocess.CalledProcessError:  # the pane is gone
+        return "exited"
+    footer = seen["lines"][-1].lstrip() if seen["lines"] else ""
+    # No hook has run in a new or resumed agy yet, so the screen alone says it waits for input.
+    if (not lane.get("unnamed") and not lane["in_mode"] and footer.startswith("? for shortcuts")
+            and seen["box"] == ""):
         return "idle"
     return "blocked" if lane["state"] == "idle" else "starting"
 
@@ -332,20 +465,33 @@ def tmux_wait(target, seconds):
 
 
 def tmux_close(target):
-    """Type /exit into an idle agy lane, wait for agy to end; print its folder and conversation."""
+    """Type /exit into an idle agy lane's empty input box, wait for agy to end; print its folder and conversation."""
     lane = tmux_lane(target)
     if not lane:
         raise Refusal(f"not closed: no agy lane of flakelab holds {target}")
     state = tmux_state(lane)
     if state != "idle":
         raise Refusal(f"not closed: {target} is {state}")
-    subprocess.run(["tmux", "send-keys", "-t", lane["pane"], "-l", "/exit"], check=True, timeout=10)
+    keys(lane["pane"], "-l", "/exit")
     time.sleep(1)
-    # The same agy, still idle by its hooks, or no Enter: a turn that began since keeps the input.
-    again = observe(lane["pid"])
-    if (again.get("pid"), again.get("start"), again["state"]) != (lane["pid"], lane["start"], lane["state"]):
-        raise Refusal(f"not closed: agy changed while /exit was typed; Enter was not sent to {lane['window']}")
-    subprocess.run(["tmux", "send-keys", "-t", lane["pane"], "Enter"], check=True, timeout=10)
+    # Enter only into the same agy, still idle by its hooks, out of copy mode, whose box holds
+    # just /exit under its completion list: a dialog, a turn or a draft since would take it.
+    try:
+        seen = screen(lane["pane"])
+    except subprocess.CalledProcessError:
+        seen = {"lines": [], "box": None, "after": []}
+    try:
+        again = tmux_lane(lane["window"])  # last, nearest the Enter
+    except Refusal:  # another conversation or a second pane
+        again = None
+    footer = seen["lines"][-1].lstrip() if seen["lines"] else ""
+    if (not again or any(again.get(key) != lane.get(key) for key in ("pid", "start", "session", "state"))
+            or again["in_mode"] or seen["box"] != "/exit" or not footer.startswith("esc to cancel")
+            or not (seen["after"][:1] and seen["after"][0].startswith("> /exit"))):
+        if not (again or lane)["in_mode"] and (seen["box"] or "").endswith("/exit"):
+            keys(lane["pane"], *["BSpace"] * len("/exit"))
+        raise Refusal(f"not closed: {lane['window']} changed while /exit was typed; Enter was not sent")
+    keys(lane["pane"], "Enter")
     deadline = time.monotonic() + 15
     while session_map.Procs().start(lane["pid"]) == lane["start"]:
         if time.monotonic() >= deadline:

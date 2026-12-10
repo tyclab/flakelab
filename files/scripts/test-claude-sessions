@@ -456,6 +456,7 @@ at_tty() {
 at_tty '\e[B\r\r' env PATH="${TMUXBIN}:${PATH}" zsh -c "cd ${(q)WORK} && ${(q)CMD} --start --detach"
 check "--start with no tool asks, and starts" "${RC}" "0"
 contains "the tools are offered" "${OUT}" "codex   Codex"
+contains "agy by its name" "${OUT}" "agy     Antigravity CLI"
 contains "the second is picked" "${OUT}" "? Start which tool? › codex"
 contains "the directory defaults to here" "${OUT}" "? In which directory? › ${WORK}"
 contains "and the command it amounts to is printed" "${OUT}" "→ flakelab sessions --start codex '${WORK}' --detach"
@@ -1609,7 +1610,7 @@ mk_agy
 mk_proc 8801 "${WORK}" 1
 print -r -- agy > "${PROC}/8801/comm"
 printf 'agy\0mcp\0' > "${PROC}/8801/cmdline"
-hook_state() { mkdir -p "${BASE}/run/flakelab-agy"; jq -nc --arg s "$1" '{state:$s,event:"Stop",pid:8800,start:0}' > "${BASE}/run/flakelab-agy/${SID_G}.json" }
+hook_state() { mkdir -p "${BASE}/run/flakelab-agy"; jq -nc --arg s "$1" '{state:$s,event:"Stop",pid:8800,start:0}' > "${BASE}/run/flakelab-agy/${SID_G}.8800.0.json" }
 cat > "${AGYBIN}/tmux" <<'STUB'
 #!/usr/bin/env zsh
 US=$'\x1f'
@@ -1625,7 +1626,9 @@ case "$1 $2" in
   "list-panes -a") cat "${AGY_PANES_A}" ;;
   "list-panes -s") cat "${AGY_PANES}" ;;
   "capture-pane -p") cat "${AGY_CAPTURE}" ;;
-  "send-keys -t") [[ "$*" == *" Enter" ]] && rm -f "${FLAKELAB_PROC_ROOT}/8800/stat" ;;
+  "send-keys -t")
+    [[ "$*" == *" -l /exit" && -n "${AGY_CAPTURE_TYPED:-}" ]] && cp "${AGY_CAPTURE_TYPED}" "${AGY_CAPTURE}"
+    [[ "$*" == *" Enter" ]] && rm -f "${FLAKELAB_PROC_ROOT}/8800/stat" ;;
   "select-window "*|"switch-client "*|"set-hook "*) ;;
   *) print -r -- "$*" >> "${AGY_UNKNOWN}"; exit 1 ;;
 esac
@@ -1638,9 +1641,13 @@ export AGY_TMUX_LOG="${BASE}/agy-tmux.log" AGY_CREATED="${BASE}/agy-created" AGY
   AGY_CAPTURE="${BASE}/agy-capture" AGY_UNKNOWN="${BASE}/agy-unknown" XDG_RUNTIME_DIR="${BASE}/run"
 : > "${AGY_TMUX_LOG}"; : > "${AGY_CREATED}"; : > "${AGY_MARKS}"; : > "${AGY_UNKNOWN}"
 : > "${AGY_WINDOWS}"
-print -r -- "@20${US}1${US}%40${US}8800${US}0${US}agy:${SID_G}${US}exec python3 ${SCRIPT_DIR}/lib/agy_lane.py exec -- agy -i go" > "${AGY_PANES}"
+print -r -- "@20${US}1${US}%40${US}8800${US}0${US}0${US}agy:${SID_G}${US}exec python3 ${SCRIPT_DIR}/lib/agy_lane.py exec -- agy -i go" > "${AGY_PANES}"
 print -r -- "8800${US}agents${US}@20${US}agy-lane${US}agy:${SID_G}${US}" > "${AGY_PANES_A}"
-printf 'reply\n────\n> \n────\n? for shortcuts                 auto · Gemini 4 Hydrogen · low\n' > "${AGY_CAPTURE}"
+# agy 1.5.28's screens: the empty input box between two rules, and /exit typed into it.
+AGY_RULE="$(printf '─%.0s' {1..40})"
+AGY_EMPTY="reply"$'\n'"${AGY_RULE}"$'\n'"> "$'\e[90m'"Auto mode: edits & safe commands auto-approved"$'\e[39m\n'"${AGY_RULE}"$'\n'"? for shortcuts                 auto · Gemini 4 Hydrogen · low"
+print -r -- "${AGY_EMPTY}" > "${AGY_CAPTURE}"
+print -rl -- reply "${AGY_RULE}" "> /exit" "${AGY_RULE}" "> /exit  Exit the CLI" "esc to cancel        auto · Gemini 4 Hydrogen · low" > "${BASE}/agy-typed"
 run_agy() { OUT="$(PATH="${AGYBIN}:${PATH}" FAKE_PGREP_AGY="8800 8801" "${CMD}" "$@" 2>"${BASE}/err")"; RC=$?; ERR="$(<"${BASE}/err")"; }
 
 print -r -- '{"theme":"dark","trustedWorkspaces":["/elsewhere"]}' > "${AGYCLI}/settings.json"
@@ -1664,7 +1671,12 @@ check "and starts no window" "$(<"${AGY_CREATED}")" ""
 run_agy --start agy "${WORK}" --trust --detach
 check "--trust is not for agy" "${RC}" "2"
 print -r -- "{\"trustedWorkspaces\":[\"${WORK:A}\"]}" > "${AGYCLI}/settings.json"
-print -r -- "@20${US}agy-lane${US}agy:${SID_G}${US}1${US}exec python3 lib/agy_lane.py exec -- agy" > "${AGY_WINDOWS}"
+rm -rf "${PROC}/8800"
+run_agy --start agy "${WORK}" --prompt "go" --detach
+check "an agy that ends before it names its conversation fails the start" "${RC}" "1"
+contains "and says so" "${ERR}" "agy ended before it named a conversation"
+mk_agy
+print -r -- "@20${US}agy-lane${US}agy:${SID_G}${US}1${US}exec python3 ${SCRIPT_DIR}/lib/agy_lane.py exec -- agy" > "${AGY_WINDOWS}"
 
 hook_state working
 run_agy
@@ -1676,34 +1688,44 @@ check "a working agy is not closed" "${RC}" "1"
 excludes "and gets no keys" "$(<"${AGY_TMUX_LOG}")" "send-keys"
 hook_state idle
 run_agy --wait "${SID_G}" --timeout 0
-check "an idle agy with its prompt showing waits as idle" "${OUT}" "{\"session\":\"${SID_G}\",\"state\":\"idle\"}"
+check "an idle agy with its prompt showing waits as idle, exit 0" "${RC} ${OUT}" "0 {\"session\":\"${SID_G}\",\"state\":\"idle\"}"
 printf 'File access\nAllow access to this file?\n> 1. Yes\n' > "${AGY_CAPTURE}"
 run_agy --wait "${SID_G}" --timeout 0
-check "without its prompt footer it is blocked" "$(jq -r .state <<<"$OUT")" "blocked"
+check "without its prompt footer it is blocked, exit 1" "${RC} $(jq -r .state <<<"$OUT")" "1 blocked"
 run_agy --close "${SID_G}"
 check "and is not closed" "${RC}" "1"
-printf 'reply\n────\n> \n────\n? for shortcuts                 auto · Gemini 4 Hydrogen · low\n' > "${AGY_CAPTURE}"
+print -r -- "${AGY_EMPTY/> /> half typed }" > "${AGY_CAPTURE}"
+run_agy --close "${SID_G}"
+check "a draft in its input box is not closed" "${RC}" "1"
+excludes "and gets no keys" "$(<"${AGY_TMUX_LOG}")" "send-keys"
+print -r -- "${AGY_EMPTY}" > "${AGY_CAPTURE}"
 run_agy --read "${SID_G}"
 contains "--read prints the agy pane" "${OUT}" "? for shortcuts"
 run_agy --save "${BASE}/agy-save.txt"
 contains "--save writes the agy line" "$(<"${BASE}/agy-save.txt")" "agy  ${WORK}  ${SID_G}"
 run_agy --resume "${BASE}/agy-save.txt"
 contains "a conversation agy has not saved here is said to start anew" "${OUT}" "agy --conversation ${SID_G}  # not saved on this box"
+: > "${WT_LOG}"
+WSL_DISTRO_NAME=flakelab FAKE_PGREP_NONE=1 run --open "${BASE}/agy-save.txt"
+excludes "--open without tmux opens no tab for it" "$(wt_rows)" "agy --conversation"
+contains "and says why" "${ERR}" "agy has no saved conversation ${SID_G}; not resumed"
 : > "${AGYCLI}/conversations/${SID_G}.db"
+WSL_DISTRO_NAME=flakelab FAKE_PGREP_NONE=1 run --open "${BASE}/agy-save.txt"
+contains "once saved it opens a tab" "$(wt_rows)" "--cd ${WORK} -- agy --conversation ${SID_G}"
 run_agy --resume "${BASE}/agy-save.txt"
 contains "--resume reopens it by its id in its folder" "${OUT}" "cd ${(q)WORK} && agy --conversation ${SID_G}"
 : > "${AGY_TMUX_LOG}"
-run_agy --close "${SID_G}"
+AGY_CAPTURE_TYPED="${BASE}/agy-typed" run_agy --close "${SID_G}"
 check "an idle agy closes" "${RC}" "0"
 check "by /exit, then Enter" "$(grep send-keys "${AGY_TMUX_LOG}" | paste -sd'|')" "send-keys -t %40 -l /exit|send-keys -t %40 Enter"
 check "and prints what reopens it" "${OUT}" "cd ${(q)WORK} && agy --conversation ${SID_G}"
 rm -rf "${PROC}/8800"
 GONE_G=6f1c0d2e-9999-4a2b-8c3d-00000000000a
 : > "${AGYCLI}/conversations/${GONE_G}.db"
-jq -nc --arg a "$SID_G" --arg b "$GONE_G" --arg w "file://${WORK}" \
+jq -nc --arg a "$SID_G" --arg b "$GONE_G" --arg w "file://${WORK// /%20}" \
   '{conversations: {($a): {summary: {WorkspaceURIs: [$w]}}, ($b): {is_internal: true, summary: {}}}}' > "${AGYCLI}/cache/conversation_metadata.json"
 run_agy --recent 1
-contains "--recent lists a stopped agy conversation in its folder" "${OUT}" "cd ${(q)WORK} && agy --conversation ${SID_G}"
+contains "--recent lists a stopped agy conversation in its folder, its URI decoded" "${OUT}" "cd ${(q)WORK} && agy --conversation ${SID_G}"
 excludes "but not agy's internal ones" "${OUT}" "${GONE_G}"
 jq -nc '{conversations: {}}' > "${AGYCLI}/cache/conversation_metadata.json"
 jq -nc --arg a "$SID_G" --arg w "${WORK}" '{($w): $a}' > "${AGYCLI}/cache/last_conversations.json"

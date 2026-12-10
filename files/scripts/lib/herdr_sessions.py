@@ -442,13 +442,15 @@ def prompt_of(args):
 
 
 def start(args, store, here=False):
+    # From the request: the launcher may have consumed the record's brief before create() returns.
+    prompted = args.tool == "agy" and bool(prompt_of(args).strip())
     with recovery.creation_lock(store):
         row = create(args, store, here)
     if here:
         return supervised_launch(store, row["key"], initial=True)
     if args.tool == "agy":
         # Outside the creation lock: other starts need not wait for this one's first turn.
-        return agy_identity(store, row, bool(row.get("initial_prompt", "").strip()), args.timeout)
+        return agy_identity(store, row, prompted, args.timeout)
     return row
 
 
@@ -565,13 +567,19 @@ def create(args, store, here=False):
 
 
 def agy_identity(store, row, prompted, seconds):
-    """Wait for the launcher to save the conversation agy holds; the lane runs on either way."""
+    """Wait for the launcher to save the conversation agy holds; the lane runs on, unless agy ended."""
     deadline = time.monotonic() + seconds
-    while prompted and not row.get("session") and row["open"] and time.monotonic() < deadline:
+    while (prompted and not row.get("session") and row["open"] and row.get("phase") != "launch_failed"
+           and time.monotonic() < deadline):
         time.sleep(0.25)
         row = store.find(row["key"])
     if row.get("session"):
         return row
+    if row.get("phase") == "launch_failed":
+        raise Refusal(f"agy ended before it named a conversation: {row.get('launch_error')}; "
+                      f"flakelab sessions --close {row['name']} removes its record")
+    if not row["open"]:
+        raise Refusal(f"agy ended before it named a conversation (exit status {row.get('exit_code')})")
     why = (f"agy named no conversation within {seconds:g} s" if prompted
            else "agy names its conversation at its first message")
     return {**row, "notice": f"{why}; the lane runs: flakelab sessions --state {row['name']}"}
@@ -883,7 +891,12 @@ def observe_agy(row, info):
         if not any(word.endswith("/herdr_sessions.py") for word in session_map.Procs().argv(info.get("pid"))):
             raise Refusal(f"Terminal {row['terminal']} runs neither agy nor its flakelab launcher. No command was sent.")
         state = "starting"
-    return {"state": state, "native": {key: observed.get(key) for key in ("session", "pid", "reason", "updated")}}
+    elif row.get("session") and not observed.get("session") and state == "idle":
+        # agy holds no conversation (yet, or a new one): not the saved one, so nothing is typed into it.
+        state = "starting"
+    status = info.get("status") if isinstance(info.get("status"), dict) else {}
+    return {"state": state, "native": {**{key: observed.get(key) for key in ("session", "pid", "start", "reason", "updated")},
+                                       "status": status.get("state")}}
 
 
 def message(row, core, text, steer=False):
@@ -896,7 +909,7 @@ def message(row, core, text, steer=False):
             raise Refusal("agy takes a message only while idle; --steer is not supported. No message sent")
         if state["state"] != "idle":
             raise Refusal("No message sent while agy is " + state["state"])
-        return agy_lane.herdr_type(core, row, text)
+        return agy_lane.herdr_type(core, row, text, state["native"])
     if state["state"] not in ("idle", "working"):
         raise Refusal("No message sent while the agent is " + state["state"])
     if row["tool"] == "claude":
@@ -945,7 +958,7 @@ def compact(row, core):
         import herdr_claude
         return herdr_claude.lifecycle(row, core, "/compact")
     if row["tool"] == "agy":
-        return agy_lane.herdr_type(core, row, "/compact")
+        return agy_lane.herdr_type(core, row, "/compact", state["native"])
     server = codex.Server()
     try:
         if codex.state_of(server, codex.read(server, row["session"])) != "idle":
@@ -1030,17 +1043,30 @@ def close(row, core, store):
         # The launcher records closed only after wait() observes native exit.
         return {**result, "state": store.find(row["key"])["phase"]}
     if row["tool"] == "agy" and state["state"] == "idle":
+        def reopen():
+            # Only this close's own intent: a record the launcher closed on agy's exit stays closed.
+            with store.edit() as rows:
+                if rows[row["key"]].get("phase") == "closing":
+                    rows[row["key"]].update(open=True, phase="running")
+
         intent("closing")
         try:
-            result = agy_lane.herdr_type(core, row, "/exit")
+            result = agy_lane.herdr_type(core, row, "/exit", state["native"])
         except RpcError:
-            # Herdr typed nothing (a dialog opened since): the lane stays open.
-            store.update(row["key"], open=True, phase="running")
+            reopen()  # Herdr typed nothing (a dialog opened since).
             raise
         # The launcher records closed once agy has exited.
         deadline = time.monotonic() + 15
         while store.find(row["key"])["phase"] == "closing" and time.monotonic() < deadline:
             time.sleep(0.25)
+        if store.find(row["key"])["phase"] == "closing":
+            try:
+                running = agy_lane.observe(terminal(core, row).get("pid"))["pid"]
+            except Refusal:  # its terminal is gone, and agy with it
+                running = None
+            if running:
+                reopen()
+                raise Refusal(f"agy has not exited after /exit; the lane stays open: flakelab sessions --read {row['name']}")
         return {**result, "submitted": "/exit", "state": store.find(row["key"])["phase"]}
     if row["tool"] in ("claude", "agy"):
         if row["restore_hold"].get("kind") != "launch_failure":

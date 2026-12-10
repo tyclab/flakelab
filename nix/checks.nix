@@ -369,6 +369,15 @@ in
             }
           ];
         }).config.home-manager.users.${fixture.config.flakelab.username};
+      agyEnableHm =
+        (self.nixosConfigurations.default.extendModules {
+          modules = [
+            {
+              flakelab.agy.enable = true;
+              flakelab.questions.enable = false;
+            }
+          ];
+        }).config.home-manager.users.${fixture.config.flakelab.username};
       claudeMerge = pkgs.writeText "mcp-claude-activation" (
         nixpkgs.lib.replaceStrings [ "$HOME" ] [ "$fixtureHome" ] hm.home.activation.claudeMcpMerge.data
       );
@@ -449,11 +458,22 @@ in
         jq -e '.flakelab.Stop | map(.command) | length == 2 and (.[0] | endswith("/bin/agy-hook")) and (.[1] | endswith("/bin/notify --agy"))' ${
           agyOnlyHm.home.file.".gemini/config/plugins/flakelab/hooks.json".source
         }
+        # agy.enable alone: the plugin with its hooks, and no rule file it would leave empty.
+        jq -e '.flakelab.Stop | length == 1' ${
+          agyEnableHm.home.file.".gemini/config/plugins/flakelab/hooks.json".source
+        }
+        test "${
+          if (agyEnableHm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".enable or false) then
+            "1"
+          else
+            "0"
+        }" = "0"
         agyHook="$(jq -r '.flakelab.Stop[0].command' "$hooks")"
         mkdir -p "$TMPDIR/run"
+        # Run outside agy: the decision agy's Stop hooks must answer, and no state for a process that is no agy.
         test "$(echo '{"hookEventName": "Stop", "conversationId": "0f1a7316-b4c8-4ae4-a724-884beade03d4", "fullyIdle": true}' \
-          | XDG_RUNTIME_DIR="$TMPDIR/run" "$agyHook")" = "{}"
-        jq -e '.state == "idle"' "$TMPDIR/run/flakelab-agy/0f1a7316-b4c8-4ae4-a724-884beade03d4.json"
+          | XDG_RUNTIME_DIR="$TMPDIR/run" "$agyHook")" = '{"decision": "stop"}'
+        test ! -e "$TMPDIR/run/flakelab-agy"
         test "$(echo 'not json' | XDG_RUNTIME_DIR="$TMPDIR/run" "$agyHook")" = "{}"
         toml2json ${codexSettings} | jq -e '.developer_instructions | contains("the recommendation with its reason on its") and (contains("AskUserQuestion") | not)'
         config="$(grep -o '/nix/store/[^ ]*-flakelab-mcp.json' "$(jq -r .mcpServers.fixture.command "$fixtureHome/.claude.json")")"
@@ -977,6 +997,7 @@ in
         nativeBuildInputs = [
           pkgs.bash
           pkgs.jq
+          pkgs.util-linux
         ];
       }
       ''
@@ -1010,6 +1031,17 @@ in
         test "$(stat -c %a "$settings")" = 600
         test "$(stat -c %a "$dir")" = 700
         test "$(ls -A "$dir")" = settings.json
+
+        echo "it waits for the folder's lock, which flakelab sessions takes for its own merge"
+        fresh locked
+        mkdir -p "$dir"
+        flock "$dir" sh -c 'touch held; sleep 1; echo released >> order' &
+        until [ -e held ]; do sleep 0.05; done
+        bash -euo pipefail ${entryBare}
+        echo activated >> order
+        wait
+        test "$(cat order)" = "$(printf 'released\nactivated')"
+        jq -e '. == {"permissions":{"allow":['"$nix"']}}' "$settings" > /dev/null
 
         echo "an empty file heals the same way"
         fresh empty

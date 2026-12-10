@@ -1091,6 +1091,9 @@ open_tabs() {
         print -ru2 -- "wt.exe failed for ${cwd} ${sid}"
       fi
     else
+      if [[ "$tool" == agy ]] && ! agy_saved "$sid"; then
+        print -ru2 -- "agy has no saved conversation ${sid}; not resumed"; continue
+      fi
       resume_args "$tool" "$sid" "$group" "$profile"
       open_tab_command "${cwd:t}" "$tab_cwd" "${RESUME_ARGS[@]}" </dev/null >/dev/null 2>&1 &&
         (( ++n )) || print -ru2 -- "wt.exe failed for ${cwd} ${sid}"
@@ -1157,6 +1160,8 @@ print_recent() {
     [[ "$sid" =~ '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' && -z "${live[agy${US}${sid}${US}]:-}" ]] || continue
     [[ ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
     cwd="$(jq -r --arg id "$sid" '.conversations[$id] // {} | if .is_internal == true then "-" else (.summary.WorkspaceURIs[0]? // "" | ltrimstr("file://")) end' "$agy_meta" 2>/dev/null)"
+    # A percent-encoded URI path (measured, agy 1.5.28: a space as %20, % as %25).
+    cwd="${cwd//\\/\\\\}"; cwd="${(g::)${cwd//\%/\\x}}"
     [[ "$cwd" == - ]] && continue
     [[ -n "$cwd" ]] || cwd="$(jq -r --arg id "$sid" 'first(to_entries[] | select(.value == $id) | .key) // ""' "$agy_last" 2>/dev/null)"
     recent_add "$f" agy "$cwd" "$sid"
@@ -1196,7 +1201,7 @@ tilde() { [[ "$1" == "$HOME" || "$1" == "$HOME"/* ]] && print -r -- "~${1#$HOME}
 ask_start() {
   local t
   local -a labels=()
-  typeset -A name=(claude 'Claude Code' codex 'Codex')
+  typeset -A name=(claude 'Claude Code' codex 'Codex' agy 'Antigravity CLI')
   have_tmux || { print -ru2 -- "Error: --start needs tmux on PATH"; return 2 }
   for t in "${TOOLS[@]}"; do
     if command -v "${TOOL_PROC[$t]}" >/dev/null 2>&1; then
@@ -1253,7 +1258,7 @@ start_claude_lane() {
 # its window runs agy through lib/agy_lane.py without the caller's agent identity. The window is marked
 # agy: at once, and agy:<id> once agy holds its conversation, within --timeout of a first prompt.
 start_agy_lane() {
-  local dir="$1" name="$2" wid pid sid=""
+  local dir="$1" name="$2" wid pid sid="" named=""
   local -a command=(python3 "${SCRIPT_DIR}/lib/agy_lane.py" exec -- agy)
   $LANE_TRUST && { print -ru2 -- "Error: --trust is for --start codex; flakelab adds agy's folder to its trustedWorkspaces"; return 2 }
   command -v agy >/dev/null 2>&1 || { print -ru2 -- "Error: agy is not on PATH"; return 2 }
@@ -1275,7 +1280,12 @@ start_agy_lane() {
   mark_caller "$wid"
   if [[ -n "$LANE_PROMPT$LANE_PROMPT_FILE" ]]; then
     pid="$(tmux display-message -p -t "$wid" '#{pane_pid}' 2>/dev/null)"
-    [[ "$pid" == <-> ]] && sid="$(agy_lane wait "$pid" "${WAIT_SECONDS:-30}" | jq -r '.session // empty' 2>/dev/null)"
+    [[ "$pid" == <-> ]] && named="$(agy_lane wait "$pid" "${WAIT_SECONDS:-30}")"
+    sid="$(print -r -- "$named" | jq -r '.session // empty' 2>/dev/null)"
+    if [[ -z "$sid" && "$(print -r -- "$named" | jq -r '.state // empty' 2>/dev/null)" == exited ]]; then
+      print -ru2 -- "Error: agy ended before it named a conversation; its window ${name} (${wid}) closed with it"
+      return 1
+    fi
   fi
   if [[ -n "$sid" ]]; then
     tmux set-option -w -t "$wid" @flakelab_session "agy:${sid}" >/dev/null 2>&1 ||

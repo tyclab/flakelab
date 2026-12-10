@@ -1460,6 +1460,35 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.store.read()["sessions"], before)
         self.assertNotIn("terminal.run", [method for method, _ in self.core.calls])
 
+    def test_agy_start_waits_for_a_brief_its_launcher_already_took_from_the_record(self):
+        brief = self.base / "brief.md"
+        brief.write_text("the brief")
+        for values in ({}, {"prompt": None, "prompt_file": str(brief)}):
+            with self.subTest(values=values), patch.object(hs, "create", return_value={"key": "k", "initial_prompt": ""}), \
+                    patch.object(hs, "agy_identity") as identity:
+                hs.start(self.agy_args(**values), self.store)
+            self.assertIs(identity.call_args.args[2], True)
+
+    def test_agy_start_reports_an_agy_that_ended_before_naming_a_conversation(self):
+        row = {**self.row, "tool": "agy", "session": None, "phase": "launching"}
+        self.store.put(row)
+        naps = []
+
+        def nap(_):
+            naps.append(1)
+            self.assertLess(len(naps), 5, "waited out --timeout")
+            if len(naps) == 1:
+                self.store.update(row["key"], phase="launch_failed", launch_error="agy: exit status 1")
+
+        with patch.object(hs.time, "sleep", side_effect=nap), patch.object(hs.time, "monotonic", return_value=0), \
+                self.assertRaisesRegex(hs.Refusal, "agy ended before it named a conversation: agy: exit status 1"):
+            hs.agy_identity(self.store, self.store.find(row["key"]), True, 30)
+        self.store.update(row["key"], phase="launching")
+        naps.clear()
+        with patch.object(hs.time, "sleep", side_effect=lambda _: self.store.exited(row["key"], 1)), \
+                patch.object(hs.time, "monotonic", return_value=0), self.assertRaisesRegex(hs.Refusal, "exit status 1"):
+            hs.agy_identity(self.store, self.store.find(row["key"]), True, 30)
+
     def agy_lane_row(self):
         row = {**self.row, "tool": "agy", "session": AGY, "parent": None, "parent_key": None, "model": None,
                "effort": None}
@@ -1510,6 +1539,34 @@ class Sessions(unittest.TestCase):
         self.assertEqual(sent, ["next", "/compact", "/exit"])
         self.assertEqual((closed["state"], self.store.find(row["key"])["open"]), ("closed", False))
 
+    def test_agy_types_under_herdrs_idle_precondition_where_agy_reports_idle(self):
+        row, sent = self.agy_lane_row()
+        params = []
+        original = self.core.call
+
+        def call(method, values):
+            if method == "terminal.send":
+                params.append({key: value for key, value in values.items() if key != "text"})
+            return original(method, values)
+
+        with patch.object(self.core, "call", side_effect=call), self.agy_state("idle"):
+            for status, guard in (("idle", {"if": "idle"}), ("done", {})):
+                self.core.info["status"] = {"app": "antigravity", "state": status}
+                hs.message(row, self.core, "next")
+                self.assertEqual(params.pop(), {"terminal": row["terminal"], **guard})
+        self.assertEqual(sent, ["next", "next"])
+
+    def test_a_named_agy_lane_whose_agy_holds_no_conversation_is_not_idle(self):
+        row, sent = self.agy_lane_row()
+        self.core.info["status"] = {"app": "antigravity", "state": "idle"}
+        with self.agy_state("starting", session=None):
+            for verb in (lambda: hs.message(row, self.core, "next"), lambda: hs.compact(row, self.core),
+                         lambda: hs.close(row, self.core, self.store)):
+                with self.subTest(verb=verb), self.assertRaisesRegex(hs.Refusal, "starting"):
+                    verb()
+        self.assertEqual(sent, [])
+        self.assertTrue(self.store.find(row["key"])["open"])
+
     def test_an_agy_lane_without_agy_is_starting_only_while_its_launcher_runs(self):
         row, sent = self.agy_lane_row()
         self.core.info["status"] = None
@@ -1539,6 +1596,51 @@ class Sessions(unittest.TestCase):
             hs.close(row, self.core, self.store)
         saved = self.store.find(row["key"])
         self.assertEqual((sent, saved["open"], saved["phase"]), (["/exit"], True, "running"))
+
+    def test_agy_close_leaves_a_record_its_launcher_closed_and_reopens_one_whose_agy_runs_on(self):
+        row, sent = self.agy_lane_row()
+        original = self.core.call
+
+        def exited_then_refused(method, params):
+            if method == "terminal.send":
+                self.store.exited(row["key"], 0)
+                raise hs.RpcError({"data": {"kind": "blocked"}, "message": "terminal is blocked"})
+            return original(method, params)
+
+        with self.agy_state("idle"), patch.object(self.core, "call", side_effect=exited_then_refused), \
+                self.assertRaises(hs.RpcError):
+            hs.close(row, self.core, self.store)
+        saved = self.store.find(row["key"])
+        self.assertEqual((saved["open"], saved["phase"]), (False, "closed"))
+
+        self.store.update(row["key"], open=True, phase="running")
+        clock = iter(range(0, 100, 5))
+
+        def ignored(method, params):
+            if method == "terminal.send":
+                sent.append(params["text"])
+                return {"started": True}
+            return original(method, params)
+
+        with self.agy_state("idle"), patch.object(self.core, "call", side_effect=ignored), \
+                patch.object(hs.time, "sleep"), patch.object(hs.time, "monotonic", side_effect=lambda: next(clock)), \
+                self.assertRaisesRegex(hs.Refusal, "has not exited after /exit"):
+            hs.close(row, self.core, self.store)
+        saved = self.store.find(row["key"])
+        self.assertEqual((sent[-1], saved["open"], saved["phase"]), ("/exit", True, "running"))
+
+        # agy ended with its terminal before the launcher recorded it: nothing to reopen.
+        clock = iter(range(0, 100, 5))
+
+        def gone(method, params):
+            if method == "terminal.get" and sent[-1:] == ["/exit"] and len(sent) == 2:
+                raise hs.RpcError({"data": {"kind": "not_found"}, "message": "no terminal t1"})
+            return ignored(method, params)
+
+        with self.agy_state("idle"), patch.object(self.core, "call", side_effect=gone), \
+                patch.object(hs.time, "sleep"), patch.object(hs.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(hs.close(row, self.core, self.store)["state"], "closing")
+        self.assertEqual(self.store.find(row["key"])["phase"], "closing")
 
     def test_agy_wait_polls_its_hooks_until_the_turn_ends(self):
         row, _ = self.agy_lane_row()

@@ -84,10 +84,13 @@ in
       version = "1.0.0";
     };
   };
-  home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md" = lib.mkIf agyPlugin {
-    source = flakelab.agentInstructions.agy;
-  };
-  # The turn state `flakelab sessions` reads for an agy lane, by conversation id, and the push
+  # Only where it says something: agy.enable alone gives the plugin its hooks and no rule.
+  home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md" =
+    lib.mkIf (cfg.questions.enable || cfg.agy.instructions)
+      {
+        source = flakelab.agentInstructions.agy;
+      };
+  # The turn state `flakelab sessions` reads for an agy lane, per agy process and conversation, and the push
   # (notify.enable) once a turn has fully ended. agy runs the Stop handlers in turn and ends the
   # turn after the last; each fails open, so neither can hold or break agy's turn.
   home.file.".gemini/config/plugins/flakelab/hooks.json" = lib.mkIf agyPlugin {
@@ -169,11 +172,20 @@ in
           pkgs.jq
           pkgs.coreutils
           pkgs.diffutils
+          pkgs.util-linux
         ]
       }:$PATH"
       _agyDir="$HOME/.gemini/antigravity-cli"
       _agySettings="$_agyDir/settings.json"
       _agyNew="$_agySettings.flakelab-new"
+      # The folder's lock, which `flakelab sessions --start agy` takes for its own merge.
+      _agyLock=
+      if { [ -d "$_agyDir" ] || { [ -z "$DRY_RUN_CMD" ] && mkdir -p -m 700 "$_agyDir"; }; } \
+         && exec {_agyLock}<"$_agyDir"; then
+        flock -w 60 "$_agyLock" || { exec {_agyLock}<&-; _agyLock=locked; }
+      else
+        _agyLock=
+      fi
       ${agyAllowRecord.load}
       _agyPrevAllow="$_prev"
       ${agyFoldersRecord.load}
@@ -183,7 +195,9 @@ in
       [ -s "$_agyIn" ] || _agyIn=${pkgs.writeText "empty-object.json" "{}"}
       _agyTmp="$(mktemp)"
       _agyDone=
-      if ! jq -s --argjson allow ${lib.escapeShellArg (builtins.toJSON agyAllow)} --argjson prevAllow "$_agyPrevAllow" \
+      if [ "$_agyLock" = locked ]; then
+        ${flakelabWarn} "$_agyDir stayed locked by another writer for a minute; flakelab left $_agySettings as it is."
+      elif ! jq -s --argjson allow ${lib.escapeShellArg (builtins.toJSON agyAllow)} --argjson prevAllow "$_agyPrevAllow" \
            --argjson folders ${lib.escapeShellArg (builtins.toJSON agyFolders)} --argjson prevFolders "$_agyPrevFolders" '
            def list: if . == null then [] elif type == "array" then . else error("not a list") end;
            def merge($ours; $prev): (list - ($prev - $ours)) as $kept | $kept + ($ours - $kept);
@@ -209,6 +223,7 @@ in
         ${agyAllowRecord.save}
         ${agyFoldersRecord.save}
       fi
+      case "$_agyLock" in "" | locked) ;; *) exec {_agyLock}<&- ;; esac
       rm -f "$_agyTmp" || true
     ''
   );

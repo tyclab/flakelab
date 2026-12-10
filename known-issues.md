@@ -467,13 +467,19 @@ Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).
   is idle.
 - **`starting` until the first turn.** The hooks name a conversation's state
   from its first turn on. Before that, a lane counts as idle on Herdr once agy
-  reports idle to it, and on tmux once agy's prompt footer shows. A lane
+  reports idle to it, and on tmux once agy's empty input box and prompt footer
+  show. A lane
   started without a prompt has no conversation id until its first message;
   its tmux window stays marked `agy:`.
 - **Dialogs after a turn.** A turn's Stop hook cannot see what agy shows after
   it (the feedback survey, an artifact review). Herdr refuses to type while
   agy reports a dialog; on tmux the prompt footer must be the pane's last
   line. Which of these agy reports to Herdr was not measured.
+- **Herdr's idle precondition.** agy reports `done` to Herdr after every turn
+  and `idle` only before the first (herdr-core 0.1.22). `terminal.send`'s
+  `if` takes `idle` or `working` alone, so flakelab passes `if: "idle"` only
+  while agy reports `idle`; after a turn its own check of the hooks' state
+  and Herdr's refusal of a blocked terminal guard the typing.
 - **Resume.** agy keeps no model per conversation: a tmux save line has none,
   so a tmux resume opens on agy's default model; Herdr passes the saved
   `--model` and `--effort`. `agy --conversation <id>` with an id agy lacks

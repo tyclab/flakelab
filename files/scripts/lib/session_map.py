@@ -26,7 +26,8 @@ AGY_TOOLS = {"acp", "agent", "agents", "changelog", "conversations", "help", "in
              "models", "plugin", "plugins", "remote-control", "update", "usage"}
 # Claude's registry status, as Herdr names an agent's state.
 CLAUDE_STATUS = {"busy": "working", "waiting": "blocked", "idle": "idle", "shell": "idle"}
-AGY_HELD = re.compile(r"/antigravity-cli/(presence|conversations)/(" + UUID.pattern + r")\.(?:lock|db)$")
+AGY_HELD = re.compile(r"/antigravity-cli/(?:presence/(?P<presence>" + UUID.pattern + r")\.lock"
+                      r"|conversations/(?P<conversations>" + UUID.pattern + r")\.db)$")
 APPS = {"claude-code": "claude", "claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy"}
 TMUX_FIELDS = "#{pane_pid}\x1f#{session_name}\x1f#{window_name}\x1f#{@flakelab_session}\x1f#{@flakelab_caller}"
 
@@ -230,8 +231,11 @@ def agy_session(procs, pid):
     for target in procs.fds(pid):
         match = AGY_HELD.search(target)
         if match:
-            held[match[1]].add(match[2])
-    return next((found.pop() for found in held.values() if len(found) == 1), None)
+            kind = "presence" if match["presence"] else "conversations"
+            held[kind].add(match[kind])
+    # Two presence locks name no one conversation; a database decides only without any.
+    found = held["presence"] or held["conversations"]
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def agent_processes(procs, home):

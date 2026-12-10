@@ -18,7 +18,7 @@ usage() {
   cat <<'USAGE'
 Usage: flakelab notify                       (a Claude Code Notification hook: JSON on stdin)
        flakelab notify --codex JSON          (Codex's notify hook: the JSON it appends)
-       flakelab notify --agy                 (agy's Stop hook: JSON on stdin; prints {})
+       flakelab notify --agy                 (agy's Stop hook: JSON on stdin; prints {"decision": "stop"})
        flakelab notify --title T --message M [--priority 1-5] [--tags a,b]
        flakelab notify --dry-run ...         print the request, send nothing
 
@@ -94,10 +94,11 @@ case "$MODE" in
     PRIORITY="${PRIORITY:-3}"; TAGS="${TAGS:-robot}"
     ;;
   agy)
-    # agy's Stop hook: {} lets the turn end. A turn that queued more work (fullyIdle false) is not done.
+    # agy's Stop hook: its required decision, which lets the turn end. A turn that queued more work
+    # (fullyIdle false) is not done.
     HOOK=true
     doc="$(cat 2>/dev/null | jq -c . 2>/dev/null)" || doc='{}'
-    print -r -- '{}'
+    print -r -- '{"decision": "stop"}'
     [[ "$(print -r -- "$doc" | jq -r '.fullyIdle == true' 2>/dev/null)" == true ]] || exit 0
     cwd="$(print -r -- "$doc" | jq -r '.cwd // empty')"
     kind="$(print -r -- "$doc" | jq -r '.terminationReason // "Stop"')"
