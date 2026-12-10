@@ -413,6 +413,28 @@ Measured 2026-12-10 with a test server, Claude Code 2.1.341 and agy 1.5.28.
 - **The phone push** carries the first 1,000 bytes of a question (hatyc,
   `flakelab_questions`); the inbox record shows all of it.
 
+## agy's settings.json: the sandbox, merges while it runs, saved answers
+
+Measured 2026-12-10 with agy 1.5.28.
+
+- **Every sandboxed command fails first** with
+  `sbox: exec /proc/self/exe: no such file or directory` and agy reruns it
+  outside the sandbox, when `permissions.allow` lacks `read_file(/nix)` and
+  `read_file(/run/current-system)`: the sandbox re-executes agy, whose loader
+  is nix-ld. `agy.enable` adds both. With them, `echo`, `git --version`,
+  `nix --version`, `command -v jq` and a listing of
+  `/etc/profiles/per-user/*/bin` ran inside the sandbox; the network and
+  `~/.config` inside it are untested.
+- **A merge made while agy runs takes effect later.** agy re-reads the file
+  before each of its own saves and keeps what changed on disk meanwhile, so
+  nothing `agy.enable` merged is lost. But a running agy keeps the rules it read
+  at start or at its own last save: merged rules apply at its next save
+  (`/config`, `/permissions`, a trust answer) or restart.
+- **"Always allow … (Persist to settings.json)" is not saved.** agy's log shows
+  the grant (`persistGrants=[mcp(...)]`, `scope=PERMISSION_SCOPE_UNSPECIFIED`)
+  and no file under `~/.gemini` changes. A rule meant to last belongs in
+  `agy.permissions.allow`.
+
 ## agy lanes: what `flakelab sessions` cannot do
 
 Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).

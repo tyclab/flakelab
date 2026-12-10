@@ -893,6 +893,187 @@ in
         jq -e '. | length == 10' "$record" > /dev/null
         touch $out
       '';
+  # agy's settings.json is agy's own file as much as ours, so the rendered agySettings
+  # entry runs across generations: what one declared and the next does not goes, the
+  # user's rules, folders and keys stay.
+  agy-settings =
+    let
+      base = self.nixosConfigurations.default;
+      withAgy = agy: base.extendModules { modules = [ { flakelab.agy = agy; } ]; };
+      earlier = withAgy {
+        enable = true;
+        permissions.allow = [
+          "command(git status)"
+          "mcp(fixture/old_tool)"
+        ];
+        trustedWorkspaces = [
+          "/work/a"
+          "/work/retired"
+        ];
+      };
+      later = withAgy {
+        enable = true;
+        permissions.allow = [
+          "command(git status)"
+          "command(make test)"
+          "command(git status)"
+        ];
+        trustedWorkspaces = [
+          "/work/a"
+          "/work/b"
+        ];
+      };
+      bare = withAgy { enable = true; };
+      asking = later.extendModules { modules = [ { flakelab.questions.enable = true; } ]; };
+      entry =
+        name: sys:
+        pkgs.writeText name
+          sys.config.home-manager.users.${sys.config.flakelab.username}.home.activation.agySettings.data;
+      entryOff = entry "agy-settings-off-activation" base;
+      entryBare = entry "agy-settings-bare-activation" bare;
+      entryEarlier = entry "agy-settings-earlier-activation" earlier;
+      entryLater = entry "agy-settings-later-activation" later;
+      entryAsking = entry "agy-settings-asking-activation" asking;
+    in
+    pkgs.runCommandLocal "flakelab-check-agy-settings"
+      {
+        nativeBuildInputs = [
+          pkgs.bash
+          pkgs.jq
+        ];
+      }
+      ''
+        export DRY_RUN_CMD=
+        # fresh <name>: an empty HOME with the same paths under it.
+        fresh() {
+          export HOME="$TMPDIR/$1"
+          mkdir -p "$HOME"
+          dir="$HOME/.gemini/antigravity-cli"
+          settings="$dir/settings.json"
+          rendered="$HOME/.local/state/flakelab/activation-rendered"
+          warnLog="$HOME/.local/state/flakelab/activation-failures"
+        }
+        nix='"read_file(/nix)","read_file(/run/current-system)"'
+
+        echo "agy.enable off: the entry does nothing"
+        fresh off
+        bash -euo pipefail ${entryOff}
+        test ! -e "$HOME/.gemini"
+        test ! -e "$HOME/.local"
+        mkdir -p "$dir"
+        echo '{"permissions":{"allow":["command(ls)"]}}' > "$settings"
+        cp "$settings" before.json
+        bash -euo pipefail ${entryOff}
+        cmp before.json "$settings"
+
+        echo "a missing file heals to the two NixOS rules alone, 0600 in a 0700 folder"
+        fresh missing
+        bash -euo pipefail ${entryBare}
+        jq -e '. == {"permissions":{"allow":['"$nix"']}}' "$settings" > /dev/null
+        test "$(stat -c %a "$settings")" = 600
+        test "$(stat -c %a "$dir")" = 700
+        test "$(ls -A "$dir")" = settings.json
+
+        echo "an empty file heals the same way"
+        fresh empty
+        mkdir -p "$dir"
+        : > "$settings"
+        bash -euo pipefail ${entryBare}
+        jq -e '. == {"permissions":{"allow":['"$nix"']}}' "$settings" > /dev/null
+
+        echo "declared rules and folders are appended in order, once; the user's rules, folders and keys stay; mode 0600"
+        fresh generations
+        mkdir -p "$dir"
+        user='"$schema":"https://example.invalid/settings.json","colorScheme":"tokyo night","futureKey":{"nested":[1,2]}'
+        echo "{$user"',"permissions":{"allow":["command(ls)","command(git status)"],"ask":["command(rm)"],"deny":["read_file(/etc/shadow)"]},"trustedWorkspaces":["/home/user/mine","/work/a"]}' > "$settings"
+        chmod 644 "$settings"
+        echo token > "$dir/antigravity-oauth-token"
+        cp "$dir/antigravity-oauth-token" token.before
+        bash -euo pipefail ${entryEarlier}
+        inode="$(stat -c %i "$settings")"
+        bash -euo pipefail ${entryEarlier}
+        test "$(stat -c %i "$settings")" = "$inode"
+        jq -e '.permissions.allow == ["command(ls)","command(git status)","mcp(fixture/old_tool)",'"$nix"']' "$settings" > /dev/null
+        jq -e '.trustedWorkspaces == ["/home/user/mine","/work/a","/work/retired"]' "$settings" > /dev/null
+        test "$(stat -c %a "$settings")" = 600
+        jq -e '. == ["command(git status)","mcp(fixture/old_tool)",'"$nix"']' "$rendered/agy-permissions-allow.json" > /dev/null
+        jq -e '. == ["/work/a","/work/retired"]' "$rendered/agy-trusted-workspaces.json" > /dev/null
+
+        echo "a rule and a folder the earlier generation declared and the later one does not are removed; the user's stay"
+        bash -euo pipefail ${entryLater}
+        echo "{$user"',"permissions":{"allow":["command(ls)","command(git status)",'"$nix"',"command(make test)"],"ask":["command(rm)"],"deny":["read_file(/etc/shadow)"]},"trustedWorkspaces":["/home/user/mine","/work/a","/work/b"]}' | jq -S . > want.json
+        jq -S . "$settings" > got.json
+        diff -u want.json got.json
+        cmp token.before "$dir/antigravity-oauth-token"
+        test "$(ls -A "$dir" | sort | tr '\n' ' ')" = "antigravity-oauth-token settings.json "
+        test ! -e "$warnLog"
+
+        echo "a missing record removes nothing"
+        fresh no-record
+        mkdir -p "$dir"
+        echo '{"permissions":{"allow":["mcp(fixture/old_tool)"]},"trustedWorkspaces":["/work/retired"]}' > "$settings"
+        bash -euo pipefail ${entryLater}
+        jq -e '.permissions.allow[0] == "mcp(fixture/old_tool)" and .trustedWorkspaces[0] == "/work/retired"' "$settings" > /dev/null
+
+        echo "the question rule comes with questions.enable only; a list left empty goes"
+        fresh asking
+        bash -euo pipefail ${entryAsking}
+        jq -e '.permissions.allow == ["command(git status)","command(make test)",'"$nix"',"mcp(flakelab_questions/ask_question)"]' "$settings" > /dev/null
+        bash -euo pipefail ${entryLater}
+        jq -e '.permissions.allow == ["command(git status)","command(make test)",'"$nix"'] and .trustedWorkspaces == ["/work/a","/work/b"]' "$settings" > /dev/null
+        bash -euo pipefail ${entryBare}
+        jq -e '. == {"permissions":{"allow":['"$nix"']}}' "$settings" > /dev/null
+
+        echo "null counts as none"
+        fresh null
+        mkdir -p "$dir"
+        echo '{"permissions":{"allow":null},"trustedWorkspaces":null}' > "$settings"
+        bash -euo pipefail ${entryLater}
+        jq -e '.permissions.allow == ["command(git status)","command(make test)",'"$nix"'] and .trustedWorkspaces == ["/work/a","/work/b"]' "$settings" > /dev/null
+
+        echo "a file that is not one JSON object with list values is left byte-identical, with a warning, and the records kept"
+        fresh invalid
+        bash -euo pipefail ${entryEarlier}
+        for bad in 'not-json' '[1,2]' '{} {}' '{"permissions":{"allow":"command(ls)"}}' '{"trustedWorkspaces":{"a":1}}' \
+          '{"permissions":{"allow":false}}' '{"trustedWorkspaces":false}' '{"permissions":false}' '{"permissions":[]}'; do
+          printf '%s' "$bad" > "$settings"
+          cp "$settings" before.json
+          rm -f "$warnLog"
+          bash -euo pipefail ${entryLater}
+          cmp before.json "$settings"
+          grep -q 'could not be read as one JSON object' "$warnLog"
+        done
+        jq -e '. == ["command(git status)","mcp(fixture/old_tool)",'"$nix"']' "$rendered/agy-permissions-allow.json" > /dev/null
+        jq -e '. == ["/work/a","/work/retired"]' "$rendered/agy-trusted-workspaces.json" > /dev/null
+        test "$(ls -A "$dir")" = settings.json
+
+        echo "a failed write warns, leaves the file and the records, and does not stop the activation"
+        fresh unwritable
+        bash -euo pipefail ${entryEarlier}
+        cp "$settings" before.json
+        touch "$dir/settings.json.flakelab-new"
+        chmod 500 "$dir"
+        tmpsBefore="$(find "$TMPDIR" -maxdepth 1 -name 'tmp.*' | wc -l)"
+        bash -euo pipefail ${entryLater}
+        chmod 700 "$dir"
+        test "$(find "$TMPDIR" -maxdepth 1 -name 'tmp.*' | wc -l)" = "$tmpsBefore"
+        cmp before.json "$settings"
+        grep -q 'could not write the declared agy rules' "$warnLog"
+        jq -e '. == ["/work/a","/work/retired"]' "$rendered/agy-trusted-workspaces.json" > /dev/null
+
+        echo "a dry run writes nothing"
+        fresh dry
+        DRY_RUN_CMD=echo bash -euo pipefail ${entryLater} > dry.log
+        test ! -e "$HOME/.gemini"
+        test ! -e "$rendered"
+        bash -euo pipefail ${entryEarlier}
+        cp "$settings" before.json
+        cp "$rendered/agy-permissions-allow.json" record.before
+        DRY_RUN_CMD=echo bash -euo pipefail ${entryLater} > dry.log
+        cmp before.json "$settings"
+        cmp record.before "$rendered/agy-permissions-allow.json"
+        touch $out
+      '';
   # A plugin's settings.json env follows the plugin however claudePlugins spells it:
   # gated on the bare name, `mcp-playwright@<m>` installed the plugin without the
   # env, and the server started a local chrome. The prune entry, run against a stub

@@ -1,4 +1,4 @@
-# Small tool convergences: the npm pin, the Bitwarden CLI endpoint and agy's question server.
+# Small tool convergences: the npm pin, the Bitwarden CLI endpoint, agy's plugin and its settings.
 # An activation entry added here must also be named in health.nix's
 # flakelabHealthCheck entryAfter list, or that check stops running last.
 {
@@ -13,6 +13,7 @@ let
   inherit (flakelab)
     flakelabWarn
     flakelabDefer
+    renderedRecord
     ;
 
   # The npm nodejs bundles refuses pre-commit's node-hook install with EALLOWGIT,
@@ -24,7 +25,25 @@ let
 
   questionServer = (import ../mcp-clients.nix { inherit pkgs cfg; }).servers.flakelab-questions;
   scripts = import ../scripts.nix { inherit pkgs cfg; };
-  agyPlugin = cfg.questions.enable || cfg.agy.instructions;
+  agyPlugin = cfg.questions.enable || cfg.agy.instructions || cfg.agy.enable;
+
+  # agy's sandbox re-executes agy, whose loader (nix-ld) is in /nix/store and whose
+  # NIX_LD points into /run/current-system. agy names the plugin's server flakelab_questions.
+  agyAllow = lib.unique (
+    cfg.agy.permissions.allow
+    ++ [
+      "read_file(/nix)"
+      "read_file(/run/current-system)"
+    ]
+    ++ lib.optional cfg.questions.enable "mcp(flakelab_questions/ask_question)"
+  );
+  agyFolders = lib.unique cfg.agy.trustedWorkspaces;
+  agyAllowRecord =
+    renderedRecord "agy-permissions-allow" "~/.gemini/antigravity-cli/settings.json permissions.allow"
+      agyAllow;
+  agyFoldersRecord =
+    renderedRecord "agy-trusted-workspaces" "~/.gemini/antigravity-cli/settings.json trustedWorkspaces"
+      agyFolders;
 in
 {
   # The pinned npm lands in ~/.npm-global, whose bin dir .zshenv prepends so it beats
@@ -105,6 +124,60 @@ in
       };
     };
   };
+
+  # agy rewrites its settings.json itself and keeps keys it does not know. Declared
+  # entries are appended where missing; one an earlier generation declared and this
+  # one does not is removed; an empty trustedWorkspaces goes, as agy saves only non-default keys.
+  home.activation.agySettings = lib.hm.dag.entryAfter [ "writeBoundary" "flakelabWarnReset" ] (
+    lib.optionalString cfg.agy.enable ''
+      export PATH="${
+        lib.makeBinPath [
+          pkgs.jq
+          pkgs.coreutils
+          pkgs.diffutils
+        ]
+      }:$PATH"
+      _agyDir="$HOME/.gemini/antigravity-cli"
+      _agySettings="$_agyDir/settings.json"
+      _agyNew="$_agySettings.flakelab-new"
+      ${agyAllowRecord.load}
+      _agyPrevAllow="$_prev"
+      ${agyFoldersRecord.load}
+      _agyPrevFolders="$_prev"
+      # `-s`, not `-f`, so a zero-byte file heals.
+      _agyIn="$_agySettings"
+      [ -s "$_agyIn" ] || _agyIn=${pkgs.writeText "empty-object.json" "{}"}
+      _agyTmp="$(mktemp)"
+      _agyDone=
+      if ! jq -s --argjson allow ${lib.escapeShellArg (builtins.toJSON agyAllow)} --argjson prevAllow "$_agyPrevAllow" \
+           --argjson folders ${lib.escapeShellArg (builtins.toJSON agyFolders)} --argjson prevFolders "$_agyPrevFolders" '
+           def list: if . == null then [] elif type == "array" then . else error("not a list") end;
+           def merge($ours; $prev): (list - ($prev - $ours)) as $kept | $kept + ($ours - $kept);
+           if length == 1 and (.[0] | type) == "object" then .[0] else error("not one object") end
+           | .permissions.allow |= merge($allow; $prevAllow)
+           | .trustedWorkspaces |= merge($folders; $prevFolders)
+           | if .trustedWorkspaces == [] then del(.trustedWorkspaces) else . end
+         ' "$_agyIn" > "$_agyTmp" 2>/dev/null; then
+        ${flakelabWarn} "$_agySettings could not be read as one JSON object whose permissions is an object and whose permissions.allow and trustedWorkspaces are lists; flakelab left it as it is."
+      # An unchanged file is not replaced, so a running agy's save cannot be lost to it.
+      elif [ -f "$_agySettings" ] && cmp -s "$_agyTmp" "$_agySettings" \
+         && [ "$(stat -c %a "$_agySettings")" = 600 ]; then
+        _agyDone=1
+      elif $DRY_RUN_CMD mkdir -p -m 700 "$_agyDir" \
+         && $DRY_RUN_CMD install -m600 "$_agyTmp" "$_agyNew" \
+         && $DRY_RUN_CMD mv -f "$_agyNew" "$_agySettings"; then
+        _agyDone=1
+      else
+        $DRY_RUN_CMD rm -f "$_agyNew" || true
+        ${flakelabWarn} "could not write the declared agy rules and folders to $_agySettings."
+      fi
+      if [ -n "$_agyDone" ]; then
+        ${agyAllowRecord.save}
+        ${agyFoldersRecord.save}
+      fi
+      rm -f "$_agyTmp" || true
+    ''
+  );
 
   # `bw config server` drops the stored session when the endpoint changes, so only
   # write when the CLI actually points elsewhere. Null skips the activation entirely.
