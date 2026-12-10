@@ -98,13 +98,14 @@ in
 
   # agy rewrites its settings.json itself and keeps keys it does not know. Declared
   # entries are appended where missing; one an earlier generation declared and this
-  # one does not is removed; a list left empty goes, as agy saves only non-default keys.
+  # one does not is removed; an empty trustedWorkspaces goes, as agy saves only non-default keys.
   home.activation.agySettings = lib.hm.dag.entryAfter [ "writeBoundary" "flakelabWarnReset" ] (
     lib.optionalString cfg.agy.enable ''
       export PATH="${
         lib.makeBinPath [
           pkgs.jq
           pkgs.coreutils
+          pkgs.diffutils
         ]
       }:$PATH"
       _agyDir="$HOME/.gemini/antigravity-cli"
@@ -118,27 +119,34 @@ in
       _agyIn="$_agySettings"
       [ -s "$_agyIn" ] || _agyIn=${pkgs.writeText "empty-object.json" "{}"}
       _agyTmp="$(mktemp)"
+      _agyDone=
       if ! jq -s --argjson allow ${lib.escapeShellArg (builtins.toJSON agyAllow)} --argjson prevAllow "$_agyPrevAllow" \
            --argjson folders ${lib.escapeShellArg (builtins.toJSON agyFolders)} --argjson prevFolders "$_agyPrevFolders" '
-           def merge($ours; $prev): ((. // []) - ($prev - $ours)) as $kept | $kept + ($ours - $kept);
+           def list: if . == null then [] elif type == "array" then . else error("not a list") end;
+           def merge($ours; $prev): (list - ($prev - $ours)) as $kept | $kept + ($ours - $kept);
            if length == 1 and (.[0] | type) == "object" then .[0] else error("not one object") end
            | .permissions.allow |= merge($allow; $prevAllow)
            | .trustedWorkspaces |= merge($folders; $prevFolders)
-           | if .permissions.allow == [] then del(.permissions.allow) else . end
-           | if .permissions == {} then del(.permissions) else . end
            | if .trustedWorkspaces == [] then del(.trustedWorkspaces) else . end
          ' "$_agyIn" > "$_agyTmp" 2>/dev/null; then
-        ${flakelabWarn} "$_agySettings is not one JSON object whose permissions.allow and trustedWorkspaces are lists; flakelab left it as it is, and agy shows it on its Settings Error screen."
+        ${flakelabWarn} "$_agySettings could not be read as one JSON object whose permissions is an object and whose permissions.allow and trustedWorkspaces are lists; flakelab left it as it is."
+      # An unchanged file is not replaced, so a running agy's save cannot be lost to it.
+      elif [ -f "$_agySettings" ] && cmp -s "$_agyTmp" "$_agySettings" \
+         && [ "$(stat -c %a "$_agySettings")" = 600 ]; then
+        _agyDone=1
       elif $DRY_RUN_CMD mkdir -p -m 700 "$_agyDir" \
          && $DRY_RUN_CMD install -m600 "$_agyTmp" "$_agyNew" \
          && $DRY_RUN_CMD mv -f "$_agyNew" "$_agySettings"; then
-        ${agyAllowRecord.save}
-        ${agyFoldersRecord.save}
+        _agyDone=1
       else
-        rm -f "$_agyNew"
+        $DRY_RUN_CMD rm -f "$_agyNew" || true
         ${flakelabWarn} "could not write the declared agy rules and folders to $_agySettings."
       fi
-      rm -f "$_agyTmp"
+      if [ -n "$_agyDone" ]; then
+        ${agyAllowRecord.save}
+        ${agyFoldersRecord.save}
+      fi
+      rm -f "$_agyTmp" || true
     ''
   );
 
