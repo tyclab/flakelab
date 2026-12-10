@@ -1282,7 +1282,7 @@ start_agy_lane() {
     pid="$(tmux display-message -p -t "$wid" '#{pane_pid}' 2>/dev/null)"
     [[ "$pid" == <-> ]] && named="$(agy_lane wait "$pid" "${WAIT_SECONDS:-30}")"
     sid="$(print -r -- "$named" | jq -r '.session // empty' 2>/dev/null)"
-    if [[ -z "$sid" && "$(print -r -- "$named" | jq -r '.state // empty' 2>/dev/null)" == exited ]]; then
+    if [[ -z "$sid" && ( "$pid" != <-> || "$(print -r -- "$named" | jq -r '.state // empty' 2>/dev/null)" == exited ) ]]; then
       print -ru2 -- "Error: agy ended before it named a conversation; its window ${name} (${wid}) closed with it"
       return 1
     fi

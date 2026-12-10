@@ -1642,6 +1642,68 @@ class Sessions(unittest.TestCase):
             self.assertEqual(hs.close(row, self.core, self.store)["state"], "closing")
         self.assertEqual(self.store.find(row["key"])["phase"], "closing")
 
+    def test_a_timed_out_agy_close_leaves_the_lane_idle_and_closable(self):
+        row, sent = self.agy_lane_row()
+        (self.base / "run").mkdir(exist_ok=True)
+        hold = patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.base / "run")})
+        hold.start()
+        self.addCleanup(hold.stop)
+        hs.agy_lane.record(AGY, 80, 8000, "idle", "Stop")
+        native = {"session": AGY, "pid": 80, "start": 8000}
+
+        def observe(pid):  # what the hooks' file says, as agy_lane.turn reads it
+            return {**native, "state": json.loads(hs.agy_lane.state_file(AGY, 80, 8000).read_text())["state"]}
+
+        original, clock = self.core.call, iter(range(0, 100, 5))
+
+        def ignored(method, params):
+            if method == "terminal.send":
+                sent.append(params["text"])
+                return {"started": True}
+            return original(method, params)
+
+        # /exit runs no turn, so no hook would replace a working mark.
+        with patch.object(hs.agy_lane, "observe", side_effect=observe), \
+                patch.object(self.core, "call", side_effect=ignored), patch.object(hs.time, "sleep"), \
+                patch.object(hs.time, "monotonic", side_effect=lambda: next(clock)):
+            with self.assertRaisesRegex(hs.Refusal, "has not exited after /exit"):
+                hs.close(row, self.core, self.store)
+            self.assertEqual(hs.inspect(self.store.find(row["key"]), self.core)["state"], "idle")
+            clock = iter(range(0, 100, 5))
+            with self.assertRaisesRegex(hs.Refusal, "has not exited after /exit"):
+                hs.close(self.store.find(row["key"]), self.core, self.store)
+            # A terminal that finished with agy is not a running agy, whatever its last pid holds.
+            self.core.info["state"] = "finished"
+            clock = iter(range(0, 100, 5))
+            with patch.object(hs, "inspect", return_value={"state": "idle", "native": native, "herdr": self.core.info}):
+                self.assertEqual(hs.close(self.store.find(row["key"]), self.core, self.store)["state"], "closing")
+        self.assertEqual(sent, ["/exit"] * 3)
+
+    def test_agy_close_types_nothing_once_another_agy_runs_in_the_terminal(self):
+        row, sent = self.agy_lane_row()
+        pids = iter([80, 81])
+        with patch.object(hs.agy_lane, "observe",
+                          side_effect=lambda pid: {"state": "idle", "session": AGY, "pid": next(pids), "start": 1}), \
+                self.assertRaisesRegex(hs.Refusal, "agy changed during close"):
+            hs.close(row, self.core, self.store)
+        self.assertEqual((sent, self.store.find(row["key"])["open"]), ([], True))
+
+    def test_agy_takes_no_slash_command_as_a_message(self):
+        row, sent = self.agy_lane_row()
+        for text in ("/usage", "  /model gemini-4-neon"):
+            with self.subTest(text=text), self.agy_state("idle"), self.assertRaisesRegex(hs.Refusal, "slash command"):
+                hs.message(row, self.core, text)
+        self.assertEqual(sent, [])
+
+    def test_agy_start_reads_its_prompt_once(self):
+        self.agy_home()
+        reads = iter(["the brief", ""])  # a --prompt-file stream gives its text once
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs, "parent_record", return_value=None), \
+                patch.object(hs, "prompt_of", side_effect=lambda args: next(reads)):
+            row = hs.start(self.agy_args(), self.store)
+        self.assertEqual(self.store.find(row["key"])["initial_prompt"], "the brief")
+        self.assertIn("agy named no conversation within 0 s", row["notice"])
+
     def test_agy_wait_polls_its_hooks_until_the_turn_ends(self):
         row, _ = self.agy_lane_row()
         states = iter(["working", "working", "idle"])

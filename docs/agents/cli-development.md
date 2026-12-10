@@ -90,26 +90,31 @@ rules and the measured behaviour the code does not show.
   (agy's hooks.md requires a decision). An agy whose own hooks have not run
   yet is `starting`, and a lane marked with a conversation its agy does not
   hold is never idle. Herdr adds agy's own status reports: `blocked` (a
-  dialog), and `idle` before the first turn. On tmux, idle also needs agy's
-  empty input box (the line between the last two rules, its gray placeholder
-  aside) and the footer `? for shortcuts` as the pane's last line; a draft
-  removes the footer.
+  dialog), and `idle` before the first turn. On tmux, idle also needs the
+  footer `? for shortcuts` as the first line under the input box (the text
+  between the last two rules; the bottom one may end in `ctx …`): a draft
+  removes it, and the placeholder's colour follows the colour scheme. Until a
+  tmux pane has exec'd agy, its live shell or launcher is `starting`.
 - Herdr's `--send`, `--compact` and `--close` type only while idle, with
   `terminal.send`; it refuses a blocked terminal, and its `if: "idle"`
   precondition is passed while agy reports `idle`: after a turn agy reports
-  `done`, which the precondition (idle or working) cannot name. A send first
-  marks the lane `working`, so a `--wait` after it does not read the last
-  turn's idle; a refused send restores the mark. A close whose agy still runs
+  `done`, which the precondition (idle or working) cannot name. A send or
+  `/compact` first marks the lane `working`, so a `--wait` after it does not
+  read the last turn's idle; a refused send restores the mark. `/exit` runs
+  no turn and gets no mark, and `--send` refuses a slash command. A close
+  whose agy changed under the lock types nothing; one whose agy still runs
   after 15 s reopens the record and fails. tmux has `--close` only: `/exit`
   goes into the empty input box, and Enter follows a second later only while
   the same agy is idle, out of copy mode, its box holds just `/exit` with
-  `> /exit` under it and the footer `esc to cancel`; otherwise the typed text
-  is erased and nothing is entered.
+  `> /exit` under it and `esc to cancel` below; otherwise the typed text is
+  erased in that same agy and nothing is entered.
 - Measured on agy 1.5.28: plugin hooks run with the plugin root as cwd and
   agy as parent; SessionStart fires at a conversation's first message, not at
-  TUI start, and no hook fires on `/exit`; Stop handlers run one after
-  another and the turn ends after the last, while a child they leave behind
-  runs on; `agy --conversation <unknown id>` warns and starts a new
+  TUI start; `/compact` fires PreInvocation and Stop (`fullyIdle`), also
+  with nothing new to compact, while `/exit` and `/usage` fire none; a
+  turn's PreInvocation follows its Enter within 0.1 s; Stop handlers run one
+  after another and the turn ends after the last, while a child they leave
+  behind runs on; `agy --conversation <unknown id>` warns and starts a new
   conversation, so a resume first checks `conversations/<id>.db`; a resume
   takes the default model unless `--model` is given.
 - Suites: `test-claude-sessions`, `test-agy-lane`, and `test-codex-threads`

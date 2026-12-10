@@ -497,6 +497,10 @@ Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).
 - **No `--steer`.** agy queues a message typed during a turn, and a dialog
   takes Enter as its answer, so flakelab types into an agy lane only while it
   is idle.
+- **No slash command as `--send`.** `/usage` and most other slash commands
+  run without a turn, so no hook would report the lane idle again; some open
+  a viewer that takes the next keys. `--compact` and `--close` type `/compact`
+  and `/exit`; type others in the terminal.
 - **`starting` until the first turn.** The hooks name a conversation's state
   from its first turn on. Before that, a lane counts as idle on Herdr once agy
   reports idle to it, and on tmux once agy's empty input box and prompt footer
@@ -505,8 +509,11 @@ Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).
   its tmux window stays marked `agy:`.
 - **Dialogs after a turn.** A turn's Stop hook cannot see what agy shows after
   it (the feedback survey, an artifact review). Herdr refuses to type while
-  agy reports a dialog; on tmux the prompt footer must be the pane's last
-  line. Which of these agy reports to Herdr was not measured.
+  agy reports a dialog; on tmux the prompt footer must be the first line
+  under the input box. Which of these agy reports to Herdr was not measured.
+- **A custom `statusLine` on tmux.** Without `stack_with_default`, it
+  replaces the footer `? for shortcuts` that a tmux lane needs to read idle:
+  `--wait` then times out and `--close` refuses. Herdr lanes are unaffected.
 - **Herdr's idle precondition.** agy reports `done` to Herdr after every turn
   and `idle` only before the first (herdr-core 0.1.22). `terminal.send`'s
   `if` takes `idle` or `working` alone, so flakelab passes `if: "idle"` only

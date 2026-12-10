@@ -20,10 +20,15 @@ from test_session_map import FakeProc
 SID = "0f1a7316-b4c8-4ae4-a724-884beade03d4"
 OTHER = "6f1c0d2e-2222-4a2b-8c3d-000000000002"
 RULE = "\u2500" * 40
-# agy 1.5.28's input box as tmux captures it with -e: the placeholder is gray (SGR 90).
+# agy 1.5.28's input box as tmux captures it with -e, colour scheme terminal: the placeholder is SGR 90.
 EMPTY = (f"reply\n{RULE}\n\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved\x1b[39m\n"
          f"{RULE}\n? for shortcuts        auto · Gemini 4 Hydrogen · low\n")
+# Colour scheme tokyo night; usageIndicators context on the bottom rule; a statusLine stacked under the footer.
+TOKYO = (f"reply\n\x1b[38;5;239m{RULE}\n\x1b[38;5;111m>\x1b[39m \x1b[38;5;103mAuto mode: edits\x1b[39m\n"
+         f"\x1b[38;5;239m{RULE[:30]} ctx 15.9k/1M \u2500\u2500\n\x1b[38;5;103m? for shortcuts\x1b[39m    "
+         "\x1b[38;5;215mauto\x1b[38;5;103m · Gemini 4 Hydrogen · low\n\x1b[0mSTATUSX\x1b]0;agy\x07\n\n")
 DRAFT = f"reply\n{RULE}\n> hello draft\n{RULE}\n                auto · Gemini 4 Hydrogen · low\n"
+WRAPPED = f"reply\n{RULE}\n\x1b[38;5;111m>\x1b[39m hello there and a long\n  draft that wraps\n{RULE}\n    auto · low\n"
 TYPED = (f"reply\n{RULE}\n\x1b[94m> /exit\x1b[39m\n{RULE}\n> /exit  Exit the CLI\n"
          "↑/↓ Navigate · enter Select · tab Complete\nesc to cancel        auto · Gemini 4 Hydrogen · low\n")
 FOOTER = EMPTY
@@ -401,8 +406,11 @@ class Tmux(Base):
             self.assertEqual(agy_lane.tmux_state({**lane, "state": "working"}), "working")
             # A lane marked with a conversation its agy no longer holds is not that lane's idle.
             self.assertEqual(agy_lane.tmux_state({**lane, "state": "starting", "unnamed": True}), "starting")
-        for screen in ("Allow access to this file?\n> 1. Yes\n  2. No\n", DRAFT,
-                       FOOTER.replace("\x1b[90mAuto mode", "half typed \x1b[90mAuto mode")):
+        with self.tmux("", TOKYO):
+            self.assertEqual(agy_lane.tmux_state(lane), "idle", "another colour scheme, ctx and a stacked statusLine")
+        # A statusLine without stack_with_default replaces the footer: never idle on tmux.
+        for screen in ("Allow access to this file?\n> 1. Yes\n  2. No\n", DRAFT, WRAPPED,
+                       EMPTY.replace("? for shortcuts", "STATUSX")):
             with self.subTest(screen=screen), self.tmux("", screen):
                 self.assertEqual(agy_lane.tmux_state(lane), "blocked")
                 self.assertEqual(agy_lane.tmux_state({**lane, "state": "starting"}), "starting")
@@ -430,8 +438,24 @@ class Tmux(Base):
             with self.subTest(answer=answer_), patch.object(agy_lane, "tmux", side_effect=answer_), \
                     patch.object(agy_lane.time, "sleep"), patch("sys.stdout", new_callable=io.StringIO) as out:
                 self.assertEqual(agy_lane.tmux_wait("@20", 5), 1)
-            self.assertIn(json.loads(out.getvalue())["state"], ("exited", "absent"))
+            self.assertEqual(json.loads(out.getvalue())["state"], "exited" if answer_ is answer else "absent")
         self.assertEqual(seen, [])
+
+    def test_a_pane_before_it_execs_agy_is_starting_and_exited_once_gone(self):
+        launcher = ("python3", f"{agy_lane.LIB}/agy_lane.py", "exec", "--", "agy", "-i", "go")
+        self.proc.add(80, "python3", 1, argv=launcher)
+        with patch.object(agy_lane.time, "sleep"):
+            self.assertEqual(agy_lane.named(80, 0)["state"], "starting")
+            self.assertEqual(agy_lane.observe(80)["state"], "exited", "Herdr's launcher root is read as before")
+            with self.tmux(self.lane()), patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(agy_lane.tmux_wait("@20", 0), 1)
+            self.assertEqual(json.loads(out.getvalue())["state"], "timeout")
+            self.zombie(80)
+            self.assertEqual(agy_lane.named(80, 30)["state"], "exited")
+            shutil.rmtree(self.proc.root / "80")
+            self.assertEqual(agy_lane.named(80, 30)["state"], "exited")
+            self.agy(80, session=None, argv=("agy", "plugin", "validate"))
+            self.assertEqual(agy_lane.named(80, 30)["state"], "exited", "an agy subcommand never names one")
 
     def close(self, *screens, ends=True):
         self.agy(80)
@@ -458,7 +482,7 @@ class Tmux(Base):
         self.assertEqual(out, f"{self.base}\x1f{SID}\n")
 
     def test_close_types_nothing_while_working_or_into_a_draft(self):
-        for screen in (DRAFT, FOOTER.replace("\x1b[90mAuto", "x \x1b[90mAuto")):
+        for screen in (DRAFT, WRAPPED):
             with self.subTest(screen=screen):
                 error, sent, _ = self.close(screen)
                 self.assertRegex(str(error), "is blocked")
@@ -504,7 +528,43 @@ class Tmux(Base):
         with patch.object(agy_lane, "tmux_lane", side_effect=switched):
             error, sent, _ = self.close(EMPTY, TYPED)
         self.assertRegex(str(error), "Enter was not sent")
-        self.assertEqual(sent, [["-l", "/exit"], ["BSpace"] * 5])
+        self.assertEqual(sent, [["-l", "/exit"]], "no key goes into a window that runs another conversation")
+
+    def test_close_sends_nothing_more_once_the_pane_is_gone(self):
+        lanes, real_lane = [], agy_lane.tmux_lane
+        unfinished = TYPED.replace("esc to cancel", "? for shortcuts")
+
+        def gone(target):
+            lanes.append(target)
+            return None if len(lanes) == 2 else real_lane(target)
+
+        with patch.object(agy_lane, "tmux_lane", side_effect=gone):
+            error, sent, _ = self.close(EMPTY, unfinished)
+        self.assertRegex(str(error), "Enter was not sent")
+        self.assertEqual(sent, [["-l", "/exit"]])
+        shutil.rmtree(self.proc.root)
+
+        def keys(pane, *words):
+            if words[-1] != "/exit":  # the pane went between the last read and the erase
+                raise subprocess.CalledProcessError(1, ["tmux", "send-keys"])
+
+        with patch.object(agy_lane, "keys", side_effect=keys) as typed:
+            error, _, _ = self.close(EMPTY, unfinished)
+        self.assertRegex(str(error), "Enter was not sent")
+        self.assertEqual([call.args[1:] for call in typed.call_args_list], [("-l", "/exit"), ("BSpace",) * 5])
+
+    def test_close_waits_out_a_zombie_agy(self):
+        def keys(command, **_):
+            if command[-1] == "Enter":
+                self.zombie(80)
+
+        self.agy(80)
+        self.proc.add(os.getpid(), "python3", 80)
+        with patch("sys.stdout", new_callable=io.StringIO):
+            agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "Stop", "conversationId": SID, "fullyIdle": True})))
+        with self.tmux(self.lane(), EMPTY, TYPED), patch.object(agy_lane.subprocess, "run", side_effect=keys), \
+                patch.object(agy_lane.time, "sleep"), patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(agy_lane.tmux_close(SID), 0)
 
 
 class Cli(Base):

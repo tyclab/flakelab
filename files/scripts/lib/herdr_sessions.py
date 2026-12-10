@@ -442,19 +442,20 @@ def prompt_of(args):
 
 
 def start(args, store, here=False):
-    # From the request: the launcher may have consumed the record's brief before create() returns.
-    prompted = args.tool == "agy" and bool(prompt_of(args).strip())
+    # Read once: a --prompt-file may be a stream, and the launcher may consume the record's brief
+    # before create() returns.
+    prompt = prompt_of(args)
     with recovery.creation_lock(store):
-        row = create(args, store, here)
+        row = create(args, store, here, prompt)
     if here:
         return supervised_launch(store, row["key"], initial=True)
     if args.tool == "agy":
         # Outside the creation lock: other starts need not wait for this one's first turn.
-        return agy_identity(store, row, prompted, args.timeout)
+        return agy_identity(store, row, bool(prompt.strip()), args.timeout)
     return row
 
 
-def create(args, store, here=False):
+def create(args, store, here=False, prompt=None):
     if args.tool not in ("claude", "codex", "agy"):
         raise Refusal("Choose claude, codex or agy")
     if args.tool == "agy" and getattr(args, "trust", False):
@@ -462,7 +463,7 @@ def create(args, store, here=False):
     cwd = str(Path(args.directory or os.getcwd()).resolve())
     if not Path(cwd).is_dir():
         raise Refusal(f"No such directory: {cwd}")
-    prompt = prompt_of(args)
+    prompt = prompt_of(args) if prompt is None else prompt
     if args.tool == "codex":
         ensure_codex()
     parent = parent_record(store, args.parent)
@@ -909,6 +910,10 @@ def message(row, core, text, steer=False):
             raise Refusal("agy takes a message only while idle; --steer is not supported. No message sent")
         if state["state"] != "idle":
             raise Refusal("No message sent while agy is " + state["state"])
+        # agy runs most slash commands without a turn, so no hook would report the lane idle again.
+        if text.lstrip().startswith("/"):
+            raise Refusal("agy runs a slash command without a turn; use --compact or --close, or type it "
+                          "in the terminal. No message sent")
         return agy_lane.herdr_type(core, row, text, state["native"])
     if state["state"] not in ("idle", "working"):
         raise Refusal("No message sent while the agent is " + state["state"])
@@ -1006,6 +1011,9 @@ def close(row, core, store):
                 final = inspect(current, core)
             if (phase == "closed" and not finished(final)) or (phase != "closed" and final["state"] != state["state"]):
                 raise Refusal("Close state changed; no close command was sent")
+            if row["tool"] == "agy" and state["state"] == "idle" and any(
+                    final["native"].get(field) != state["native"].get(field) for field in ("session", "pid", "start")):
+                raise Refusal("agy changed during close; /exit was not typed")
             if final["state"] == "held":
                 hold = current["restore_hold"]
                 expected = {field: hold.get(field) for field in ("pid", "start", "exe")}
@@ -1051,7 +1059,7 @@ def close(row, core, store):
 
         intent("closing")
         try:
-            result = agy_lane.herdr_type(core, row, "/exit", state["native"])
+            result = agy_lane.herdr_type(core, row, "/exit", state["native"], turn=False)
         except RpcError:
             reopen()  # Herdr typed nothing (a dialog opened since).
             raise
@@ -1061,9 +1069,10 @@ def close(row, core, store):
             time.sleep(0.25)
         if store.find(row["key"])["phase"] == "closing":
             try:
-                running = agy_lane.observe(terminal(core, row).get("pid"))["pid"]
+                info = terminal(core, row)
             except Refusal:  # its terminal is gone, and agy with it
-                running = None
+                info = {}
+            running = info.get("state") == "live" and agy_lane.observe(info.get("pid"))["pid"]
             if running:
                 reopen()
                 raise Refusal(f"agy has not exited after /exit; the lane stays open: flakelab sessions --read {row['name']}")

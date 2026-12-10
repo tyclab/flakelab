@@ -286,12 +286,22 @@ def sending(observed):
     return undo
 
 
-def observe(root, procs=None):
-    """{state, session, pid, start} of the agy at or below pid root; exited without one."""
+def launching(procs, root):
+    """A tmux lane's pane process before it execs agy: its shell, or the launcher in this script."""
+    fields = procs.stat(root)
+    return bool(fields) and fields[0] not in ("Z", "X") and procs.tool(root) != "agy"
+
+
+def observe(root, procs=None, pane=False):
+    """{state, session, pid, start} of the agy at or below pid root; exited without one.
+
+    pane: root is a tmux lane's pane process, which becomes agy by exec: starting until then.
+    """
     procs = procs or session_map.Procs()
     pid = process(root, procs)
     if not pid:
-        return {"state": "exited", "session": None, "pid": None}
+        state = "starting" if pane and root and launching(procs, root) else "exited"
+        return {"state": state, "session": None, "pid": None}
     session = session_map.agy_session(procs, pid)
     result = {"session": session, "pid": pid, "start": procs.start(pid)}
     # Without a conversation, agy has had no first message yet.
@@ -299,10 +309,10 @@ def observe(root, procs=None):
 
 
 def named(root, seconds):
-    """Poll observe() until agy holds a conversation or is gone; the last observation."""
+    """Poll a tmux pane's observe() until agy holds a conversation or is gone; the last observation."""
     deadline = time.monotonic() + seconds
     while True:
-        observed = observe(root)
+        observed = observe(root, pane=True)
         if observed["state"] == "exited" or observed.get("session") or time.monotonic() >= deadline:
             return observed
         time.sleep(0.25)
@@ -340,16 +350,17 @@ def herdr_state(observed, terminal):
     return observed["state"]
 
 
-def herdr_type(core, row, text, native):
+def herdr_type(core, row, text, native, turn=True):
     """Paste text and press Enter in an idle agy's Herdr terminal; Herdr refuses one that shows a dialog.
 
     Herdr's precondition takes idle or working only, and agy reports done after each turn
     (measured, agy 1.5.28, herdr-core 0.1.22): idle is required only where agy reports it.
+    turn: the text starts a turn whose hooks replace the working mark; /exit runs none.
     """
     params = {"terminal": row["terminal"], "text": text}
     if native.get("status") == "idle":
         params["if"] = "idle"
-    undo = sending(native)
+    undo = sending(native) if turn else (lambda: None)
     try:
         result = core.call("terminal.send", params)
     except BaseException:
@@ -364,9 +375,16 @@ def herdr_type(core, row, text, native):
 # The window command flakelab writes, from this generation's scripts or an earlier one's.
 COMMAND = re.compile(r'"?exec python3 ((?:\\.|\S)+)/agy_lane\.py exec -- agy(?: |"?$)')
 STORE_LIB = re.compile(r"/nix/store/[0-9a-z]{32}-scripts/lib")
+# The bottom rule may end in agy's context indicator (`ctx 15.9k/1M`).
 RULE = re.compile(r"\u2500{10,}")
-GRAY = re.compile(r"\x1b\[90m[^\x1b]*")
-ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+ANSI = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+
+def running(pid, start):
+    """Whether this agy process still runs: a zombie has exited."""
+    procs = session_map.Procs()
+    fields = procs.stat(pid)
+    return procs.start(pid) == start and fields[0] not in ("Z", "X")
 
 
 def tmux(*words):
@@ -397,7 +415,7 @@ def tmux_lane(target):
         window, panes, pane, pid, mode, dead, mark, command = (line.split("\x1f", 7) + [""] * 8)[:8]
         if not mark.startswith("agy:") or dead == "1" or not lane_command(command) or not pid.isdigit():
             continue
-        observed, marked = observe(int(pid), procs), mark.removeprefix("agy:")
+        observed, marked = observe(int(pid), procs, pane=True), mark.removeprefix("agy:")
         if target not in (window, marked, observed.get("session")):
             continue
         if marked and observed.get("session") not in (None, marked):
@@ -416,19 +434,23 @@ def tmux_lane(target):
 
 
 def screen(pane):
-    """The pane's lines without colour, and the text in agy's input box without its gray placeholder.
+    """The pane's lines without escape sequences, agy's input box, and the lines under it.
 
-    Measured on agy 1.5.28: the input box is the line between the last two rules; the footer is
-    `? for shortcuts` while the box is empty, and `esc to cancel` under a command's completion list.
+    Measured on agy 1.5.28: the input box is the text between the last two rules, after its `>`;
+    the first line under it is the footer `? for shortcuts` only while the box is empty, in every
+    colour scheme (a draft removes it, and the placeholder's colour follows the scheme), and the
+    completion list `> /exit` once /exit is typed.
     """
-    raw = tmux("capture-pane", "-p", "-e", "-t", pane).rstrip().splitlines()
-    lines = [ANSI.sub("", line).rstrip() for line in raw]
-    rules = [index for index, line in enumerate(lines) if RULE.fullmatch(line.strip())]
+    lines = [ANSI.sub("", line).rstrip() for line in tmux("capture-pane", "-p", "-e", "-t", pane).splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    rules = [index for index, line in enumerate(lines) if RULE.match(line.strip())]
     box = None
     if len(rules) >= 2:
-        typed = [ANSI.sub("", GRAY.sub("", line)) for line in raw[rules[-2] + 1:rules[-1]]]
-        box = "\n".join(line.removeprefix(">").strip() for line in typed).strip()
-    return {"lines": lines, "box": box, "after": lines[rules[-1] + 1:] if rules else []}
+        typed = [line.strip() for line in lines[rules[-2] + 1:rules[-1]]]
+        box = "\n".join(typed).removeprefix(">").strip()
+    after = [line.strip() for line in lines[rules[-1] + 1:]] if rules else []
+    return {"lines": lines, "box": box, "after": after}
 
 
 def tmux_state(lane):
@@ -440,10 +462,9 @@ def tmux_state(lane):
         seen = screen(lane["pane"])
     except subprocess.CalledProcessError:  # the pane is gone
         return "exited"
-    footer = seen["lines"][-1].lstrip() if seen["lines"] else ""
     # No hook has run in a new or resumed agy yet, so the screen alone says it waits for input.
-    if (not lane.get("unnamed") and not lane["in_mode"] and footer.startswith("? for shortcuts")
-            and seen["box"] == ""):
+    if (not lane.get("unnamed") and not lane["in_mode"] and seen["box"] is not None
+            and seen["after"][:1] and seen["after"][0].startswith("? for shortcuts")):
         return "idle"
     return "blocked" if lane["state"] == "idle" else "starting"
 
@@ -484,16 +505,20 @@ def tmux_close(target):
         again = tmux_lane(lane["window"])  # last, nearest the Enter
     except Refusal:  # another conversation or a second pane
         again = None
-    footer = seen["lines"][-1].lstrip() if seen["lines"] else ""
-    if (not again or any(again.get(key) != lane.get(key) for key in ("pid", "start", "session", "state"))
-            or again["in_mode"] or seen["box"] != "/exit" or not footer.startswith("esc to cancel")
-            or not (seen["after"][:1] and seen["after"][0].startswith("> /exit"))):
-        if not (again or lane)["in_mode"] and (seen["box"] or "").endswith("/exit"):
-            keys(lane["pane"], *["BSpace"] * len("/exit"))
+    same = bool(again) and all(again.get(key) == lane.get(key) for key in ("pid", "start", "session"))
+    if (not same or again["state"] != lane["state"] or again["in_mode"] or seen["box"] != "/exit"
+            or not (seen["after"][:1] and seen["after"][0].startswith("> /exit"))
+            or not any(line.startswith("esc to cancel") for line in seen["after"])):
+        # Erased only in the same agy, out of copy mode, where the box still ends in what was typed.
+        if same and not again["in_mode"] and (seen["box"] or "").endswith("/exit"):
+            try:
+                keys(lane["pane"], *["BSpace"] * len("/exit"))
+            except subprocess.CalledProcessError:  # the pane is gone
+                pass
         raise Refusal(f"not closed: {lane['window']} changed while /exit was typed; Enter was not sent")
     keys(lane["pane"], "Enter")
     deadline = time.monotonic() + 15
-    while session_map.Procs().start(lane["pid"]) == lane["start"]:
+    while running(lane["pid"], lane["start"]):
         if time.monotonic() >= deadline:
             raise Refusal(f"not closed: agy has not exited after /exit; see flakelab sessions --read {target}")
         time.sleep(0.2)

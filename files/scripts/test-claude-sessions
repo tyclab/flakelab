@@ -1621,7 +1621,7 @@ case "$1 $2" in
   "new-window "*|"new-session "*) print -r -- "$*" >> "${AGY_CREATED}"; print -r -- "@20" ;;
   "set-option -w") print -r -- "$4${US}$5${US}$6" >> "${AGY_MARKS}" ;;
   "show-options -w") awk -F"$US" -v w="$5" -v o="$6" '$1 == w && $2 == o { v = $3 } END { print v }' "${AGY_MARKS}" ;;
-  "display-message -p") print -r -- 8800 ;;
+  "display-message -p") [[ -z "${AGY_NO_PANE:-}" ]] || exit 1; print -r -- 8800 ;;
   "list-windows -t") [[ "$*" == *"#{window_name}" ]] && { cut -d"$US" -f2 "${AGY_WINDOWS}"; exit 0 }; cat "${AGY_WINDOWS}" ;;
   "list-panes -a") cat "${AGY_PANES_A}" ;;
   "list-panes -s") cat "${AGY_PANES}" ;;
@@ -1675,6 +1675,14 @@ rm -rf "${PROC}/8800"
 run_agy --start agy "${WORK}" --prompt "go" --detach
 check "an agy that ends before it names its conversation fails the start" "${RC}" "1"
 contains "and says so" "${ERR}" "agy ended before it named a conversation"
+mk_proc 8800 "${WORK}" 1
+run_agy --start agy "${WORK}" --prompt "go" --timeout 0 --detach
+check "a pane that has not run agy yet is starting, not ended" "${RC}" "0"
+contains "and runs on" "${ERR}" "agy named no conversation within 0 s"
+AGY_NO_PANE=1 run_agy --start agy "${WORK}" --prompt "go" --detach
+check "a window gone before its pane is read fails the start" "${RC}" "1"
+contains "and says so" "${ERR}" "agy ended before it named a conversation"
+rm -rf "${PROC}/8800"
 mk_agy
 print -r -- "@20${US}agy-lane${US}agy:${SID_G}${US}1${US}exec python3 ${SCRIPT_DIR}/lib/agy_lane.py exec -- agy" > "${AGY_WINDOWS}"
 
@@ -1694,7 +1702,8 @@ run_agy --wait "${SID_G}" --timeout 0
 check "without its prompt footer it is blocked, exit 1" "${RC} $(jq -r .state <<<"$OUT")" "1 blocked"
 run_agy --close "${SID_G}"
 check "and is not closed" "${RC}" "1"
-print -r -- "${AGY_EMPTY/> /> half typed }" > "${AGY_CAPTURE}"
+# A draft replaces the footer (measured).
+print -rl -- reply "${AGY_RULE}" "> half typed" "${AGY_RULE}" "                auto · Gemini 4 Hydrogen · low" > "${AGY_CAPTURE}"
 run_agy --close "${SID_G}"
 check "a draft in its input box is not closed" "${RC}" "1"
 excludes "and gets no keys" "$(<"${AGY_TMUX_LOG}")" "send-keys"
