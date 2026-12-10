@@ -1111,9 +1111,11 @@ in
         jq -e '.agentMode == "auto" and .colorScheme == "tokyo night"' "$settings" > /dev/null
         bash -euo pipefail ${entryLater}
         jq -e '.agentMode == "auto"' "$settings" > /dev/null
-        echo '{"agentMode":""}' > "$settings"
-        bash -euo pipefail ${entryAuto}
-        jq -e '.agentMode == "auto"' "$settings" > /dev/null
+        for other in '""' null false; do
+          echo "{\"agentMode\":$other}" > "$settings"
+          bash -euo pipefail ${entryAuto}
+          jq -e '.agentMode == "auto"' "$settings" > /dev/null
+        done
 
         echo "unset is auto to agy, which drops an explicit auto at its start: the file as agy saves it is not rewritten"
         fresh auto-unset

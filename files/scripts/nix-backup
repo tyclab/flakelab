@@ -329,12 +329,22 @@ typeset -gA AGY_FILES=(
 )
 AGY_DIRS=(rules skills plugins)
 
+# payload_linked <path>: whether <path>, or a folder on the way to it below this
+# instance's payload root, is a link; a path outside that root counts as one.
+payload_linked() {
+  [[ "$1" == "${INSTANCE_ROOT}/"* ]] || return 0
+  path_linked "${INSTANCE_ROOT}" "${1#${INSTANCE_ROOT}/}"
+}
+
 # drop_payload_copy <path> [why]: remove the payload's copy of an agy file or
 # folder that is a link at home now; a restore would lay it over that link.
+# Never through a link in the payload.
 drop_payload_copy() {
   local why="${2:-a link at home now}"
   [[ -e "$1" || -L "$1" ]] || return 0
-  if ${DRY_RUN}; then
+  if payload_linked "$1"; then
+    record_failure "A link in the backup, not removed through: ${1}"
+  elif ${DRY_RUN}; then
     log_dry "Would remove ${1}: ${why}"
   elif rm -rf -- "$1"; then
     log_ok "Removed ${1}: ${why}"
@@ -362,18 +372,29 @@ backup_merged() {
   local name rec copy
   "$1" "$2" "$3"
   ${COPIED} || return 0
-  local FORCE=true
   for name in ${=RENDERED_RECORDS[${2#${HOME_DIR}/}]:-}; do
-    rec="${RENDERED_DIR}/${name}.json"
+    rec="${HOME_DIR}/${RENDERED_DIR}/${name}.json"
     copy="${3:h}/rendered/${name}.json"
-    if path_linked "${3:h:h}" "${3:h:t}/rendered/${name}.json"; then
+    if payload_linked "${copy}"; then
       record_failure "A link in the backup, not written through: ${copy}"
-    elif path_linked "${HOME_DIR}" "${rec}" || [[ ! -f "${HOME_DIR}/${rec}" ]]; then
+    elif path_linked "${HOME_DIR}" "${RENDERED_DIR}/${name}.json"; then
+      drop_payload_copy "${copy}" "a link at home now"
+    elif [[ ! -f "${rec}" ]]; then
       drop_payload_copy "${copy}" "no record of it at home"
+    elif cmp -s "${rec}" "${copy}"; then
+      :
+    elif ${DRY_RUN}; then
+      log_dry "${rec} -> ${copy}"
     else
       ensure_private_dir "${copy:h}"
-      backup_private_file "${HOME_DIR}/${rec}" "${copy}"
-      ${COPIED} || ${DRY_RUN} || rm -f -- "${copy}"
+      if ! place_atomically "${rec}" "${copy}"; then
+        record_failure "Cannot back up ${rec}"
+        drop_payload_copy "${copy}" "its file was backed up without it"
+      elif chmod 600 "${copy}" 2> /dev/null; then
+        log_ok "Backed up: ${rec} -> ${copy}"
+      else
+        record_failure "Cannot set mode 600 on ${copy}"
+      fi
     fi
   done
   return 0
@@ -391,9 +412,10 @@ drop_records() {
 
 # restore_merged <restore-fn> <payload-file> <home-file> [local_wins]: the file
 # through restore_file or restore_private_file and, when that wrote it (COPIED),
-# its records from beside it. Without a record in the payload, or with a link
-# there, this box's goes: it names what an overwritten file held, and the next
-# activation would take that out of the restored one. None removes nothing.
+# its records from beside it. Without a record in the payload, with a link there
+# or with one that cannot be copied, this box's goes: it names what an
+# overwritten file held, and the next activation would take that out of the
+# restored one. None removes nothing.
 restore_merged() {
   local name rec copy
   "$1" "$2" "$3" "${4:-false}"
@@ -403,7 +425,7 @@ restore_merged() {
     copy="${2:h}/rendered/${name}.json"
     if path_linked "${HOME_DIR}" "${RENDERED_DIR}/${name}.json"; then
       record_failure "A link on the way to ${rec}: remove it, then restore again"
-    elif path_linked "${2:h:h}" "${2:h:t}/rendered/${name}.json" || [[ ! -f "${copy}" ]]; then
+    elif payload_linked "${copy}" || [[ ! -f "${copy}" ]]; then
       log_warn "No ${name} record in the backup, or a link there: this box's goes, so flakelab takes nothing out of ${3}; what it declared then and has dropped since stays"
       if ${DRY_RUN}; then
         [[ -e "${rec}" ]] && log_dry "Would remove ${rec}"
@@ -414,7 +436,12 @@ restore_merged() {
       log_dry "${copy} -> ${rec}"
     else
       ensure_private_dir "${rec:h}"
-      { place_atomically "${copy}" "${rec}" && chmod 600 "${rec}"; } || record_failure "Cannot restore ${rec}"
+      if ! place_atomically "${copy}" "${rec}"; then
+        record_failure "Cannot restore ${rec}; this box's goes"
+        rm -f -- "${rec}" || record_failure "Cannot remove ${rec}"
+      elif ! chmod 600 "${rec}" 2> /dev/null; then
+        record_failure "Cannot set mode 600 on ${rec}"
+      fi
     fi
   done
   return 0
@@ -742,7 +769,7 @@ place_atomically() {
   if cp "${src}" "${tmp}" && verify_copy "${src}" "${tmp}" && mv -T "${tmp}" "${dst}"; then
     return 0
   fi
-  rm -f "${tmp}"
+  rm -f "${tmp}" || true
   return 1
 }
 
