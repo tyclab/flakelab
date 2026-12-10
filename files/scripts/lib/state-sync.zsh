@@ -674,11 +674,24 @@ transcripts_for() {
 }
 transcripts_for claude
 
+# path_linked <base> <rel>: whether <base>/<rel> or a folder on the way to it
+# below <base> is a link, which a guard must not follow.
+path_linked() {
+  local p="$1" seg
+  for seg in "${(@s:/:)2}"; do
+    [[ -n "${seg}" ]] || continue
+    p+="/${seg}"
+    [[ -L "${p}" ]] && return 0
+  done
+  return 1
+}
+
 # This box's transcripts into reply, and in TX_RELS the path of each one's copy
 # below TX_STATE. Claude's and Codex's keep their path; `**` reaches subagent
 # transcripts below a session file. agy's full transcript (transcript.jsonl
 # holds the same lines with long fields cut) has the same name in every
-# conversation, so its copy is named after the conversation's folder.
+# conversation, so its copy is named after the conversation's folder; one
+# reached through a link is another file, and is left out.
 typeset -ga TX_RELS=()
 transcript_sources() {
   local f rel
@@ -688,6 +701,7 @@ transcript_sources() {
     for f in "${TX_HOME}"/*/.system_generated/logs/transcript_full.jsonl(N.); do
       rel="${${f#${TX_HOME}/}%%/*}"
       [[ "${rel}" =~ ${SIDE_UUID_RE} ]] || continue
+      path_linked "${TX_HOME}" "${f#${TX_HOME}/}" && continue
       reply+=("${f}")
       TX_RELS+=("${rel}.jsonl")
     done
@@ -906,56 +920,51 @@ transcript_unpacked() {
   fi
 }
 
-# transcript_line_at <file> <n>: REPLY = its line count, LINE = line <n>
-# (empty past the end). One pass; fails when it cannot be read whole.
-transcript_line_at() {
-  local out
-  out="$(transcript_unpacked "$1" | awk -v n="$2" '
-    NR == n { at = $0 }
-    END { print at; print NR }
-  ')" || return 1
-  REPLY="${out##*$'\n'}"
-  LINE="${out%$'\n'*}"
-  [[ "${REPLY}" == <-> ]]
-}
-
-# transcript_line_stamp <line>: REPLY = its top-level TX_STAMP; fails without one.
-transcript_line_stamp() {
-  REPLY="$(print -r -- "$1" | jq -Rr --arg k "${TX_STAMP}" 'fromjson? | objects | .[$k]? | strings' 2> /dev/null)"
-  [[ -n "${REPLY}" ]]
-}
-
 # transcript_tail_stamp <file>: REPLY = its line count, STAMP_AT = the number of
-# its last line with a top-level TX_STAMP, STAMP = that value: transcript_epoch's
-# tail rule, so the line found is the one the age was read from. One pass;
-# fails when it cannot be read whole or its last 64 lines carry no stamp.
+# its last line with a top-level TX_STAMP, STAMP = that value and STAMP_TAIL =
+# the lines after it, both as JSON: transcript_epoch's tail rule, so the line
+# found is the one the age was read from. One pass; fails when it cannot be
+# read whole or its last 64 lines carry no stamp. Split by (f): a pattern
+# expansion over a long line is quadratic in zsh.
 transcript_tail_stamp() {
   local out
+  local -a parts
   out="$(transcript_unpacked "$1" | awk '
     { kept[NR % 64] = $0 }
     END { print NR; for (i = (NR > 64 ? NR - 63 : 1); i <= NR; i++) print kept[i % 64] }
   ' | jq -Rrn --arg k "${TX_STAMP}" '
-    (input | tonumber) as $count | [inputs] | ($count - length) as $skip
-    | [to_entries[] | (.value | fromjson? | objects | .[$k]? | strings | select(length > 0)) as $stamp
-       | [$skip + .key + 1, $stamp]]
-    | last // empty | "\($count)\n\(.[0])\n\(.[1])"
+    (input | tonumber) as $count | [inputs] as $lines | ($count - ($lines | length)) as $skip
+    | [$lines | to_entries[] | (.value | fromjson? | objects | .[$k]? | strings | select(length > 0)) as $stamp
+       | [.key, $stamp]]
+    | last // empty
+    | $count, $skip + .[0] + 1, (.[1] | tojson), ($lines[.[0] + 1:] | tojson)
   ' 2> /dev/null)" || return 1
-  REPLY="${out%%$'\n'*}"
-  out="${out#*$'\n'}"
-  STAMP_AT="${out%%$'\n'*}"
-  STAMP="${out#*$'\n'}"
-  [[ "${REPLY}" == <-> && "${STAMP_AT}" == <1-> && -n "${STAMP}" ]]
+  parts=("${(@f)out}")
+  (( ${#parts} == 4 )) || return 1
+  REPLY="${parts[1]}" STAMP_AT="${parts[2]}" STAMP="${parts[3]}" STAMP_TAIL="${parts[4]}"
+  [[ "${REPLY}" == <-> && "${STAMP_AT}" == <1-> ]]
 }
 
-# transcript_copy_complete <transcript> <copy>: at least as many lines, and at
-# the transcript's last stamped line number a line with the same stamp. A last
-# line cut mid-write or without a stamp is covered by the count.
+# transcript_copy_complete <transcript> <copy>: at the transcript's last stamped
+# line number a line with the same stamp, and after it each of the transcript's
+# lines, or its redaction: whole JSON that holds [REDACTED:. A count alone would
+# pass a copy cut inside an unstamped last line, which awk still counts.
 transcript_copy_complete() {
   local -i lines at
-  local stamp
-  transcript_tail_stamp "$1" && lines="${REPLY}" && at="${STAMP_AT}" && stamp="${STAMP}" || return 1
-  transcript_line_at "$2" "${at}" && (( REPLY >= lines )) || return 1
-  transcript_line_stamp "${LINE}" && [[ "${REPLY}" == "${stamp}" ]]
+  local stamp tail out
+  transcript_tail_stamp "$1" && lines="${REPLY}" && at="${STAMP_AT}" \
+    && stamp="${STAMP}" && tail="${STAMP_TAIL}" || return 1
+  out="$(transcript_unpacked "$2" | awk -v at="${at}" -v n="${lines}" '
+    NR >= at && NR <= n { print }
+    END { exit (NR < n) }
+  ' | jq -Rrn --arg k "${TX_STAMP}" --argjson stamp "${stamp}" --slurpfile want <(print -r -- "${tail}") '
+    def redacted: . as $l | (fromjson? | objects | ($l | contains("[REDACTED:"))) // false;
+    [inputs] as $got | $want[0] as $tail
+    | ($got | length) == ($tail | length) + 1
+      and [$got[0] | fromjson? | objects | .[$k]? | strings] == [$stamp]
+      and all(range($tail | length); $got[. + 1] == $tail[.] or ($got[. + 1] | redacted))
+  ' 2> /dev/null)" || return 1
+  [[ "${out}" == true ]]
 }
 
 # Copy <file> — a branch about to lose its path — beside the root it lives in,
@@ -1049,14 +1058,10 @@ sync_transcript() {
     record_failure "Could not read transcript: ${src}"
     return 0
   fi
+  # Verified before it replaces dst: a short copy never reaches the state root.
   if ! place_atomically "${snap}" "${dst}"; then
     rm -f "${snap}"
-    record_failure "Transcript copy failed: ${src} -> ${dst}"
-    return 0
-  fi
-  if ! verify_copy "${snap}" "${dst}"; then
-    rm -f "${snap}"
-    record_failure "Verification failed, transcript differs: ${dst}"
+    record_failure "Transcript copy failed or did not verify: ${src} -> ${dst}"
     return 0
   fi
   rm -f "${snap}"

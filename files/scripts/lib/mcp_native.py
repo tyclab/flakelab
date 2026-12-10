@@ -275,8 +275,16 @@ def agy_check(config, native_rows=()):
         return rows + [_agy_row("flakelab plugin", "agy-client-config-invalid")]
     rows += [_agy_row("flakelab_" + key, "agy-plugin-server-missing")
              for key in agy.get("pluginServers") or [] if key not in plugin]
-    rows += [_agy_row("flakelab_" + key, _agy_launch_status(entry) or "configured") for key, entry in plugin.items()]
+    rows += [_agy_row("flakelab_" + key, _agy_plugin_status(entry, servers.get("flakelab_" + key)))
+             for key, entry in plugin.items()]
     return rows
+
+
+def _agy_plugin_status(entry, mine):
+    """A plugin server's status. `agy mcp disable` turns one off in agy's own file, under its full name."""
+    if isinstance(mine, dict) and mine.get("disabled") is True:
+        return "agy-server-disabled"
+    return _agy_launch_status(entry) or "configured"
 
 
 def _secrets(secret_file, names):

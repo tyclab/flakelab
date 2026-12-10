@@ -4275,6 +4275,73 @@ absent  "config.json's too"                      "${AG_BAK}/config/config.json"
 absent  "and the plugins folder's"               "${AG_BAK}/config/plugins"
 exists  "the files still at home stay"           "${AG_BAK}/config/mcp_config.json"
 
+print -r -- "a backup writes through no link in the payload and reads through none at home"
+fixture agy-backup-links
+agy_home
+run_backup --force
+check   "the first backup exits clean"           "${RC}" "0"
+OUTSIDE="${BASE}/agy-backup-links/outside"
+mkdir -p "${OUTSIDE}/dir"
+print -r -- "not the payload's" > "${OUTSIDE}/file"
+rm -f -- "${AG_BAK}/settings.json"
+ln -s -- "${OUTSIDE}/file" "${AG_BAK}/settings.json"
+print -r -- '{"model":"changed"}' > "${AG}/settings.json"
+run_backup --force
+check   "a linked payload file fails the run"    "${RC}" "1"
+check   "and its target is untouched"            "$(< "${OUTSIDE}/file")" "not the payload's"
+rm -f -- "${AG_BAK}/settings.json"
+mv -- "${AG_BAK}/config" "${BASE}/agy-backup-links/config-was"
+ln -s -- "${OUTSIDE}/dir" "${AG_BAK}/config"
+run_backup --force
+check   "a linked payload folder fails the run"  "${RC}" "1"
+check   "and nothing is written into its target" "$(ls -A "${OUTSIDE}/dir")" ""
+rm -f -- "${AG_BAK}/config"
+mv -- "${BASE}/agy-backup-links/config-was" "${AG_BAK}/config"
+mv -- "${GC}" "${OUTSIDE}/gemini-config"
+ln -s -- "${OUTSIDE}/gemini-config" "${GC}"
+run_backup --force
+check   "a link at home on the way exits clean"  "${RC}" "0"
+absent  "the copy of a file behind it goes"      "${AG_BAK}/config/mcp_config.json"
+absent  "and of a folder behind it"              "${AG_BAK}/config/rules"
+same    "a file on a path without a link stays"  "${AG}/settings.json" "${AG_BAK}/settings.json"
+
+print -r -- "a restore writes through no link at home and follows none in the payload"
+fixture agy-restore-through
+agy_home
+run_backup --force
+check   "the backup exits clean"                 "${RC}" "0"
+OUTSIDE="${BASE}/agy-restore-through/outside"
+mkdir -p "${OUTSIDE}"
+mv -- "${GC}" "${OUTSIDE}/gemini-config"
+rm -f -- "${OUTSIDE}/gemini-config/mcp_config.json"
+rm -rf -- "${OUTSIDE}/gemini-config/rules"
+ln -s -- "${OUTSIDE}/gemini-config" "${GC}"
+run_restore --force
+check   "the restore exits clean"                "${RC}" "0"
+absent  "no file is written behind the link"     "${OUTSIDE}/gemini-config/mcp_config.json"
+absent  "nor a folder"                           "${OUTSIDE}/gemini-config/rules"
+contains "it says so"                            "${OUT}" "not restoring"
+rm -f -- "${GC}"
+mv -- "${OUTSIDE}/gemini-config" "${GC}"
+print -r -- "outside-only content" > "${OUTSIDE}/file"
+rm -f -- "${AG_BAK}/keybindings.json" "${AG}/keybindings.json"
+ln -s -- "${OUTSIDE}/file" "${AG_BAK}/keybindings.json"
+run_restore --force
+check   "the restore exits clean"                "${RC}" "0"
+absent  "a linked payload file is not followed"  "${AG}/keybindings.json"
+
+print -r -- "a link whose name holds a newline stays a link through a restore"
+fixture agy-newline-link
+agy_home
+run_backup --force
+NL_NAME=$'new\nline.md'
+ln -s -- "${AG_STORE}/rule.md" "${GC}/rules/${NL_NAME}"
+print -r -- "an old copy" > "${AG_BAK}/config/rules/${NL_NAME}"
+run_restore --force
+check   "the restore exits clean"                "${RC}" "0"
+is_link "the link stays a link"                  "${GC}/rules/${NL_NAME}"
+check   "its target is untouched"                "$(< "${AG_STORE}/rule.md")" "from the flake"
+
 print -r -- "a restore onto a box without ~/.gemini makes agy's folders owner-only"
 fixture agy-restore-fresh
 agy_home
@@ -4359,6 +4426,49 @@ touch -d '1 hour ago' "${AG}/brain/${AGY_ID1}/.system_generated/logs/transcript_
 run_backup --force
 check    "a full backup exits clean"             "${RC}" "0"
 check    "and grows the copy"                    "$(wc -l < "${AGS}/${AGY_ID1}.jsonl")" "3"
+
+print -r -- "an agy transcript reached through a link is not copied"
+state_fixture agy-linked-transcript
+TRANSCRIPTS=1
+agy_home
+AGS="${FIX_STATE}/agy/conversations"
+agy_conversation "${AGY_ID2}" '{"created_at":"2026-09-23T10:00:00Z","step_index":0}'
+mkdir -p "${BASE}/agy-linked-transcript/elsewhere"
+mv -- "${AG}/brain/${AGY_ID2}/.system_generated" "${BASE}/agy-linked-transcript/elsewhere/"
+ln -s -- "${BASE}/agy-linked-transcript/elsewhere/.system_generated" "${AG}/brain/${AGY_ID2}/.system_generated"
+run_backup --state-only --force
+check    "the run exits clean"                   "${RC}" "0"
+absent   "the linked conversation has no copy"   "${AGS}/${AGY_ID2}.jsonl"
+exists   "a conversation without a link has one" "${AGS}/${AGY_ID1}.jsonl"
+
+print -r -- "a copy cut short on its way into the state root never replaces the one there"
+state_fixture agy-short-copy
+TRANSCRIPTS=1
+agy_home
+AGS="${FIX_STATE}/agy/conversations"
+agy_conversation "${AGY_ID1}" '{"created_at":"2026-09-23T10:00:00Z","step_index":0}'
+run_backup --state-only --force
+check    "the first run exits clean"             "${RC}" "0"
+cp -- "${AGS}/${AGY_ID1}.jsonl" "${BASE}/agy-short-copy/first"
+print -r -- '{"created_at":"2026-09-23T10:00:09Z","step_index":1}' \
+  >> "${AG}/brain/${AGY_ID1}/.system_generated/logs/transcript_full.jsonl"
+# A cp that loses the last bytes of what it writes into the state root, as a
+# full or flaky mount does while still exiting 0.
+mkdir -p "${BASE}/short-cp"
+cat > "${BASE}/short-cp/cp" <<SHORTCP
+#!/usr/bin/env zsh
+"$(command -v cp)" "\$@" || exit
+[[ "\${@[-1]}" == */agy/conversations/.*.flakelab-tmp.* ]] && truncate -s -3 -- "\${@[-1]}"
+exit 0
+SHORTCP
+chmod +x "${BASE}/short-cp/cp"
+PATH="${BASE}/short-cp:${PATH}" run_backup --state-only --force
+check    "the run fails"                         "${RC}" "1"
+same     "the copy already there is untouched"   "${BASE}/agy-short-copy/first" "${AGS}/${AGY_ID1}.jsonl"
+no_scratch "no work file is left beside it"      "${AGS}"
+run_backup --state-only --force
+check    "the next run exits clean"              "${RC}" "0"
+same     "and places the whole transcript"       "${AG}/brain/${AGY_ID1}/.system_generated/logs/transcript_full.jsonl" "${AGS}/${AGY_ID1}.jsonl"
 
 print -r -- "one secret in two agy conversations is held per conversation and scrubbed from each"
 state_fixture agy-review
