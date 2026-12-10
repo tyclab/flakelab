@@ -41,7 +41,12 @@ while (( $# > 0 )); do
       echo "Blocking checks cover: the activation (its failure log and the system's"
       echo "recorded result), the WSLInterop handler, systemd as PID 1 and the cgroup"
       echo "it runs in (WSL target only), the AI CLIs the overlay installs (Claude Code"
-      echo "as the native ~/.local/bin/claude; Codex), the switcher (tycswap), its"
+      echo "as the native ~/.local/bin/claude; Codex; with agy.enable agy as"
+      echo "~/.local/bin/agy), with agy.enable the flakelab plugin as 'agy plugin"
+      echo "validate --strict' reads it, a valid ~/.gemini/antigravity-cli/settings.json"
+      echo "holding every rule and folder flakelab merged and read_file(/nix) and"
+      echo "read_file(/run/current-system), without which agy's terminal sandbox runs"
+      echo "nothing, the switcher (tycswap), its"
       echo "auto-switch timer and, on WSL, its Windows tray (flakelab tray status),"
       echo "which git config file wins, secrets.env (mode + CRLF), the mode of the GitHub"
       echo "token rendered for nix,"
@@ -50,6 +55,9 @@ while (( $# > 0 )); do
       echo "OpenSSH Server whose sshd_config still accepts passwords (none set up: no line)."
       echo ""
       echo "Non-blocking (WARN): deferred activation steps, a skip-healthcheck marker,"
+      echo "agy's settings.json at a mode other than 600 or without flakelab's record of"
+      echo "what it merged, no unprivileged user namespaces (unshare -U true) for agy's"
+      echo "sandbox, which only a real agy session proves runs a command,"
       echo "a Windows sshd_config that cannot be read,"
       echo "no GitHub token for nix, or one not rendered or out of date,"
       echo "run-time overrides of the auto-switch settings, Claude plugins installed,"
@@ -96,7 +104,7 @@ log_hint() { print -rP -- "         ${1//\%/%%}" >&2 }
 # a requirement.
 GITLAB_GROUPS="${FLAKELAB_GITLAB_GROUPS-0}"
 GITLAB_REPOS="${FLAKELAB_GITLAB_REPOS-0}"
-# The AI CLIs activation installs (installClaude, installCodex),
+# The AI CLIs activation installs (installClaude, installCodex, agy.enable),
 # exported by the same wrapper; unset checks none, for the same reason.
 AI_CLIS=(${=FLAKELAB_AI_CLIS-})
 installs() { (( ${AI_CLIS[(Ie)$1]} )) }
@@ -115,6 +123,7 @@ case "${FLAKELAB_SOPS_RENDER-}" in
 esac
 CLAUDE_SETTINGS="${HOME}/.claude/settings.json"
 CLAUDE_NATIVE="${HOME}/.local/bin/claude"
+AGY_NATIVE="${HOME}/.local/bin/agy"
 # The one competing install a box makes itself: ~/.npmrc's prefix.
 CLAUDE_NPM_GLOBAL="${HOME}/.npm-global/bin/claude"
 CLAUDE_REMOTE_CONTROL="${FLAKELAB_CLAUDE_REMOTE_CONTROL:-false}"
@@ -399,6 +408,73 @@ _check_claude_blockers() {
   return 0
 }
 
+# agy.enable: the flakelab plugin as agy's own loader reads it, what agySettings merged into
+# settings.json by its records, and what agy's terminal sandbox needs on NixOS (known-issues.md).
+# The login token beside settings.json is never read.
+_check_agy() {
+  local plugin="${HOME}/.gemini/config/plugins/flakelab" settings="${HOME}/.gemini/antigravity-cli/settings.json"
+  local rendered="${HOME}/.local/state/flakelab/activation-rendered" out rc findings line mode name key missing
+  local sandbox='["read_file(/nix)","read_file(/run/current-system)"]'
+  if [[ ! -d "${plugin}" ]]; then
+    log_ok "note: no flakelab plugin for agy (questions.enable or agy.instructions writes it)"
+  elif [[ -x "${AGY_NATIVE}" ]]; then
+    out="$(timeout 60 "${AGY_NATIVE}" plugin validate --strict --json "${plugin}" 2>&1)"
+    rc=$?
+    if (( rc == 0 )); then
+      log_ok "the flakelab plugin passes agy plugin validate --strict"
+    else
+      log_fail "agy plugin validate --strict fails on ${plugin} (exit ${rc})"
+      findings="$(print -r -- "${out}" | jq -r '.findings[]? | select(.severity != "note") | "\(.severity): \(.file // "-"): \(.message)"' 2> /dev/null)"
+      [[ -n "${findings}" ]] || findings="${out##*$'\n'}"
+      for line in "${(@f)findings}"; do log_hint "${line}"; done
+      log_hint "flakelab update rewrites the plugin; the full report: agy plugin validate --strict ${plugin}"
+    fi
+  fi
+  if [[ ! -e "${settings}" ]]; then
+    log_fail "no ${settings}: the rules and folders agy.enable declares were never merged"
+    log_hint "flakelab update writes it"
+  elif ! jq -e 'type == "object" and ((.permissions.allow // []) | type) == "array" and ((.trustedWorkspaces // []) | type) == "array"' "${settings}" > /dev/null 2>&1; then
+    log_fail "${settings} is not one JSON object with lists in permissions.allow and trustedWorkspaces; agy shows its Settings Error screen and nothing is merged"
+    log_hint "repair it, then: flakelab update"
+  else
+    mode="$(stat -c %a "${settings}" 2> /dev/null)"
+    if [[ "${mode}" == 600 ]]; then
+      log_ok "${settings} is valid JSON, mode 600"
+    else
+      log_warn "${settings} is mode ${mode:-?}, expected 600"
+      log_hint "chmod 600 ${settings}"
+    fi
+    for name key in agy-permissions-allow .permissions.allow agy-trusted-workspaces .trustedWorkspaces; do
+      # The two sandbox rules have their own line below.
+      if ! missing="$(jq -nr --slurpfile want "${rendered}/${name}.json" --slurpfile have "${settings}" --argjson sandbox "${sandbox}" \
+          "(\$want[0] | map(strings)) - (\$have[0] | ${key} // []) - \$sandbox | .[]" 2> /dev/null)"; then
+        log_warn "no record of what flakelab merged into ${key#.} (${rendered}/${name}.json)"
+        log_hint "flakelab update merges and records it"
+      elif [[ -n "${missing}" ]]; then
+        log_fail "${settings} ${key#.} lacks what flakelab merged: ${(j:, :)${(@f)missing}}"
+        log_hint "flakelab update merges it again"
+      else
+        log_ok "every entry flakelab merged into ${key#.} is there"
+      fi
+    done
+    missing="$(jq -r --argjson sandbox "${sandbox}" '$sandbox - (.permissions.allow // []) | .[]' "${settings}" 2> /dev/null)"
+    if [[ -n "${missing}" ]]; then
+      log_fail "permissions.allow lacks ${(j:, :)${(@f)missing}}: every command in agy's terminal sandbox fails with 'sbox: exec /proc/self/exe: no such file or directory'"
+      log_hint "flakelab update adds both (agy.enable)"
+    else
+      log_ok "agy's terminal sandbox may read /nix and /run/current-system, which its re-executed binary needs"
+    fi
+  fi
+  if unshare -U true > /dev/null 2>&1; then
+    log_ok "unprivileged user namespaces work (unshare -U true), which agy's terminal sandbox uses"
+  else
+    log_warn "unshare -U true fails: agy runs without its terminal sandbox, and without auto mode"
+    log_hint "check user.max_user_namespaces: sysctl user.max_user_namespaces"
+  fi
+  log_hint "only a real agy session proves its sandbox runs a command: agy has no way to run one without a model turn"
+  return 0
+}
+
 # Activation warnings are recorded by flakelab-warn.
 log_head "Activation"
 if [[ -s "${WARN_LOG}" ]]; then
@@ -598,9 +674,23 @@ if installs codex; then
   fi
 fi
 
+if installs agy; then
+  if [[ -x "${AGY_NATIVE}" ]]; then
+    log_ok "agy present (~/.local/bin/agy — $(${AGY_NATIVE} --version 2>/dev/null || echo 'version unknown'))"
+  else
+    log_fail "agy is not installed at ~/.local/bin/agy"
+    log_hint "flakelab update installs it; by hand: curl -fsSL https://antigravity.google/cli/install.sh | bash"
+  fi
+fi
+
 # Any claude on the box reads them, a hand-installed one too.
 if installs claude || [[ -x "${CLAUDE_NATIVE}" ]]; then
   _check_claude_blockers
+fi
+
+if installs agy; then
+  log_head "agy"
+  _check_agy
 fi
 
 # Switcher — tycswap, the account switcher: the binary, its store's modes, the

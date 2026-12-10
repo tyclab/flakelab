@@ -1,5 +1,6 @@
 # Servers registered in both Claude and Codex: the shared OAuth accounts and the
-# headless browser; and the one constant both clients' Playwright setup reads.
+# headless browser; the one constant both clients' Playwright setup reads; and
+# the client files `flakelab mcp doctor` reads, agy's among them.
 { pkgs, cfg }:
 let
   inherit (pkgs) lib;
@@ -9,6 +10,7 @@ let
   windowsChromePath = "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe";
   # renovate: datasource=npm depName=mcp-remote
   remoteVersion = "0.18.0";
+  agyEnabled = cfg.agy.enable or false;
   settings = pkgs.writeText "flakelab-mcp.json" (
     builtins.toJSON {
       inherit remoteVersion;
@@ -22,6 +24,13 @@ let
         claude = "/home/${cfg.username}/.claude.json";
         codexSystem = "/etc/codex/config.toml";
         codexUser = "/home/${cfg.username}/.codex/config.toml";
+        agy = "/home/${cfg.username}/.gemini/config/mcp_config.json";
+        agyPlugin = "/home/${cfg.username}/.gemini/config/plugins/flakelab/mcp_config.json";
+      };
+      # Read only: agy's own file holds what its user added, the plugin what flakelab wrote.
+      agy = {
+        enable = agyEnabled;
+        pluginServers = lib.optional (cfg.questions.enable or false) "questions";
       };
       nativeServers =
         lib.mapAttrs
@@ -36,6 +45,8 @@ let
               inherit claudeEnabled claudeDisabled;
               claudeInstalled = cfg.installClaude;
               codexEnabled = cfg.installCodex;
+              # `flakelab mcp connect` serves agy a helper server only.
+              agyEnabled = agyEnabled && server ? http_headers_helper;
               tokenEnv = server.bearer_token_env_var or null;
               helper = server.http_headers_helper or null;
               clientsAgree =

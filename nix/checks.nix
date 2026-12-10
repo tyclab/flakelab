@@ -297,6 +297,25 @@ in
           mcpBrowsers.headless = false;
         };
       };
+      # The client files and flags `flakelab mcp doctor` reads with agy.enable on.
+      agyClient = import ./mcp-clients.nix {
+        inherit pkgs;
+        cfg = self.nixosConfigurations.default.config.flakelab // {
+          agy.enable = true;
+          questions.enable = true;
+          installCodex = true;
+          codexSettings.mcp_servers = {
+            helper-fixture = {
+              url = "https://example.invalid/helper-mcp";
+              http_headers_helper = "printf '{}'";
+            };
+            token-fixture = {
+              url = "https://example.invalid/token-mcp";
+              bearer_token_env_var = "FIXTURE_KEY";
+            };
+          };
+        };
+      };
       fixture = self.nixosConfigurations.default.extendModules {
         modules = [
           {
@@ -417,6 +436,13 @@ in
         jq -e '.gateway == "operator@devbox" and .servers.fixture.callbackPort == 18871' "$config"
         jq -e '.nativeServers["native-fixture"] | .tokenEnv == "FIXTURE_KEY" and .clientsAgree and .claudeEnabled and .codexEnabled' "$config"
         jq -e '.nativeSecretFile == "/home/${fixture.config.flakelab.username}/.config/flakelab/secrets.env"' "$config"
+        jq -e '.agy == {"enable": false, "pluginServers": ["questions"]} and (.nativeServers["native-fixture"].agyEnabled == false)' "$config"
+        jq -e --arg home "/home/${fixture.config.flakelab.username}" '
+          .agy == {"enable": true, "pluginServers": ["questions"]}
+          and .nativeClientFiles.agy == $home + "/.gemini/config/mcp_config.json"
+          and .nativeClientFiles.agyPlugin == $home + "/.gemini/config/plugins/flakelab/mcp_config.json"
+          and .nativeServers["helper-fixture"].agyEnabled == true
+          and .nativeServers["token-fixture"].agyEnabled == false' ${agyClient.settings}
 
         jq -e '.mcpServers."playwright-headless" | .type == "stdio" and (.command | endswith("/bin/flakelab-playwright-headless")) and .args == []' "$fixtureHome/.claude.json"
         toml2json ${codexSettings} | jq -e '.mcp_servers."playwright-headless".command | endswith("/bin/flakelab-playwright-headless")'
@@ -1769,7 +1795,19 @@ in
       claudeOnly = packagesFor true false;
       codexOnly = packagesFor false true;
       neither = packagesFor false false;
+      agyEntry =
+        let
+          inherit
+            (self.nixosConfigurations.default.extendModules {
+              modules = [ { flakelab.agy.enable = true; } ];
+            })
+            config
+            ;
+        in
+        pkgs.writeText "installAgyCli-activation"
+          config.home-manager.users.${config.flakelab.username}.home.activation.installAgyCli.data;
     in
+    assert hm.home.activation.installAgyCli.data == "";
     # Sandbox executables must be on PATH even when only one client is installed.
     assert bwrap == pkgsDev.bubblewrap;
     assert builtins.elem bwrap hm.home.packages;
@@ -1872,6 +1910,37 @@ in
       test "$(cat "$HOME/installer-prompt")" = 1
       nothingDeferred
       noWarn
+
+      echo "agy: an offline first install is deferred"
+      fresh agy-absent
+      activate ${agyEntry}
+      test ! -e "$HOME/.local/bin/agy"
+      deferred "agy not installed"
+      noWarn
+
+      # The installer refuses every flag but --dir, so it runs bare.
+      echo "agy: a first install runs the official installer bare, with ~/.local/bin on PATH"
+      fresh agy-online
+      curl() {
+        printf '%s\n' "$@" > "$HOME/curl-args"
+        printf '%s\n' 'printf "%s\n" "$#" > "$HOME/installer-args"' 'printf "%s\n" "$PATH" > "$HOME/installer-path"' \
+          'touch "$HOME/.local/bin/agy" && chmod +x "$HOME/.local/bin/agy"'
+      }
+      export -f curl
+      activate ${agyEntry}
+      offline
+      test -x "$HOME/.local/bin/agy"
+      grep -qx https://antigravity.google/cli/install.sh "$HOME/curl-args"
+      test "$(cat "$HOME/installer-args")" = 0
+      case ":$(cat "$HOME/installer-path"):" in *":$HOME/.local/bin:"*) ;; *) exit 1 ;; esac
+      nothingDeferred
+      noWarn
+
+      echo "agy: installed, it is left to update itself"
+      rm "$HOME/curl-args"
+      activate ${agyEntry}
+      test ! -e "$HOME/curl-args"
+      nothingDeferred
 
       touch $out
     '';

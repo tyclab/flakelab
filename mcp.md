@@ -66,6 +66,17 @@ through the pinned `mcp-remote` (`--transport http-only --no-oauth --header-comm
 re-running the helper on HTTP 401 without copying the bearer token into that
 client's config file.
 
+flakelab writes no entry into agy's own `~/.gemini/config/mcp_config.json`;
+its servers reach agy only through the plugin `flakelab`
+(`flakelab_questions`). With `agy.enable`, `flakelab mcp doctor` reads both
+files and changes neither. An entry for a helper server is optional; when
+present it must run `flakelab mcp connect <name>` and not be `disabled`, and
+that server's row says `"agy": "present"` or `"absent"`. Every other entry
+that runs `flakelab mcp connect`, and each plugin server, gets an agy row:
+`configured`, `agy-server-disabled`, `agy-command-missing`,
+`agy-server-not-served` (connect refuses that name),
+`agy-plugin-server-missing` or `agy-client-config-invalid`.
+
 ## Headless browser
 
 `mcpBrowsers.headless = true` registers `playwright-headless` in Claude and
