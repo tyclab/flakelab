@@ -113,7 +113,7 @@ sync_artifact_find_args() {
 SHARED_CATEGORIES=(ssh gitconfig secrets)
 # Everything else is per-instance: .gitignore names the shared/ categories one by
 # one, so a new shared category stays committable until .gitignore learns about it.
-INSTANCE_CATEGORIES=(shell kube k9s glab-cli claude codex helm tycswap)
+INSTANCE_CATEGORIES=(shell kube k9s glab-cli claude codex agy helm tycswap)
 
 resolve_backup_path() {
   local category="$1"
@@ -136,6 +136,7 @@ recompute_backup_paths() {
   BACKUP_GLAB="$(resolve_backup_path glab-cli)"
   BACKUP_CLAUDE="$(resolve_backup_path claude)"
   BACKUP_CODEX="$(resolve_backup_path codex)"
+  BACKUP_AGY="$(resolve_backup_path agy)"
   BACKUP_HELM="$(resolve_backup_path helm)"
   BACKUP_TYCSWAP="$(resolve_backup_path tycswap)"
 }
@@ -226,7 +227,8 @@ while (( $# > 0 )); do
       echo "  FLAKELAB_BOX_NAME           this box's name for its payload instance, slug manifest and gate ledger (set by the nix wrapper from boxName; wins over the two below)"
       echo "  FLAKELAB_INSTANCE           instance name off WSL, where WSL_DISTRO_NAME is unset (set by the nix wrapper from hostName)"
       echo "  FLAKELAB_STATE_ROOT         optional shared-state root (a synced folder, never a git checkout)"
-      echo "  FLAKELAB_STATE_TRANSCRIPTS  1 to include Claude transcripts and Codex sessions in the state root"
+      echo "  FLAKELAB_STATE_TRANSCRIPTS  1 to include Claude transcripts, Codex sessions and agy conversation"
+      echo "                       transcripts in the state root (agy's are pushed, never pulled or restored)"
       echo "  FLAKELAB_STATE_TRANSCRIPT_SECRETS  review (default): hold each transcript secret for --review-secrets;"
       echo "                       redact: the redacted synced copy is the ruling, nothing is held or asked"
       echo "  FLAKELAB_STATE_GATE_CONFIG  gitleaks config for the secret gate (set by the nix wrapper)"
@@ -314,6 +316,18 @@ memory_root() {
     print -r -- "${BACKUP_CLAUDE}/projects"
   fi
 }
+
+# agy's own configuration, home path to payload path: never its login token
+# (antigravity-oauth-token), caches, logs or conversations. AGY_DIRS sit in
+# ~/.gemini/config; their links into the store are the flake's, not copied.
+typeset -gA AGY_FILES=(
+  .gemini/antigravity-cli/settings.json    settings.json
+  .gemini/antigravity-cli/keybindings.json keybindings.json
+  .gemini/config/mcp_config.json           config/mcp_config.json
+  .gemini/config/hooks.json                config/hooks.json
+  .gemini/config/config.json               config/config.json
+)
+AGY_DIRS=(rules skills plugins)
 
 # Codex keeps one memory tree, not one per project.
 codex_memory_root() {
@@ -468,6 +482,7 @@ verify_tree() {
   local keep_newer="${3:-false}"
   local -a opts=(-rlcn -8 --out-format='%i %n' "--exclude=${^SYNC_ARTIFACT_GLOBS[@]}")
   ${keep_newer} && opts+=(--update)
+  ${MIRROR_SKIP_LINKS} && link_filters "${dst}" && opts+=("${reply[@]}")
 
   local -i mismatches=0
   rsync_tree "${opts[@]}" "${src}/" "${dst}/" || mismatches=1
@@ -780,6 +795,7 @@ mirror_tree() {
   local -a opts=(-rltE -8 --force "--exclude=${^SYNC_ARTIFACT_GLOBS[@]}")
   ${purge} && opts+=(--delete --delete-excluded)
   ${keep_newer} && opts+=(--update --info=skip1)
+  ${MIRROR_SKIP_LINKS} && link_filters "${dst}" && opts+=("${reply[@]}")
 
   MIRROR_KEPT_RELS=()
   MIRROR_STARTED=$(( $(date +%s) - 1 ))
@@ -790,6 +806,29 @@ mirror_tree() {
   done
   MIRROR_KEPT=${#MIRROR_KEPT_RELS}
   ${ok}
+}
+
+# true for a mirror that leaves every symlink alone, on either side, rebound
+# for one call by backup_dir_unlinked and restore_dir_unlinked. home-manager's
+# links into the store are the flake's: a copy of one restores a link into
+# another box's store, and a file put over one fails the next activation.
+MIRROR_SKIP_LINKS=false
+backup_dir_unlinked() { local MIRROR_SKIP_LINKS=true; backup_dir "$@" }
+restore_dir_unlinked() { local MIRROR_SKIP_LINKS=true; restore_dir "$@" }
+
+# reply = the rsync filters for that: skip the source's links, exclude each of
+# <dst>'s by its path, wildcards escaped.
+link_filters() {
+  local rel
+  reply=(--no-links)
+  while IFS= read -r rel; do
+    rel="${rel//\\/\\\\}"
+    rel="${rel//\*/\\*}"
+    rel="${rel//\?/\\?}"
+    rel="${rel//\[/\\[}"
+    reply+=("--exclude=/${rel}")
+  done < <([[ -d "$1" ]] && find "$1" -type l -printf '%P\n' 2> /dev/null)
+  return 0
 }
 
 # $3 = purge; false = additive, for a destination several machines write into.
@@ -1261,6 +1300,22 @@ do_restore() {
     fi
   fi
 
+  log_info "--- agy ---"
+  if [[ -d "${BACKUP_AGY}" ]]; then
+    ensure_dir "${HOME_DIR}/.gemini/antigravity-cli"
+    ensure_dir "${HOME_DIR}/.gemini/config"
+    # Like Codex's config.toml: activation merges its declarations back in.
+    local agy_f
+    for agy_f in "${(@k)AGY_FILES}"; do
+      restore_private_file "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}" "${HOME_DIR}/${agy_f}"
+    done
+    for agy_f in "${AGY_DIRS[@]}"; do
+      restore_dir_unlinked "${BACKUP_AGY}/config/${agy_f}" "${HOME_DIR}/.gemini/config/${agy_f}" true
+      fix_script_permissions "${HOME_DIR}/.gemini/config/${agy_f}"
+    done
+    # No transcripts: a conversation resumes from its database, which no copy carries.
+  fi
+
   echo ""
   if (( ${#CONFLICTS_KEPT} > 0 )); then
     log_warn "Kept ${#CONFLICTS_KEPT} existing file(s) (--skip-conflicts):"
@@ -1452,6 +1507,29 @@ do_backup() {
     log_warn "No ~/.codex directory found, skipping"
   fi
 
+  log_info "--- agy ---"
+  if [[ -d "${HOME_DIR}/.gemini" ]]; then
+    # 700 and 600: mcp_config.json can carry server headers and environment.
+    ensure_private_dir "${BACKUP_AGY}"
+    ensure_private_dir "${BACKUP_AGY}/config"
+    local agy_f
+    for agy_f in "${(@k)AGY_FILES}"; do
+      [[ -f "${HOME_DIR}/${agy_f}" && ! -L "${HOME_DIR}/${agy_f}" ]] || continue
+      backup_private_file "${HOME_DIR}/${agy_f}" "${BACKUP_AGY}/${AGY_FILES[${agy_f}]}"
+    done
+    for agy_f in "${AGY_DIRS[@]}"; do
+      [[ -d "${HOME_DIR}/.gemini/config/${agy_f}" && ! -L "${HOME_DIR}/.gemini/config/${agy_f}" ]] || continue
+      backup_dir_unlinked "${HOME_DIR}/.gemini/config/${agy_f}" "${BACKUP_AGY}/config/${agy_f}"
+    done
+    if state_enabled && ${STATE_TRANSCRIPTS}; then
+      transcripts_for agy
+      fold_transcript_conflicts
+      backup_transcripts
+    fi
+  else
+    log_info "No ~/.gemini directory found, skipping agy"
+  fi
+
   check_dirty_repos
 
   echo ""
@@ -1477,7 +1555,8 @@ do_backup() {
   log_warn "         inside the rollback snapshots. They are gitignored, but the"
   log_warn "         mount is unencrypted — treat ${BACKUP_ROOT} as secret."
   log_warn "         claude/settings.json carries an env block, so it counts too,"
-  log_warn "         and codex/ holds the Codex login and MCP OAuth tokens."
+  log_warn "         and codex/ holds the Codex login and MCP OAuth tokens;"
+  log_warn "         agy/config/mcp_config.json can carry MCP server headers."
   log_warn "         Verify nothing is staged: git -C <repo> status --short files/config/"
   # STATE_USABLE too: a run that never reached the root must not claim it holds the transcripts.
   if ${STATE_CONFIGURED} && ${STATE_USABLE} && ${STATE_WROTE}; then
@@ -1544,6 +1623,11 @@ do_state_only() {
       fold_transcript_conflicts
       backup_transcripts
       pull_transcripts
+
+      log_info "--- agy conversations ---"
+      transcripts_for agy
+      fold_transcript_conflicts
+      backup_transcripts
     fi
 
     # This box's claim on its slugs; --state-gc judges the root by the union.

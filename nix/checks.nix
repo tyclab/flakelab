@@ -442,6 +442,7 @@ in
   ] "web";
   # The compressed-rollout cases make and read .zst files; stdenv has no zstd.
   codex-cleanup = suiteCheckWith [ pkgs.zstd ] "codex-cleanup";
+  agy-cleanup = suiteCheck "agy-cleanup";
   # The foreign-owned case fakes a second owner: CI's sandbox has no user namespace.
   lane-cleanup = suiteCheckWith [ pkgs.fakeroot ] "lane-cleanup";
   # The input report reads the lock with `nix eval`, which is under test too.
@@ -2108,6 +2109,8 @@ in
           "claude/diverged/$slug/$sid.jsonl"
           "codex/sessions/2026/10/31/rollout-$sid.jsonl"
           "codex/diverged/2026/10/31/rollout-$sid.jsonl"
+          "agy/conversations/$sid.jsonl"
+          "agy/diverged/$sid.20261031T131000-check.jsonl"
         )
         for f in "''${kept[@]}" "''${dropped[@]}"; do
           mkdir -p "$root/''${f%/*}"
@@ -2686,6 +2689,63 @@ in
         echo "nix-backup exports a Codex pull window without codexCleanupPeriodDays" >&2
         exit 1
       fi
+      touch $out
+    '';
+
+  # The agy cleanup timer exists only with agy.enable and agy.cleanupPeriodDays, which
+  # needs the transcripts in a state root to measure against; its service hands the
+  # script the window and the root, with jq and gawk on the pinned PATH and agy's own
+  # ~/.local/bin after it.
+  agy-cleanup-timer =
+    let
+      inherit (nixpkgs) lib;
+      ext =
+        attrs: self.nixosConfigurations.default.extendModules { modules = [ { flakelab = attrs; } ]; };
+      hmOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
+      agy = {
+        enable = true;
+        cleanupPeriodDays = 7;
+      };
+      on = ext {
+        inherit agy;
+        stateRoot = "/tmp/flakelab-check-state";
+        stateTranscripts = true;
+      };
+      noAgy = ext {
+        agy.cleanupPeriodDays = 7;
+        stateRoot = "/tmp/flakelab-check-state";
+        stateTranscripts = true;
+      };
+      noTranscripts = ext {
+        inherit agy;
+        stateRoot = "/tmp/flakelab-check-state";
+      };
+      timer = (hmOf on).systemd.user.timers.flakelab-agy-cleanup;
+      service = (hmOf on).systemd.user.services.flakelab-agy-cleanup;
+      wrapper = builtins.head service.Service.ExecStart;
+    in
+    assert (hmOf on).systemd.user.timers ? flakelab-agy-cleanup;
+    assert !((hmOf self.nixosConfigurations.default).systemd.user.timers ? flakelab-agy-cleanup);
+    assert !((hmOf noAgy).systemd.user.timers ? flakelab-agy-cleanup);
+    assert !((hmOf noAgy).systemd.user.services ? flakelab-agy-cleanup);
+    assert timer.Timer.OnCalendar == "daily";
+    assert timer.Timer.Persistent;
+    assert timer.Timer.RandomizedDelaySec == "1h";
+    assert timer.Install.WantedBy == [ "timers.target" ];
+    assert service.Service.Type == "oneshot";
+    assert service.Unit."X-RestartIfChanged" == false;
+    assert lib.any (
+      a: !a.assertion && lib.hasInfix "agy.cleanupPeriodDays" a.message
+    ) (hmOf noTranscripts).assertions;
+    assert lib.all (a: a.assertion || !lib.hasInfix "agy.cleanupPeriodDays" a.message)
+      (hmOf on).assertions;
+    pkgs.runCommandLocal "flakelab-check-agy-cleanup-timer" { } ''
+      grep -q '^export AGY_CLEANUP_PERIOD_DAYS=7$' ${wrapper}
+      grep -q '^export FLAKELAB_STATE_ROOT=/tmp/flakelab-check-state$' ${wrapper}
+      grep -q -- '-jq-[^/:]*/bin' ${wrapper}
+      grep -q -- '-gawk-[^/:]*/bin' ${wrapper}
+      grep -q -- ':"$HOME/.local/bin"$' ${wrapper}
+      grep -q -- '-scripts/agy-cleanup "\$@"$' ${wrapper}
       touch $out
     '';
 

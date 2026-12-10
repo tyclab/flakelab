@@ -624,18 +624,20 @@ sync_memory_dir() {
 }
 
 # ---------------------------------------------------------------------------
-# Transcripts: Claude's projects/, Codex's sessions/
+# Transcripts: Claude's projects/, Codex's sessions/, agy's conversations
 # ---------------------------------------------------------------------------
 
 # The transcript legs below walk one tree pair at a time, this box's (TX_HOME)
 # and the state root's (TX_STATE); transcripts_for picks it before each pass.
 # TX_ID is the field of an entry the fork check matches the copy's last entry
 # by, never redacted: Claude's uuid, the timestamp of a Codex rollout line.
+# TX_STAMP is the field the tail rule reads an entry's age from.
 # TX_PARK is where a local branch is parked; TX_DIVERGED a state-root one.
 typeset -gA TX_SKIP=()
 transcripts_for() {
   TX_KIND="$1"
   TX_SKIP=()
+  TX_STAMP=timestamp
   case "$1" in
     claude)
       TX_HOME="${HOME_DIR-}/.claude/projects"
@@ -658,9 +660,47 @@ transcripts_for() {
         TX_SKIP[${${f:t}%.zst}]=archived
       done
       ;;
+    agy)
+      # Push only, one copy per conversation (transcript_sources). No pull: a
+      # conversation resumes from its SQLite database, which stays on its box.
+      TX_HOME="${HOME_DIR-}/.gemini/antigravity-cli/brain"
+      TX_STATE="${STATE_ROOT-}/agy/conversations"
+      TX_DIVERGED="${STATE_ROOT-}/agy/diverged"
+      TX_PARK="${HOME_DIR-}/.local/state/flakelab/state-sync/diverged/agy"
+      TX_ID=created_at
+      TX_STAMP=created_at
+      ;;
   esac
 }
 transcripts_for claude
+
+# This box's transcripts into reply, and in TX_RELS the path of each one's copy
+# below TX_STATE. Claude's and Codex's keep their path; `**` reaches subagent
+# transcripts below a session file. agy's full transcript (transcript.jsonl
+# holds the same lines with long fields cut) has the same name in every
+# conversation, so its copy is named after the conversation's folder.
+typeset -ga TX_RELS=()
+transcript_sources() {
+  local f rel
+  reply=()
+  TX_RELS=()
+  if [[ "${TX_KIND}" == agy ]]; then
+    for f in "${TX_HOME}"/*/.system_generated/logs/transcript_full.jsonl(N.); do
+      rel="${${f#${TX_HOME}/}%%/*}"
+      [[ "${rel}" =~ ${SIDE_UUID_RE} ]] || continue
+      reply+=("${f}")
+      TX_RELS+=("${rel}.jsonl")
+    done
+    return 0
+  fi
+  for f in "${TX_HOME}"/**/*.jsonl(N.); do
+    rel="${f#${TX_HOME}/}"
+    rel_path_is_sync_artifact "${rel}" && continue
+    reply+=("${f}")
+    TX_RELS+=("${rel}")
+  done
+  return 0
+}
 
 # Whether the pull leg must leave <rel>'s local copy alone (see transcripts_for).
 tx_pull_skip() {
@@ -673,8 +713,8 @@ tx_pull_skip() {
 # carry a timestamp. Read only the tail, never a full multi-megabyte transcript.
 transcript_epoch() {
   local stamp
-  stamp="$(tail -n 64 -- "$1" 2> /dev/null | jq -Rr '
-    fromjson? | objects | .timestamp? | strings | select(length > 0)
+  stamp="$(tail -n 64 -- "$1" 2> /dev/null | jq -Rr --arg k "${TX_STAMP}" '
+    fromjson? | objects | .[$k]? | strings | select(length > 0)
   ' 2> /dev/null | tail -n 1)" || return 1
   [[ "${stamp}" =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' ]] || return 1
   REPLY="$(date -d "${stamp}" +%s 2> /dev/null)" || return 1
@@ -848,6 +888,72 @@ transcript_continues() {
   last="$(transcript_last_uuid "${dst}")"
   [[ -n "${last}" ]] || return 0
   grep -q -F -- "\"${last}\"" "${src}" 2> /dev/null
+}
+
+# Whether a state-root copy holds every line of a local transcript: the proof
+# codex-cleanup and agy-cleanup delete by. Never bytes: the gate writes
+# [REDACTED:<rule>] in place of a secret, so a complete copy is often shorter,
+# and a redaction never touches a TX_STAMP.
+
+# transcript_unpacked <file>: its lines, a .zst decompressed; fails on a read error.
+transcript_unpacked() {
+  if [[ "$1" == *.zst ]]; then
+    zstd -dcq -- "$1" 2> /dev/null
+  else
+    cat -- "$1" 2> /dev/null
+  fi
+}
+
+# transcript_line_at <file> <n>: REPLY = its line count, LINE = line <n>
+# (empty past the end). One pass; fails when it cannot be read whole.
+transcript_line_at() {
+  local out
+  out="$(transcript_unpacked "$1" | awk -v n="$2" '
+    NR == n { at = $0 }
+    END { print at; print NR }
+  ')" || return 1
+  REPLY="${out##*$'\n'}"
+  LINE="${out%$'\n'*}"
+  [[ "${REPLY}" == <-> ]]
+}
+
+# transcript_line_stamp <line>: REPLY = its top-level TX_STAMP; fails without one.
+transcript_line_stamp() {
+  REPLY="$(print -r -- "$1" | jq -Rr --arg k "${TX_STAMP}" 'fromjson? | objects | .[$k]? | strings' 2> /dev/null)"
+  [[ -n "${REPLY}" ]]
+}
+
+# transcript_tail_stamp <file>: REPLY = its line count, STAMP_AT = the number of
+# its last line with a top-level TX_STAMP, STAMP = that value: transcript_epoch's
+# tail rule, so the line found is the one the age was read from. One pass;
+# fails when it cannot be read whole or its last 64 lines carry no stamp.
+transcript_tail_stamp() {
+  local out
+  out="$(transcript_unpacked "$1" | awk '
+    { kept[NR % 64] = $0 }
+    END { print NR; for (i = (NR > 64 ? NR - 63 : 1); i <= NR; i++) print kept[i % 64] }
+  ' | jq -Rrn --arg k "${TX_STAMP}" '
+    (input | tonumber) as $count | [inputs] | ($count - length) as $skip
+    | [to_entries[] | (.value | fromjson? | objects | .[$k]? | strings | select(length > 0)) as $stamp
+       | [$skip + .key + 1, $stamp]]
+    | last // empty | "\($count)\n\(.[0])\n\(.[1])"
+  ' 2> /dev/null)" || return 1
+  REPLY="${out%%$'\n'*}"
+  out="${out#*$'\n'}"
+  STAMP_AT="${out%%$'\n'*}"
+  STAMP="${out#*$'\n'}"
+  [[ "${REPLY}" == <-> && "${STAMP_AT}" == <1-> && -n "${STAMP}" ]]
+}
+
+# transcript_copy_complete <transcript> <copy>: at least as many lines, and at
+# the transcript's last stamped line number a line with the same stamp. A last
+# line cut mid-write or without a stamp is covered by the count.
+transcript_copy_complete() {
+  local -i lines at
+  local stamp
+  transcript_tail_stamp "$1" && lines="${REPLY}" && at="${STAMP_AT}" && stamp="${STAMP}" || return 1
+  transcript_line_at "$2" "${at}" && (( REPLY >= lines )) || return 1
+  transcript_line_stamp "${LINE}" && [[ "${REPLY}" == "${stamp}" ]]
 }
 
 # Copy <file> — a branch about to lose its path — beside the root it lives in,
@@ -1087,24 +1193,24 @@ pull_transcript_tree() {
 # re-warning about already-held findings until it grows again. An unreadable
 # source falls through to staging, where the existing failure paths name it.
 backup_transcripts() {
-  local -a srcs=() dsts=()
-  local transcript rel dst src_lines dst_lines
-  local -i unchanged=0
+  local -a srcs=() dsts=() found rels
+  local dst src_lines dst_lines
+  local -i unchanged=0 i
   local phase_started
   phase_started="$(date +%s)" || phase_started=""
-  # `**` mirrors the pull leg: subagent transcripts sit below the session file.
-  for transcript in "${TX_HOME}"/**/*.jsonl(N.); do
-    rel="${transcript#${TX_HOME}/}"
-    rel_path_is_sync_artifact "${rel}" && continue
-    dst="${TX_STATE}/${rel}"
+  transcript_sources
+  found=("${reply[@]}")
+  rels=("${TX_RELS[@]}")
+  for (( i = 1; i <= ${#found}; i++ )); do
+    dst="${TX_STATE}/${rels[i]}"
     if [[ -f "${dst}" ]] \
-      && transcript_lines "${transcript}" && src_lines="${REPLY}" \
+      && transcript_lines "${found[i]}" && src_lines="${REPLY}" \
       && transcript_lines "${dst}" && dst_lines="${REPLY}" \
       && (( src_lines <= dst_lines )); then
       unchanged=$(( unchanged + 1 ))
       continue
     fi
-    srcs+=("${transcript}")
+    srcs+=("${found[i]}")
     dsts+=("${dst}")
   done
   transcript_lines_save
@@ -1121,13 +1227,12 @@ backup_transcripts() {
     return 0
   fi
 
-  local -i i
-  local staged
+  local staged name
   for (( i = 1; i <= ${#srcs}; i++ )); do
     staged="${stage}/in/${i}"
-    if ! mkdir -p "${staged}" || ! cp "${srcs[i]}" "${staged}/${srcs[i]:t}"; then
+    if ! mkdir -p "${staged}" || ! cp "${srcs[i]}" "${staged}/${dsts[i]:t}"; then
       rm -rf "${stage}" "${findings}"
-      record_failure "Secret gate: could not stage transcript ${srcs[i]:t} for scanning"
+      record_failure "Secret gate: could not stage transcript ${dsts[i]:t} for scanning"
       return 0
     fi
   done
@@ -1141,26 +1246,28 @@ backup_transcripts() {
   local held_file="${GATE_HELD_FILE}" candidate
   ${DRY_RUN} && held_file=""
   for (( i = 1; i <= ${#srcs}; i++ )); do
-    staged="${stage}/in/${i}/${srcs[i]:t}"
-    candidate="${stage}/out/${i}/${srcs[i]:t}"
+    # Named as its copy is: agy's transcripts share one file name.
+    name="${dsts[i]:t}"
+    staged="${stage}/in/${i}/${name}"
+    candidate="${stage}/out/${i}/${name}"
     if ! mkdir -p "${candidate:h}"; then
-      record_failure "Secret gate: could not stage transcript ${srcs[i]:t}"
+      record_failure "Secret gate: could not stage transcript ${name}"
       continue
     fi
     # The held entry names the LIVE transcript: the staging tree is gone by the review.
-    if gate_redact_transcript "${staged}" "${findings}" "${candidate}" "${held_file}" "" "${srcs[i]}"; then
+    if gate_redact_transcript "${staged}" "${findings}" "${candidate}" "${held_file}" "" "${srcs[i]}" "${name}"; then
       sync_transcript "${candidate}" "${dsts[i]}"
       if (( GATE_REDACT_HELD > 0 )); then
         GATE_HELD_COUNT=$(( GATE_HELD_COUNT + GATE_REDACT_COUNTABLE ))
         if ${DRY_RUN}; then
-          log_dry "Secret gate: would redact ${GATE_REDACT_HELD} secret(s) out of the synced copy of ${srcs[i]:t}"
+          log_dry "Secret gate: would redact ${GATE_REDACT_HELD} secret(s) out of the synced copy of ${name}"
         else
           local note=""
           ${SYNC_TRANSCRIPT_WROTE} || note="; synced copy unchanged"
           if [[ "${TRANSCRIPT_SECRETS}" == redact ]] && (( GATE_REDACT_COUNTABLE == 0 )); then
-            log_info "Secret gate: redacted ${GATE_REDACT_HELD} secret(s) out of the synced copy of ${srcs[i]:t}${note}"
+            log_info "Secret gate: redacted ${GATE_REDACT_HELD} secret(s) out of the synced copy of ${name}${note}"
           else
-            log_warn "Secret gate: ${GATE_REDACT_HELD} secret(s) held back from the synced copy of ${srcs[i]:t} (redacted${note})"
+            log_warn "Secret gate: ${GATE_REDACT_HELD} secret(s) held back from the synced copy of ${name} (redacted${note})"
           fi
         fi
       fi
@@ -1170,9 +1277,9 @@ backup_transcripts() {
       GATE_HELD_COUNT=$(( GATE_HELD_COUNT + GATE_REDACT_COUNTABLE ))
       GATE_HELD_WHOLE=$(( GATE_HELD_WHOLE + 1 ))
       if ${DRY_RUN}; then
-        log_dry "Secret gate: would hold back ${srcs[i]:t} whole — the redaction cannot be verified"
+        log_dry "Secret gate: would hold back ${name} whole — the redaction cannot be verified"
       else
-        log_warn "Secret gate: ${srcs[i]:t} held back whole — the redaction could not be verified (invalid JSON or a secret that could not be matched literally)"
+        log_warn "Secret gate: ${name} held back whole — the redaction could not be verified (invalid JSON or a secret that could not be matched literally)"
       fi
     fi
   done

@@ -320,13 +320,14 @@ A file deleted while it is not yet ignored counts as a deletion, and Syncthing
 sends that deletion to every box. A deleted ignored file sends nothing.
 
 ```sh
-grep -c '^(?d)/' ~/flakelab-state/.stignore  # must print 5; otherwise stop
-du -sh ~/flakelab-state/claude/projects ~/flakelab-state/codex/sessions
+grep -c '^(?d)/' ~/flakelab-state/.stignore  # must print 6; otherwise stop
+du -sh ~/flakelab-state/claude/projects ~/flakelab-state/codex/sessions \
+  ~/flakelab-state/agy
 find ~/flakelab-state/claude/projects -mindepth 2 -maxdepth 2 \
   \( -name '*.jsonl' -o -name '????????-????-????-????-????????????' \) \
   -exec rm -rf -- {} +
 rm -rf ~/flakelab-state/claude/diverged ~/flakelab-state/codex/sessions \
-  ~/flakelab-state/codex/diverged
+  ~/flakelab-state/codex/diverged ~/flakelab-state/agy
 ```
 
 Replace `~/flakelab-state` with the box's `stateRoot`. The `find` names exactly
@@ -434,6 +435,37 @@ Measured 2026-12-10 with agy 1.5.28.
   the grant (`persistGrants=[mcp(...)]`, `scope=PERMISSION_SCOPE_UNSPECIFIED`)
   and no file under `~/.gemini` changes. A rule meant to last belongs in
   `agy.permissions.allow`.
+
+## agy conversations in the state root and their cleanup
+
+Measured 2026-12-10 with agy 1.5.28.
+
+- **The state root keeps a cleaned conversation readable, not resumable.**
+  With `stateTranscripts`, `flakelab backup` copies each conversation's
+  `brain/<uuid>/.system_generated/logs/transcript_full.jsonl` to
+  `<stateRoot>/agy/conversations/<uuid>.jsonl`. agy lists and resumes a
+  conversation from `conversations/<uuid>.db`, which is not copied, and no
+  copy is ever pulled or restored. Not copied either: plans and other
+  artifacts in `brain/<uuid>/`, `scratch/`, uploaded media, step outputs,
+  `transcript.jsonl` (the same lines, long fields cut to about 4 KB) and the
+  split copies under `logs/chunks/`. A subagent is a conversation of its own.
+- **`agy conversations clean` leaves `brain/<uuid>/`.** It deletes the
+  database with its `-wal` and `-shm` and the conversation's entry in
+  `conversation_summaries.db`. `flakelab-agy-cleanup` deletes the folder
+  after it.
+- **Options go before the ids.** `agy conversations clean <uuid> --yes` reads
+  `--yes` as another id, fails with `conversation "--yes" not found` and
+  deletes nothing.
+- **A conversation open in another agy is skipped with exit 0**
+  (`Skipped 1 active conversation(s)`). agy sees it as open by a lock on
+  `presence/<uuid>.lock`. A database another process holds open without
+  that lock looks idle to agy; the cleanup checks both.
+- **A conversation without a transcript is never cleaned.** It has no copy to
+  check (1 of 74 databases on the measured box). Delete it with
+  `agy conversations clean --yes <uuid>` if it is not wanted.
+- **A `--review-secrets` delete scrubs only `transcript_full.jsonl`.** The
+  database, `transcript.jsonl`, `logs/chunks/` and step outputs keep the
+  secret until the conversation is cleaned.
 
 ## Known limitations
 

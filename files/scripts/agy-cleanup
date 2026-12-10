@@ -1,0 +1,164 @@
+#!/usr/bin/env zsh
+
+set -uo pipefail
+
+#
+# agy-cleanup — the daily cleanup behind agy.cleanupPeriodDays (the
+# flakelab-agy-cleanup user timer). An agy conversation is its database,
+#   ~/.gemini/antigravity-cli/conversations/<uuid>.db{,-wal,-shm}
+# and its folder ~/.gemini/antigravity-cli/brain/<uuid>/, whose transcript
+# .system_generated/logs/transcript_full.jsonl the state sync copies to
+# <FLAKELAB_STATE_ROOT>/agy/conversations/<uuid>.jsonl. A conversation goes when
+# its last change (the transcript's last `created_at`, the database's and the
+# transcript's mtimes, whichever is newest) is older than AGY_CLEANUP_PERIOD_DAYS
+# days, no process holds its database or its presence lock open, and that copy
+# is complete (transcript_copy_complete). The database goes through
+# `agy conversations clean`, which also drops its title from agy's list and
+# skips a conversation agy has open; the folder, which agy leaves, goes after
+# it. Nothing is pulled back, so a cleaned conversation stays gone here.
+# Everything else stays and is counted: held open, changed during the check or
+# of unreadable age as young; without a transcript or a complete copy as
+# unsynced. One line out, counts only:
+#   agy-cleanup: scanned=N deleted=N kept_unsynced=N kept_young=N
+# Nothing else reaches stdout or stderr: a tool's message would name a path.
+#
+# Environment: AGY_CLEANUP_PERIOD_DAYS and FLAKELAB_STATE_ROOT (the timer's
+# wrapper sets both); FLAKELAB_HOME_DIR and FLAKELAB_PROC_ROOT are test seams.
+# Exit: 0 done, 1 no state root or a delete failed, 2 a usage error.
+#
+
+usage() {
+  print -r -- "Usage: agy-cleanup"
+  print -r -- ""
+  print -r -- "Deletes local agy conversations older than AGY_CLEANUP_PERIOD_DAYS days whose"
+  print -r -- "transcript copy in FLAKELAB_STATE_ROOT is complete. No options: the"
+  print -r -- "flakelab-agy-cleanup timer runs it with both set from agy.cleanupPeriodDays"
+  print -r -- "and stateRoot."
+}
+case "${1:-}" in
+  "") ;;
+  -h | --help) usage; exit 0 ;;
+  *) print -r -u2 -- "agy-cleanup: takes no arguments (got '$1'); see --help"; exit 2 ;;
+esac
+
+DAYS="${AGY_CLEANUP_PERIOD_DAYS:-}"
+if [[ "${DAYS}" != <1-> ]]; then
+  print -r -u2 -- "agy-cleanup: AGY_CLEANUP_PERIOD_DAYS must be a positive number of days"
+  exit 2
+fi
+HOME_DIR="${FLAKELAB_HOME_DIR:-${HOME}}"
+STATE_ROOT="${FLAKELAB_STATE_ROOT:-}"
+PROC_ROOT="${FLAKELAB_PROC_ROOT:-/proc}"
+if [[ -z "${STATE_ROOT}" ]]; then
+  print -r -u2 -- "agy-cleanup: FLAKELAB_STATE_ROOT is not set; nothing deleted"
+  exit 1
+fi
+# An unmounted share would read as "no copy" for every conversation: say so instead.
+if [[ ! -d "${STATE_ROOT}" ]]; then
+  print -r -u2 -- "agy-cleanup: the state root is unreachable; nothing deleted"
+  exit 1
+fi
+
+source "${0:A:h}/lib/state-sync.zsh" || exit 1
+transcripts_for agy
+AGY_HOME="${HOME_DIR}/.gemini/antigravity-cli"
+CONV="${AGY_HOME}/conversations"
+
+if ! NOW="$(date +%s)"; then
+  print -r -u2 -- "agy-cleanup: could not read the clock; nothing deleted"
+  exit 1
+fi
+typeset -i WINDOW=$(( DAYS * 86400 ))
+
+typeset -A IDS=()
+for f in "${CONV}"/*.db(N.); do
+  [[ "${f:t:r}" =~ ${SIDE_UUID_RE} ]] && IDS[${f:t:r}]=1
+done
+for f in "${TX_HOME}"/*(N/); do
+  [[ "${f:t}" =~ ${SIDE_UUID_RE} ]] && IDS[${f:t}]=1
+done
+
+typeset -A OPEN=()
+for pid in "${PROC_ROOT}"/<->(N/); do
+  for f in "${(@f)$(readlink -- "${pid}"/fd/*(N@) 2> /dev/null)}"; do
+    [[ -n "${f}" ]] && OPEN[${f}]=1
+  done
+done
+
+# conversation_state <id>: device, inode, size and mtime of its database files
+# and transcript, the ones that exist; empty when none does.
+conversation_state() {
+  local -a files=("${CONV}/$1".db(|-wal|-shm)(N) "${TX_HOME}/$1/.system_generated/logs/transcript_full.jsonl"(N))
+  (( ${#files} )) || return 0
+  stat -c '%n:%d:%i:%s:%Y' -- "${files[@]}" 2> /dev/null
+}
+
+typeset -i scanned=0 deleted=0 kept_unsynced=0 kept_young=0 failed=0 newest no_agy=0
+for id in "${(@ko)IDS}"; do
+  scanned+=1
+  db="${CONV}/${id}.db"
+  tx="${TX_HOME}/${id}/.system_generated/logs/transcript_full.jsonl"
+  held=false
+  for f in "${db}" "${db}-wal" "${db}-shm" "${AGY_HOME}/presence/${id}.lock"; do
+    [[ -n "${OPEN[${f:A}]:-}" ]] && held=true
+  done
+  if ${held}; then
+    kept_young+=1
+    continue
+  fi
+  before="$(conversation_state "${id}")" || { kept_young+=1; continue }
+  newest=0
+  for f in "${db}" "${db}-wal" "${tx}"; do
+    [[ -e "${f}" ]] || continue
+    mtime="$(stat -c %Y -- "${f}" 2> /dev/null)" || mtime="${NOW}"
+    (( mtime > newest )) && newest="${mtime}"
+  done
+  if [[ -f "${tx}" ]]; then
+    transcript_epoch "${tx}" || { kept_young+=1; continue }
+    (( REPLY > newest )) && newest="${REPLY}"
+  fi
+  if (( NOW - newest <= WINDOW )); then
+    kept_young+=1
+    continue
+  fi
+  if [[ ! -f "${tx}" ]] || ! transcript_copy_complete "${tx}" "${TX_STATE}/${id}.jsonl"; then
+    kept_unsynced+=1
+    continue
+  fi
+  # A conversation resumed while it was measured carries on in these files.
+  if [[ "$(conversation_state "${id}")" != "${before}" ]]; then
+    kept_young+=1
+    continue
+  fi
+  if [[ -e "${db}" ]]; then
+    if (( ! ${+commands[agy]} )); then
+      no_agy+=1
+      failed+=1
+      continue
+    fi
+    # Options first: agy reads one after an id as another id. No self-update.
+    if ! HOME="${HOME_DIR}" AGY_CLI_DISABLE_AUTO_UPDATE=true \
+      agy conversations clean --yes "${id}" < /dev/null > /dev/null 2>&1; then
+      failed+=1
+      continue
+    fi
+    # agy exits 0 when it skips a conversation it has open.
+    if [[ -e "${db}" ]]; then
+      kept_young+=1
+      continue
+    fi
+  fi
+  if rm -rf -- "${TX_HOME:?}/${id}" 2> /dev/null && [[ ! -e "${TX_HOME}/${id}" ]]; then
+    deleted+=1
+  else
+    failed+=1
+  fi
+done
+
+print -r -- "agy-cleanup: scanned=${scanned} deleted=${deleted} kept_unsynced=${kept_unsynced} kept_young=${kept_young}"
+if (( failed > 0 )); then
+  (( no_agy > 0 )) && print -r -u2 -- "agy-cleanup: agy is not on PATH"
+  print -r -u2 -- "agy-cleanup: ${failed} conversation(s) could not be deleted"
+  exit 1
+fi
+exit 0

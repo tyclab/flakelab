@@ -12,16 +12,11 @@ set -uo pipefail
 #   ~/.codex/archived_sessions/**/*.jsonl{,.zst}
 # is deleted when its last entry is older than CODEX_CLEANUP_PERIOD_DAYS days
 # AND its state-root copy, <FLAKELAB_STATE_ROOT>/codex/sessions/**/<name without
-# .zst>, is complete: at least as many lines as the rollout unpacked, and at the
-# number of the rollout's last line with a top-level `timestamp` (the line the
-# state sync's tail rule reads its age from) a line with the same timestamp.
-# A last line cut mid-write or without a timestamp is covered by the count.
-# Bytes prove nothing: the gate writes [REDACTED:<rule>] in place of a secret,
-# so a complete copy is often shorter, and a redaction never touches a
-# timestamp. Everything else stays and is counted: an age that cannot be read,
-# or a rollout a running process holds open or wrote to during the check, as
-# young; a copy that is missing, short, on another branch or unreadable, as
-# unsynced. One line out, counts only:
+# .zst>, is complete (transcript_copy_complete in lib/state-sync.zsh, on the
+# top-level `timestamp`). Everything else stays and is counted: an age that
+# cannot be read, or a rollout a running process holds open or wrote to during
+# the check, as young; a copy that is missing, short, on another branch or
+# unreadable, as unsynced. One line out, counts only:
 #   codex-cleanup: scanned=N deleted=N kept_unsynced=N kept_young=N
 # Nothing else reaches stdout or stderr: a tool's message would name a path.
 #
@@ -61,8 +56,9 @@ if [[ ! -d "${STATE_ROOT}" ]]; then
   exit 1
 fi
 
-# transcript_epoch (the tail rule) and transcripts_for (the two trees): the
-# state sync's own, so the age and the paths are the ones its legs use.
+# transcript_epoch (the tail rule), transcripts_for (the two trees) and
+# transcript_copy_complete: the state sync's own, so the age, the paths and the
+# proof are the ones its legs and agy-cleanup use.
 source "${0:A:h}/lib/state-sync.zsh" || exit 1
 transcripts_for codex
 
@@ -87,67 +83,6 @@ for pid in "${PROC_ROOT}"/<->(N/); do
     [[ -n "${f}" ]] && OPEN[${f}]=1
   done
 done
-
-# unpacked <file>: the file's lines, a .zst decompressed; fails on a read error.
-unpacked() {
-  if [[ "$1" == *.zst ]]; then
-    zstd -dcq -- "$1" 2> /dev/null
-  else
-    cat -- "$1" 2> /dev/null
-  fi
-}
-
-# line_count <file> <n>: REPLY = its line count, LINE = line <n> (empty past
-# the end). One pass; fails when it cannot be read whole.
-line_count() {
-  local out
-  out="$(unpacked "$1" | awk -v n="$2" '
-    NR == n { at = $0 }
-    END { print at; print NR }
-  ')" || return 1
-  REPLY="${out##*$'\n'}"
-  LINE="${out%$'\n'*}"
-  [[ "${REPLY}" == <-> ]]
-}
-
-# line_stamp <line>: REPLY = its top-level timestamp; fails without one.
-line_stamp() {
-  REPLY="$(print -r -- "$1" | jq -Rr 'fromjson? | objects | .timestamp? | strings' 2> /dev/null)"
-  [[ -n "${REPLY}" ]]
-}
-
-# tail_stamp <file>: REPLY = its line count, STAMP_AT = the number of its last
-# line with a top-level timestamp, STAMP = that timestamp: transcript_epoch's
-# tail rule, so the line found is the one the age was read from. One pass;
-# fails when it cannot be read whole or its last 64 lines carry no timestamp.
-tail_stamp() {
-  local out
-  out="$(unpacked "$1" | awk '
-    { kept[NR % 64] = $0 }
-    END { print NR; for (i = (NR > 64 ? NR - 63 : 1); i <= NR; i++) print kept[i % 64] }
-  ' | jq -Rrn '
-    (input | tonumber) as $count | [inputs] | ($count - length) as $skip
-    | [to_entries[] | (.value | fromjson? | objects | .timestamp? | strings | select(length > 0)) as $stamp
-       | [$skip + .key + 1, $stamp]]
-    | last // empty | "\($count)\n\(.[0])\n\(.[1])"
-  ' 2> /dev/null)" || return 1
-  REPLY="${out%%$'\n'*}"
-  out="${out#*$'\n'}"
-  STAMP_AT="${out%%$'\n'*}"
-  STAMP="${out#*$'\n'}"
-  [[ "${REPLY}" == <-> && "${STAMP_AT}" == <1-> && -n "${STAMP}" ]]
-}
-
-# copy_complete <rollout> <copy>: whether the copy holds every line of the
-# rollout: at least as many lines, and at the rollout's last stamped line
-# number a line with the same timestamp.
-copy_complete() {
-  local -i lines at
-  local stamp
-  tail_stamp "$1" && lines="${REPLY}" && at="${STAMP_AT}" && stamp="${STAMP}" || return 1
-  line_count "$2" "${at}" && (( REPLY >= lines )) || return 1
-  line_stamp "${LINE}" && [[ "${REPLY}" == "${stamp}" ]]
-}
 
 # rollout_epoch <rollout>: REPLY = its last entry's epoch, a .zst read uncompressed.
 rollout_epoch() {
@@ -175,7 +110,7 @@ for f in "${local_rollouts[@]}"; do
     continue
   fi
   copy="${COPY[${${f:t}%.zst}]:-}"
-  if [[ -z "${copy}" ]] || ! copy_complete "${f}" "${copy}"; then
+  if [[ -z "${copy}" ]] || ! transcript_copy_complete "${f}" "${copy}"; then
     kept_unsynced+=1
     continue
   fi

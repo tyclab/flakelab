@@ -526,6 +526,13 @@ in
       description = "Absolute folders added to trustedWorkspaces in agy's settings.json when agy.enable is on, so agy starts in them without its trust prompt. agy trusts each folder exactly (1.5.28): a trusted parent, a git root included, does not cover its subfolders, so list every folder an agy session starts in.";
     };
 
+    agy.cleanupPeriodDays = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      example = 7;
+      description = "Days a local agy conversation (its database ~/.gemini/antigravity-cli/conversations/<uuid>.db and its folder brain/<uuid>/) stays after its last change, the newest of its transcript's last created_at and the database's and transcript's modification times. With agy.enable, the daily user timer flakelab-agy-cleanup deletes one that is older once its transcript's copy in stateRoot (stateTranscripts, <stateRoot>/agy/conversations/<uuid>.jsonl) is complete: at least as many lines, and at the number of its last line with a created_at the same created_at. The database goes through agy's own `agy conversations clean`, which also drops the conversation from agy's list, and the folder after it. A conversation a process holds open (its database or its presence lock), one without a transcript and one without a complete copy stay whatever their age. The copy keeps a cleaned conversation readable, not resumable: it carries the transcript only, not the database agy resumes from, nor the folder's artifacts and attachments. The state sync never pulls an agy transcript back, so a cleaned conversation stays gone on every box. Each run logs one line of counts. null schedules none. Needs stateRoot and stateTranscripts; agy must be on the PATH or in ~/.local/bin, where it installs itself.";
+    };
+
     questions.enable = mkOption {
       type = types.bool;
       default = false;
@@ -632,13 +639,13 @@ in
     stateRoot = mkOption {
       type = types.nullOr types.str;
       default = null;
-      description = "Absolute path of a directory for the SHAREABLE backup state — the merged zsh history, Claude auto-memory and Codex memories, and (with stateTranscripts) Claude transcripts and Codex sessions — so it can be replicated between machines by whatever folder-sync client you already run (Syncthing, Dropbox, rclone, a NAS client, nothing at all). null keeps everything in the payload (backupRoot) as before. Must be a plain directory, never a git checkout (sync clients write conflict copies of .git internals) and never inside repoPath. Credentials and host-specific config never go there. Exported as FLAKELAB_STATE_ROOT to `flakelab backup`.";
+      description = "Absolute path of a directory for the SHAREABLE backup state — the merged zsh history, Claude auto-memory and Codex memories, and (with stateTranscripts) Claude transcripts, Codex sessions and agy conversation transcripts — so it can be replicated between machines by whatever folder-sync client you already run (Syncthing, Dropbox, rclone, a NAS client, nothing at all). null keeps everything in the payload (backupRoot) as before. Must be a plain directory, never a git checkout (sync clients write conflict copies of .git internals) and never inside repoPath. Credentials and host-specific config never go there. Exported as FLAKELAB_STATE_ROOT to `flakelab backup`.";
     };
 
     stateTranscripts = mkOption {
       type = types.bool;
       default = false;
-      description = "Also keep Claude Code session transcripts (~/.claude/projects/<slug>/*.jsonl) and Codex sessions (~/.codex/sessions/**/*.jsonl) in stateRoot, grow-only in both directions. Off by default and separate from memory on purpose: a transcript is the verbatim text of every session — large, growing, and including anything ever pasted — so opting in means that folder, and whatever replicates it, holds that. Ignored when stateRoot is null. Under stateSyncthing, a box that leaves this off does not take the transcript trees from the folder either: syncthing-init writes them into <stateRoot>/.stignore with this off, and with it on posts an empty list, which deletes that file. Patterns of your own go in services.syncthing.settings.folders.<folderId>.ignorePatterns, which joins this list. Trees an earlier sync left on the box stay until deleted by hand (known-issues.md).";
+      description = "Also keep Claude Code session transcripts (~/.claude/projects/<slug>/*.jsonl) and Codex sessions (~/.codex/sessions/**/*.jsonl) in stateRoot, grow-only in both directions, and agy conversation transcripts (~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl, as <stateRoot>/agy/conversations/<uuid>.jsonl), pushed only: without its database agy cannot resume a conversation, so a copy is for reading and is never pulled or restored. Off by default and separate from memory on purpose: a transcript is the verbatim text of every session — large, growing, and including anything ever pasted — so opting in means that folder, and whatever replicates it, holds that. Ignored when stateRoot is null. Under stateSyncthing, a box that leaves this off does not take the transcript trees from the folder either: syncthing-init writes them into <stateRoot>/.stignore with this off, and with it on posts an empty list, which deletes that file. Patterns of your own go in services.syncthing.settings.folders.<folderId>.ignorePatterns, which joins this list. Trees an earlier sync left on the box stay until deleted by hand (known-issues.md).";
     };
 
     stateTranscriptSecrets = mkOption {

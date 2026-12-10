@@ -195,9 +195,13 @@ replicates. Unset, nothing is shared.
   it archives to (`<uuid>.<sha8>.jsonl.gz`, its subagents beside it) until that
   copy expires. Unpack it to `~/.claude/projects/<slug>/<uuid>.jsonl`, then
   `claude --resume <uuid>`.
+- An agy conversation's transcript goes to `<stateRoot>/agy/conversations/`
+  and never comes back: agy resumes a conversation from its database, which
+  stays on its box, so the copy is for reading.
 
 The related options (`stateSyncInterval`, `stateSyncthing`,
-`claudeCleanupPeriodDays`, `codexCleanupPeriodDays`) describe themselves in
+`claudeCleanupPeriodDays`, `codexCleanupPeriodDays`, `agy.cleanupPeriodDays`)
+describe themselves in
 `nix/options.nix`.
 
 ## Proxmox VM

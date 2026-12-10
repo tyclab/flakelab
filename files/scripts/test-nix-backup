@@ -4153,6 +4153,160 @@ has_match "the local branch is parked on this box" "${PARK_CX}" "rollout-a.*-Tes
 contains  "the parked copy is the local branch"  "$(cat "${PARK_CX}"/rollout-a.*.jsonl)" "t2-here"
 excludes  "no Claude reopen hint for a Codex session" "${OUT}" "--fork-session"
 
+# ---------------------------------------------------------------------------
+# agy: its configuration rides the payload, its transcripts the state root
+# ---------------------------------------------------------------------------
+AGY_ID1=11111111-1111-4111-8111-111111111111
+AGY_ID2=22222222-2222-4222-8222-222222222222
+AGY_ID3=33333333-3333-4333-8333-333333333333
+# agy_home: settings, keybindings and config in a fixture home, with what must
+# never leave it: the login token, caches, logs and the conversations. A store
+# link stands for each file home-manager puts there.
+agy_home() {
+  AG="${FIX_HOME}/.gemini/antigravity-cli"
+  GC="${FIX_HOME}/.gemini/config"
+  AG_BAK="${FIX_ROOT}/instances/TestDistro/agy"
+  AG_STORE="${BASE}/${FIX_ROOT:h:t}-store"
+  mkdir -p "${AG}"/{cache,log,daemon,updater,bin,crashes,conversations} \
+    "${AG}/brain/${AGY_ID1}/.system_generated/logs" "${GC}"/{rules,skills/deploy,plugins/mine,plugins/flakelab,projects} \
+    "${AG_STORE}"
+  print -r -- '{"model":"fixture-model"}'      > "${AG}/settings.json"
+  print -r -- '{"submit":"enter"}'             > "${AG}/keybindings.json"
+  print -r -- 'agy-login-token-fixture'        > "${AG}/antigravity-oauth-token"
+  for d in cache log daemon updater bin crashes; do print -r -- "${d}" > "${AG}/${d}/x"; done
+  print -r -- 'sqlite'                         > "${AG}/conversations/${AGY_ID1}.db"
+  print -r -- '{"created_at":"2026-09-23T10:00:00Z","step_index":0}' \
+    > "${AG}/brain/${AGY_ID1}/.system_generated/logs/transcript_full.jsonl"
+  print -r -- '{"mcpServers":{"mine":{"command":"mine"}}}' > "${GC}/mcp_config.json"
+  print -r -- '{"setting":true}'               > "${GC}/config.json"
+  print -r -- '# my rule'                      > "${GC}/rules/mine.md"
+  print -r -- '#!/bin/sh'                      > "${GC}/skills/deploy/run.sh"
+  chmod +x "${GC}/skills/deploy/run.sh"
+  print -r -- '{"name":"mine"}'                > "${GC}/plugins/mine/plugin.json"
+  print -r -- '{"id":"x"}'                     > "${GC}/projects/default-cli-project.json"
+  for f in rule.md plugin.json hooks.json; do print -r -- "from the flake" > "${AG_STORE}/${f}"; done
+  ln -s "${AG_STORE}/rule.md"     "${GC}/rules/flake.md"
+  ln -s "${AG_STORE}/plugin.json" "${GC}/plugins/flakelab/plugin.json"
+  ln -s "${AG_STORE}/hooks.json"  "${GC}/hooks.json"
+}
+
+print -r -- "agy settings, MCP config and hand-made rules, skills and plugins round-trip through the payload"
+fixture agy-payload
+agy_home
+run_backup --force
+check   "the backup exits clean"                 "${RC}" "0"
+same    "settings.json is archived"              "${AG}/settings.json"          "${AG_BAK}/settings.json"
+same    "keybindings.json too"                   "${AG}/keybindings.json"       "${AG_BAK}/keybindings.json"
+same    "mcp_config.json too"                    "${GC}/mcp_config.json"        "${AG_BAK}/config/mcp_config.json"
+same    "config.json too"                        "${GC}/config.json"            "${AG_BAK}/config/config.json"
+same    "a hand-made rule is archived"           "${GC}/rules/mine.md"          "${AG_BAK}/config/rules/mine.md"
+same    "a skill is archived"                    "${GC}/skills/deploy/run.sh"   "${AG_BAK}/config/skills/deploy/run.sh"
+same    "a hand-made plugin is archived"         "${GC}/plugins/mine/plugin.json" "${AG_BAK}/config/plugins/mine/plugin.json"
+check   "the payload's agy dirs are owner-only"  "$(stat -c '%a' "${AG_BAK}") $(stat -c '%a' "${AG_BAK}/config")" "700 700"
+check   "and its files"                          "$(stat -c '%a' "${AG_BAK}/settings.json") $(stat -c '%a' "${AG_BAK}/config/mcp_config.json")" "600 600"
+absent  "a linked rule is not archived"          "${AG_BAK}/config/rules/flake.md"
+absent  "nor a linked plugin file"               "${AG_BAK}/config/plugins/flakelab/plugin.json"
+absent  "nor a linked hooks.json"                "${AG_BAK}/config/hooks.json"
+check   "the login token is nowhere in the payload" "$(grep -rl agy-login-token-fixture "${FIX_ROOT}" | wc -l)" "0"
+for d in cache log daemon updater bin crashes brain conversations projects; do
+  absent "${d}/ never enters the payload"        "${AG_BAK}/${d}"
+done
+absent  "nor config/projects/"                   "${AG_BAK}/config/projects"
+
+rm -f "${AG}/settings.json" "${AG}/keybindings.json" "${GC}/mcp_config.json" "${GC}/rules/mine.md"
+rm -rf "${GC}/skills"
+# An older payload that still carries a file where the flake now puts a link.
+print -r -- "an old copy" > "${AG_BAK}/config/rules/flake.md"
+run_restore
+check   "the restore exits clean"                "${RC}" "0"
+same    "settings.json comes back"               "${AG_BAK}/settings.json"      "${AG}/settings.json"
+same    "keybindings.json too"                   "${AG_BAK}/keybindings.json"   "${AG}/keybindings.json"
+same    "mcp_config.json too"                    "${AG_BAK}/config/mcp_config.json" "${GC}/mcp_config.json"
+same    "the rule comes back"                    "${AG_BAK}/config/rules/mine.md" "${GC}/rules/mine.md"
+check   "the restored files are owner-only"      "$(stat -c '%a' "${AG}/settings.json") $(stat -c '%a' "${GC}/mcp_config.json")" "600 600"
+[[ -x "${GC}/skills/deploy/run.sh" ]] && ok "the skill script comes back executable" || bad "the skill script comes back executable"
+is_link "the flake's link stays a link"          "${GC}/rules/flake.md"
+check   "and points where it did"                "$(readlink "${GC}/rules/flake.md")" "${AG_STORE}/rule.md"
+check   "its target is untouched"                "$(< "${AG_STORE}/rule.md")" "from the flake"
+
+print -r -- "without a ~/.gemini directory nothing is archived"
+fixture agy-none
+run_backup --force
+check    "the backup exits clean"                "${RC}" "0"
+absent   "no agy payload dir is made"            "${FIX_ROOT}/instances/TestDistro/agy"
+
+# agy_conversation <id> <line>...: a conversation's full transcript, and the
+# short one beside it that is not copied.
+agy_conversation() {
+  local logs="${AG}/brain/$1/.system_generated/logs"
+  shift
+  mkdir -p "${logs}"
+  print -rl -- "$@" > "${logs}/transcript_full.jsonl"
+  print -rl -- "$@" > "${logs}/transcript.jsonl"
+  touch -d '1 hour ago' "${logs}/transcript_full.jsonl"
+}
+
+print -r -- "agy conversations stay home unless transcripts are asked for"
+state_fixture agy-transcripts-off
+agy_home
+run_backup --state-only --force
+check   "the run exits clean"                    "${RC}" "0"
+absent  "no conversation reaches the state root" "${FIX_STATE}/agy"
+
+print -r -- "agy transcripts reach the state root, named by conversation, gated, and never come back"
+state_fixture agy-transcripts
+TRANSCRIPTS=1
+agy_home
+AGS="${FIX_STATE}/agy/conversations"
+agy_conversation "${AGY_ID1}" '{"created_at":"2026-09-23T10:00:00Z","step_index":0}' \
+  '{"created_at":"2026-09-23T10:00:05Z","step_index":1}'
+FAKE_SECRET="sk-hunter2-and-a-good-deal-more"
+agy_conversation "${AGY_ID2}" '{"created_at":"2026-09-23T11:00:00Z","step_index":0,"content":"key sk-hunter2-and-a-good-deal-more"}'
+agy_conversation not-a-conversation '{"created_at":"2026-09-23T12:00:00Z","step_index":0}'
+mkdir -p "${AGS}"
+print -r -- '{"created_at":"2026-09-20T10:00:00Z","step_index":0}' > "${AGS}/${AGY_ID3}.jsonl"
+run_backup --state-only --force
+check    "the run exits clean"                   "${RC}" "0"
+same     "a conversation's full transcript is its copy" \
+  "${AG}/brain/${AGY_ID1}/.system_generated/logs/transcript_full.jsonl" "${AGS}/${AGY_ID1}.jsonl"
+excludes "a secret is redacted out of the copy"  "$(< "${AGS}/${AGY_ID2}.jsonl")" "sk-hunter2"
+contains "the local transcript is untouched"     "$(< "${AG}/brain/${AGY_ID2}/.system_generated/logs/transcript_full.jsonl")" "sk-hunter2"
+check    "the copy is owner-only"                "$(stat -c '%a' "${AGS}/${AGY_ID1}.jsonl")" "600"
+check    "one copy per conversation, the other box's included" \
+  "$(ls "${AGS}" | sort | tr '\n' ' ')" "${AGY_ID1}.jsonl ${AGY_ID2}.jsonl ${AGY_ID3}.jsonl "
+contains "the held finding names its conversation" "$(< "${FIX_HELD}")" "\"file\":\"${AGY_ID2}.jsonl\""
+absent   "the other box's conversation is not pulled" "${AG}/brain/${AGY_ID3}"
+run_restore
+check    "the restore exits clean"               "${RC}" "0"
+absent   "nor restored"                          "${AG}/brain/${AGY_ID3}"
+print -r -- '{"created_at":"2026-09-23T10:00:09Z","step_index":2}' \
+  >> "${AG}/brain/${AGY_ID1}/.system_generated/logs/transcript_full.jsonl"
+touch -d '1 hour ago' "${AG}/brain/${AGY_ID1}/.system_generated/logs/transcript_full.jsonl"
+run_backup --force
+check    "a full backup exits clean"             "${RC}" "0"
+check    "and grows the copy"                    "$(wc -l < "${AGS}/${AGY_ID1}.jsonl")" "3"
+
+print -r -- "one secret in two agy conversations is held per conversation and scrubbed from each"
+state_fixture agy-review
+TRANSCRIPTS=1
+agy_home
+FAKE_SECRET="sk-hunter2-and-a-good-deal-more"
+agy_conversation "${AGY_ID2}" '{"created_at":"2026-09-23T11:00:00Z","step_index":0,"content":"key sk-hunter2-and-a-good-deal-more"}'
+agy_conversation "${AGY_ID3}" '{"created_at":"2026-09-23T12:00:00Z","step_index":0,"content":"key sk-hunter2-and-a-good-deal-more"}'
+run_backup --state-only --force
+check    "the run exits clean"                   "${RC}" "0"
+check    "two findings are held, one per conversation" "$(grep_c_held)" "2"
+ANSWERS="d"
+run_backup --review-secrets
+check    "the review exits clean"                "${RC}" "0"
+for id in "${AGY_ID2}" "${AGY_ID3}"; do
+  excludes "the secret left ${id[1,8]}'s transcript" \
+    "$(< "${AG}/brain/${id}/.system_generated/logs/transcript_full.jsonl")" "sk-hunter2"
+  has_match "and its pre-scrub copy is named by it" \
+    "${FIX_HOME}/.local/state/flakelab/state-gate/pre-scrub" "transcript-${id}.jsonl.*"
+done
+check    "the held list is empty"                "$(grep_c_held)" "0"
+
 print -r -- "a globbed file deleted at home leaves the per-box backup too"
 fixture glob-prune
 mkdir -p "${FIX_HOME}/.kube" "${FIX_HOME}/.ssh"

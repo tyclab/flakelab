@@ -117,6 +117,18 @@ rules and the measured behaviour the code does not show.
 - The backup wrapper exports the same `CODEX_CLEANUP_PERIOD_DAYS`. Keep the two
   on one window, or a deleted rollout is pulled straight back.
 
+## agy cleanup
+
+- Only the `flakelab-agy-cleanup` timer runs it, with the Codex cleanup's
+  completeness rule (`transcript_copy_complete`) on `created_at`.
+- Delete a conversation's database only through agy's own
+  `agy conversations clean --yes <uuid>`, options before the id, then its
+  `brain/<uuid>/`, which agy leaves. agy exits 0 when it skips a conversation
+  it has open: check that the database is gone, not the exit status.
+- Never add a pull or restore leg for agy transcripts: a transcript without
+  its database is no conversation agy can open, and no pull is what keeps a
+  cleaned conversation gone.
+
 ## gitchecker and gitcleaner
 
 - Both take `--repo <path>` and `--json`; use those instead of parsing the
