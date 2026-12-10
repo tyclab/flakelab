@@ -434,6 +434,29 @@ Measured 2026-12-10 with agy 1.5.28.
   the grant (`persistGrants=[mcp(...)]`, `scope=PERMISSION_SCOPE_UNSPECIFIED`)
   and no file under `~/.gemini` changes. A rule meant to last belongs in
   `agy.permissions.allow`.
+- **Only a real agy session proves the sandbox runs a command.** agy has no
+  documented way to run one command in its sandbox without a model turn.
+  `flakelab doctor` checks the two rules above and `unshare -U true`, nothing
+  more.
+
+## agy's installer takes no profile flags
+
+Read 2026-12-10 (`https://antigravity.google/cli/install.sh`, sha256
+`62966c07…`; agy 1.5.28).
+
+- The install guide lists `--skip-aliases` and `--skip-path` for the
+  installation scripts, but the script accepts only `-d`/`--dir` and `-h`, and
+  any other argument stops it with `[ERROR] Unknown parameter` before anything
+  is installed. The two flags are `agy install`'s; the script ends with a bare
+  `agy install` (`|| true`), which configures the shell profile. So
+  `agy.enable` runs the script without arguments, with `~/.local/bin` on PATH.
+- Measured in a throwaway HOME: with `~/.local/bin` on PATH, `agy install`
+  appends an `export PATH=…/.local/bin:$PATH` block to `~/.zshrc` through its
+  symlink. When the link points into the read-only store, it fails to create
+  its temporary file there, prints a non-fatal warning, leaves the link as it
+  is and exits 0. Without `~/.local/bin` on PATH it only prints a warning.
+- The script exits at once when `~/.local/bin/agy` exists: agy updates itself
+  in the background during its runs, as the script says.
 
 ## Known limitations
 

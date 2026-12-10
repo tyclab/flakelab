@@ -4,10 +4,11 @@ set -uo pipefail
 setopt extended_glob
 
 #
-# Offline suite for nix-doctor's reading of the flakelab input and of which AI CLIs
-# it holds the box to: the real script against a throwaway overlay whose flake.lock
-# locks that input in each shape nix writes, with HOME a fresh directory and every
-# tool that would reach the running box, an agent or the network left off PATH.
+# Offline suite for nix-doctor's reading of the flakelab input, of which AI CLIs
+# it holds the box to and of agy's setup: the real script against a throwaway
+# overlay whose flake.lock locks that input in each shape nix writes, with HOME a
+# fresh directory and every tool that would reach the running box, an agent or
+# the network left off PATH.
 # Only the "flakelab input" and "AI CLIs" sections are asserted; the rest of the
 # run finds nothing and is not looked at.
 #
@@ -31,7 +32,7 @@ TOOLS="${BASE}/tools"
 mkdir -p "${TOOLS}"
 for f in ${^path}/*(N-*); do
   case "${f:t}" in
-    systemctl|loginctl|ssh|ssh-add|glab|gh|bw|claude|codex|tycswap|cswap|flakelab-switch-result|flakelab-nix-access-tokens|nix-herdr-windows|*.exe|wslpath|xdg-open) continue ;;
+    systemctl|loginctl|ssh|ssh-add|glab|gh|bw|claude|codex|agy|unshare|tycswap|cswap|flakelab-switch-result|flakelab-nix-access-tokens|nix-herdr-windows|*.exe|wslpath|xdg-open) continue ;;
   esac
   [[ -e "${TOOLS}/${f:t}" ]] || ln -s "${f}" "${TOOLS}/${f:t}"
 done
@@ -43,17 +44,24 @@ cat > "${TOOLS}/nix-herdr-windows" <<'STUB'
 exit "${FAKE_HERDR_RC:-0}"
 STUB
 chmod +x "${TOOLS}/nix-herdr-windows"
+# User namespaces as the box has them are not the suite's to depend on: FAKE_UNSHARE_RC decides.
+print -rl -- '#!/bin/sh' 'exit "${FAKE_UNSHARE_RC:-0}"' > "${TOOLS}/unshare"
+chmod +x "${TOOLS}/unshare"
 
-# section <name> <VAR=value>...: the doctor's section <name>, from a run with only
-# that environment; piped, so without colour. NixOS's /etc/zshenv puts the system
+# doctor_run <VAR=value>...: the doctor's whole output from a run with only that
+# environment; piped, so without colour. NixOS's /etc/zshenv puts the system
 # profile, systemctl with it, on the PATH of every zsh it starts unless it has run
 # already; each run says it has. A wsl run asks Windows nothing: its cmd.exe is
 # ${NOCMD}, which does not exist, unless a later argument names another.
+# section <name> <VAR=value>...: its section <name>.
 NOCMD="${BASE}/no-cmd.exe"
+doctor_run() {
+  env -i __ETC_ZSHENV_SOURCED=1 FLAKELAB_CMD_EXE="${NOCMD}" "$@" zsh "${SECTION_DOCTOR:-${DOCTOR}}" 2>&1 < /dev/null
+}
 section() {
   local name="$1" out
   shift
-  out="$(env -i __ETC_ZSHENV_SOURCED=1 FLAKELAB_CMD_EXE="${NOCMD}" "$@" zsh "${SECTION_DOCTOR:-${DOCTOR}}" 2>&1 < /dev/null)"
+  out="$(doctor_run "$@")"
   out="${out#*==> ${name}$'\n'}"
   print -r -- "${out%%$'\n'==> *}"
 }
@@ -365,6 +373,127 @@ rm -rf "${BASE}/render" "${BASE}/render-doctor" "${h}/.config"
 print -r -- "blockers: any claude on the box reads them, a hand-installed one too"
 contains "with no AI CLI installed" "$(section 'AI CLIs' PATH="${TOOLS}" HOME="${h}" FLAKELAB_TARGET=other FLAKELAB_AI_CLIS= CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1)" "[WARN] CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is set in the environment"
 
+
+# agy_home <name>: a HOME under ${BASE} as agy.enable leaves it: a stub ~/.local/bin/agy
+# (FAKE_AGY_VALIDATE_RC, FAKE_AGY_VALIDATE_OUT and, first, FAKE_AGY_VALIDATE_ERR on stderr
+# its validate answer; it records its arguments in ~/agy-args), the flakelab plugin folder, a merged settings.json and the
+# records of what was merged, and a login token holding a sentinel.
+agy_home() {
+  local h="${BASE}/$1"
+  mkdir -p "${h}/.local/bin" "${h}/.gemini/config/plugins/flakelab" "${h}/.gemini/antigravity-cli" \
+    "${h}/.local/state/flakelab/activation-rendered"
+  print -rl -- '#!/bin/sh' 'printf "%s\n" "$*" > "$HOME/agy-args"' \
+    'case "$1" in --version) echo 1.5.28 ;; plugin) [ -n "${FAKE_AGY_VALIDATE_ERR:-}" ] && printf "%s\n" "$FAKE_AGY_VALIDATE_ERR" >&2; [ -n "${FAKE_AGY_VALIDATE_OUT:-}" ] && printf "%s\n" "$FAKE_AGY_VALIDATE_OUT"; exit "${FAKE_AGY_VALIDATE_RC:-0}" ;; *) exit 2 ;; esac' \
+    > "${h}/.local/bin/agy"
+  chmod +x "${h}/.local/bin/agy"
+  print -r -- '{"permissions":{"allow":["command(ls)","command(git status)","read_file(/nix)","read_file(/run/current-system)"]},"trustedWorkspaces":["/home/user/mine","/work/a"]}' \
+    > "${h}/.gemini/antigravity-cli/settings.json"
+  chmod 600 "${h}/.gemini/antigravity-cli/settings.json"
+  print -r -- '["command(git status)","read_file(/nix)","read_file(/run/current-system)"]' > "${h}/.local/state/flakelab/activation-rendered/agy-permissions-allow.json"
+  print -r -- '["/work/a"]' > "${h}/.local/state/flakelab/activation-rendered/agy-trusted-workspaces.json"
+  print -r -- 'sentinel-agy-token' > "${h}/.gemini/antigravity-cli/antigravity-oauth-token"
+  print -r -- "${h}"
+}
+# agy_section <home> [VAR=value...]: the doctor's agy section with agy.enable on.
+agy_section() {
+  local home="$1"
+  shift
+  section agy PATH="${TOOLS}" HOME="${home}" FLAKELAB_TARGET=other FLAKELAB_AI_CLIS=agy "$@"
+}
+
+print -r -- "agy: checked only with agy.enable"
+lacks    "off, no agy line"          "$(ai_clis 'claude codex')" "agy"
+lacks    "off, no agy section"       "$(doctor_run PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=other FLAKELAB_AI_CLIS=claude)" $'\n==> agy\n'
+out="$(ai_clis agy)"
+contains "on and missing, it fails"  "${out}" "[FAIL] agy is not installed at ~/.local/bin/agy"
+contains "with the installer"        "${out}" "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+
+print -r -- "agy: a box as agy.enable leaves it passes"
+h="$(agy_home agy-clean)"
+contains "it names the binary"       "$(section 'AI CLIs' PATH="${TOOLS}" HOME="${h}" FLAKELAB_TARGET=other FLAKELAB_AI_CLIS=agy)" "[ OK ] agy present (~/.local/bin/agy — 1.5.28)"
+out="$(agy_section "${h}")"
+contains "the plugin validates"      "${out}" "[ OK ] the flakelab plugin passes agy plugin validate --strict"
+check    "strictly, as JSON, the plugin folder" "$(< "${h}/agy-args")" "plugin validate --strict --json ${h}/.gemini/config/plugins/flakelab"
+contains "settings.json is valid"    "${out}" "[ OK ] ${h}/.gemini/antigravity-cli/settings.json is valid JSON, mode 600"
+contains "the rules are there"       "${out}" "[ OK ] every entry flakelab merged into permissions.allow is there"
+contains "the folders are there"     "${out}" "[ OK ] every entry flakelab merged into trustedWorkspaces is there"
+contains "the sandbox rules are there" "${out}" "[ OK ] agy's terminal sandbox may read /nix and /run/current-system"
+contains "user namespaces work"      "${out}" "[ OK ] unprivileged user namespaces work (unshare -U true)"
+contains "a session alone proves the sandbox" "${out}" "only a real agy session proves its sandbox runs a command"
+lacks    "no warning"                "${out}" "[WARN]"
+lacks    "no failure"                "${out}" "[FAIL]"
+lacks    "the login token is never read" "${out}" "sentinel-agy-token"
+
+print -r -- "agy: a plugin agy's loader rejects fails with its findings, never its notes"
+out="$(agy_section "${h}" FAKE_AGY_VALIDATE_RC=1 FAKE_AGY_VALIDATE_OUT='{"findings":[{"severity":"warning","file":"plugin.json","message":"no version"},{"severity":"note","file":"plugin.json","message":"no logo"}]}')"
+contains "it fails, naming the folder" "${out}" "[FAIL] agy plugin validate --strict fails on ${h}/.gemini/config/plugins/flakelab (exit 1)"
+contains "with the warning"          "${out}" "warning: plugin.json: no version"
+lacks    "not the note"              "${out}" "no logo"
+contains "output that is not JSON: its last line" "$(agy_section "${h}" FAKE_AGY_VALIDATE_RC=2 FAKE_AGY_VALIDATE_OUT=$'Validating\nError: plugin.json is not JSON')" "Error: plugin.json is not JSON"
+contains "agy's stderr ahead of its report is not parsed with it" "$(agy_section "${h}" FAKE_AGY_VALIDATE_RC=1 FAKE_AGY_VALIDATE_ERR='Error: validation failed in strict mode' FAKE_AGY_VALIDATE_OUT='{"findings":[{"severity":"warning","file":"plugin.json","message":"no version"}]}')" "warning: plugin.json: no version"
+contains "no report: agy's stderr line" "$(agy_section "${h}" FAKE_AGY_VALIDATE_RC=124 FAKE_AGY_VALIDATE_ERR=$'agy\nError: timed out')" "Error: timed out"
+mv "${h}/.gemini/config/plugins/flakelab" "${BASE}/agy-plugin-aside"
+contains "no plugin folder, none written, is a note" "$(agy_section "${h}")" "[ OK ] note: no flakelab plugin for agy"
+contains "no plugin folder, one written, fails" "$(agy_section "${h}" FLAKELAB_AGY_PLUGIN=true)" "[FAIL] no flakelab plugin for agy at ${h}/.gemini/config/plugins/flakelab"
+touch "${h}/.gemini/config/plugins/flakelab"
+contains "a file in its place fails"  "$(agy_section "${h}" FLAKELAB_AGY_PLUGIN=true)" "[FAIL] no flakelab plugin for agy at ${h}/.gemini/config/plugins/flakelab"
+rm "${h}/.gemini/config/plugins/flakelab"
+mv "${BASE}/agy-plugin-aside" "${h}/.gemini/config/plugins/flakelab"
+contains "the folder there, it is validated" "$(agy_section "${h}" FLAKELAB_AGY_PLUGIN=true)" "[ OK ] the flakelab plugin passes agy plugin validate --strict"
+
+print -r -- "agy: what flakelab merged and agy's file lacks is named"
+settings="${h}/.gemini/antigravity-cli/settings.json"
+cp "${settings}" "${BASE}/agy-settings-good"
+print -r -- '{"permissions":{"allow":["command(ls)","read_file(/run/current-system)"]},"trustedWorkspaces":["/home/user/mine"]}' > "${settings}"
+out="$(agy_section "${h}")"
+contains "a rule"                    "${out}" "[FAIL] ${settings} permissions.allow lacks what flakelab merged: command(git status)"
+contains "a folder"                  "${out}" "[FAIL] ${settings} trustedWorkspaces lacks what flakelab merged: /work/a"
+contains "a sandbox rule, with what it breaks" "${out}" "[FAIL] permissions.allow lacks read_file(/nix): every command in agy's terminal sandbox fails with 'sbox: exec /proc/self/exe: no such file or directory'"
+lacks    "named once"                "${out}" "merged: command(git status), read_file(/nix)"
+print -r -- '{"trustedWorkspaces":["/work/a"]}' > "${settings}"
+cp "${h}/.local/state/flakelab/activation-rendered/agy-permissions-allow.json" "${BASE}/agy-allow-record"
+print -r -- '["read_file(/nix)","read_file(/run/current-system)"]' > "${h}/.local/state/flakelab/activation-rendered/agy-permissions-allow.json"
+out="$(agy_section "${h}")"
+contains "only the sandbox rules declared and missing: their line" "${out}" "[FAIL] permissions.allow lacks read_file(/nix), read_file(/run/current-system)"
+lacks    "and no OK for that list above it" "${out}" "every entry flakelab merged into permissions.allow is there"
+contains "the other list still passes" "${out}" "[ OK ] every entry flakelab merged into trustedWorkspaces is there"
+cp "${BASE}/agy-allow-record" "${h}/.local/state/flakelab/activation-rendered/agy-permissions-allow.json"
+cp "${BASE}/agy-settings-good" "${settings}"
+mkdir -p "${BASE}/jq-fails"
+cat > "${BASE}/jq-fails/jq" <<STUB
+#!/bin/sh
+# The sandbox query alone fails, as when settings.json changes under the doctor.
+case "\$*" in *'\$sandbox - (.permissions.allow'*) exit 5 ;; esac
+exec "${TOOLS}/jq" "\$@"
+STUB
+chmod +x "${BASE}/jq-fails/jq"
+out="$(agy_section "${h}" PATH="${BASE}/jq-fails:${TOOLS}")"
+contains "jq failing on the sandbox rules fails" "${out}" "[FAIL] could not read permissions.allow in ${settings} (jq exit 5)"
+lacks    "and passes nothing for them" "${out}" "[ OK ] agy's terminal sandbox may read"
+rm -f "${h}/.local/state/flakelab/activation-rendered/agy-trusted-workspaces.json"
+contains "no record warns"           "$(agy_section "${h}")" "[WARN] no record of what flakelab merged into trustedWorkspaces"
+
+print -r -- "agy: settings.json missing, invalid or open"
+cp "${BASE}/agy-settings-good" "${settings}"
+chmod 644 "${settings}"
+out="$(agy_section "${h}")"
+contains "an open mode warns"        "${out}" "[WARN] ${settings} is mode 644, expected 600"
+contains "with the chmod"            "${out}" "chmod 600 ${settings}"
+good="$(< "${BASE}/agy-settings-good")"
+for bad in 'not-json' '[1]' '[1]{}' "${good} ${good}" '{"permissions":{"allow":"command(ls)"}}' '{"trustedWorkspaces":{"a":1}}' \
+  '{"permissions":{"allow":false}}' '{"trustedWorkspaces":false}' '{"permissions":false}' '{"permissions":[]}'; do
+  print -r -- "${bad}" > "${settings}"
+  contains "${bad} fails" "$(agy_section "${h}")" "[FAIL] ${settings} is not one JSON object with lists in permissions.allow and trustedWorkspaces"
+done
+print -r -- '{"permissions":{"allow":null},"trustedWorkspaces":null}' > "${settings}"
+lacks    "null counts as none, as agySettings reads it" "$(agy_section "${h}")" "is not one JSON object"
+rm -f "${settings}"
+contains "missing fails"             "$(agy_section "${h}")" "[FAIL] no ${settings}: the rules and folders agy.enable declares were never merged"
+
+print -r -- "agy: no user namespaces warns"
+out="$(agy_section "${h}" FAKE_UNSHARE_RC=1)"
+contains "it warns with the cost"    "${out}" "[WARN] unshare -U true fails: agy runs without its terminal sandbox, and without auto mode"
+contains "and still says what proves it" "${out}" "only a real agy session proves its sandbox runs a command"
 
 print -r -- "a usage error exits 2, not 1 like a failed check"
 rc=0
