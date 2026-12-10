@@ -505,7 +505,7 @@ in
     agy.enable = mkOption {
       type = types.bool;
       default = false;
-      description = "Merge flakelab's agy declarations into the Antigravity CLI's own ~/.gemini/antigravity-cli/settings.json at every activation: agy.permissions.allow into permissions.allow, agy.trustedWorkspaces into trustedWorkspaces, and always read_file(/nix) and read_file(/run/current-system), without which agy's terminal sandbox cannot run a command on NixOS (it re-executes its own binary, whose loader is nix-ld), plus mcp(flakelab_questions/ask_question) with questions.enable. Every other key, rule (allow, ask, deny) and folder stays; an entry is removed only when an earlier generation declared it and this one does not. A missing or empty file counts as {}; a file that is not one JSON object, or whose permissions.allow or trustedWorkspaces is not a list, is left as it is, with an activation warning. A running agy applies the merge at its next own save or restart (known-issues.md). Off, the file is left as it is. On, activation also runs agy's official installer when ~/.local/bin/agy is missing (deferred while offline), and never again once it is there: agy updates itself.";
+      description = "Merge flakelab's agy declarations into the Antigravity CLI's own ~/.gemini/antigravity-cli/settings.json at every activation: agy.permissions.allow into permissions.allow, agy.trustedWorkspaces into trustedWorkspaces, and always read_file(/nix) and read_file(/run/current-system), without which agy's terminal sandbox cannot run a command on NixOS (it re-executes its own binary, whose loader is nix-ld), plus mcp(flakelab_questions/ask_question) with questions.enable. Every other key, rule (allow, ask, deny) and folder stays; an entry is removed only when an earlier generation declared it and this one does not. A missing or empty file counts as {}, a null value as none; a file that is not one JSON object, or whose permissions is not an object or whose permissions.allow or trustedWorkspaces is not a list, is left as it is, with an activation warning (which fails flakelab's health check). An unchanged file is not rewritten. A running agy applies the merge at its next own save or restart (known-issues.md). Off, the file is left as it is. On, activation also runs agy's official installer when ~/.local/bin/agy is missing (deferred while offline), and never again once it is there: agy updates itself.";
     };
 
     agy.permissions.allow = mkOption {
@@ -516,7 +516,7 @@ in
         "mcp(server/tool)"
         "read_file(/path)"
       ];
-      description = "Rules in agy's action(target) form, added in this order to permissions.allow in agy's settings.json when agy.enable is on. agy ignores a rule it cannot parse. agy 1.5.28 does not save an \"always allow\" answer to settings.json, so a rule meant to last belongs here. No ask or deny lists are managed.";
+      description = "Rules in agy's action(target) form, appended in this order to permissions.allow where missing, in agy's settings.json when agy.enable is on. agy ignores a rule it cannot parse. agy 1.5.28 does not save an \"always allow\" answer to settings.json, so a rule meant to last belongs here. No ask or deny lists are managed.";
     };
 
     agy.trustedWorkspaces = mkOption {

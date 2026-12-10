@@ -1001,7 +1001,9 @@ in
         echo token > "$dir/antigravity-oauth-token"
         cp "$dir/antigravity-oauth-token" token.before
         bash -euo pipefail ${entryEarlier}
+        inode="$(stat -c %i "$settings")"
         bash -euo pipefail ${entryEarlier}
+        test "$(stat -c %i "$settings")" = "$inode"
         jq -e '.permissions.allow == ["command(ls)","command(git status)","mcp(fixture/old_tool)",'"$nix"']' "$settings" > /dev/null
         jq -e '.trustedWorkspaces == ["/home/user/mine","/work/a","/work/retired"]' "$settings" > /dev/null
         test "$(stat -c %a "$settings")" = 600
@@ -1033,25 +1035,54 @@ in
         bash -euo pipefail ${entryBare}
         jq -e '. == {"permissions":{"allow":['"$nix"']}}' "$settings" > /dev/null
 
+        echo "null counts as none"
+        fresh null
+        mkdir -p "$dir"
+        echo '{"permissions":{"allow":null},"trustedWorkspaces":null}' > "$settings"
+        bash -euo pipefail ${entryLater}
+        jq -e '.permissions.allow == ["command(git status)","command(make test)",'"$nix"'] and .trustedWorkspaces == ["/work/a","/work/b"]' "$settings" > /dev/null
+
         echo "a file that is not one JSON object with list values is left byte-identical, with a warning, and the records kept"
         fresh invalid
         bash -euo pipefail ${entryEarlier}
-        for bad in 'not-json' '[1,2]' '{} {}' '{"permissions":{"allow":"command(ls)"}}' '{"trustedWorkspaces":{"a":1}}'; do
+        for bad in 'not-json' '[1,2]' '{} {}' '{"permissions":{"allow":"command(ls)"}}' '{"trustedWorkspaces":{"a":1}}' \
+          '{"permissions":{"allow":false}}' '{"trustedWorkspaces":false}' '{"permissions":false}' '{"permissions":[]}'; do
           printf '%s' "$bad" > "$settings"
           cp "$settings" before.json
           rm -f "$warnLog"
           bash -euo pipefail ${entryLater}
           cmp before.json "$settings"
-          grep -q 'is not one JSON object' "$warnLog"
+          grep -q 'could not be read as one JSON object' "$warnLog"
         done
+        jq -e '. == ["command(git status)","mcp(fixture/old_tool)",'"$nix"']' "$rendered/agy-permissions-allow.json" > /dev/null
         jq -e '. == ["/work/a","/work/retired"]' "$rendered/agy-trusted-workspaces.json" > /dev/null
         test "$(ls -A "$dir")" = settings.json
+
+        echo "a failed write warns, leaves the file and the records, and does not stop the activation"
+        fresh unwritable
+        bash -euo pipefail ${entryEarlier}
+        cp "$settings" before.json
+        touch "$dir/settings.json.flakelab-new"
+        chmod 500 "$dir"
+        tmpsBefore="$(find "$TMPDIR" -maxdepth 1 -name 'tmp.*' | wc -l)"
+        bash -euo pipefail ${entryLater}
+        chmod 700 "$dir"
+        test "$(find "$TMPDIR" -maxdepth 1 -name 'tmp.*' | wc -l)" = "$tmpsBefore"
+        cmp before.json "$settings"
+        grep -q 'could not write the declared agy rules' "$warnLog"
+        jq -e '. == ["/work/a","/work/retired"]' "$rendered/agy-trusted-workspaces.json" > /dev/null
 
         echo "a dry run writes nothing"
         fresh dry
         DRY_RUN_CMD=echo bash -euo pipefail ${entryLater} > dry.log
         test ! -e "$HOME/.gemini"
         test ! -e "$rendered"
+        bash -euo pipefail ${entryEarlier}
+        cp "$settings" before.json
+        cp "$rendered/agy-permissions-allow.json" record.before
+        DRY_RUN_CMD=echo bash -euo pipefail ${entryLater} > dry.log
+        cmp before.json "$settings"
+        cmp record.before "$rendered/agy-permissions-allow.json"
         touch $out
       '';
   # A plugin's settings.json env follows the plugin however claudePlugins spells it:
