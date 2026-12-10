@@ -55,9 +55,16 @@ in
   # agy installs itself and keeps hand-added servers, with their tokens, in its own
   # ~/.gemini/config/mcp_config.json; a plugin in its global plugins folder adds ours
   # beside them, named `<plugin>_<server>`: flakelab_questions. agy stops a tool call
-  # after 180 s unless timeoutSeconds says otherwise.
+  # after 180 s unless timeoutSeconds says otherwise. The plugin's rules/AGENTS.md is
+  # always on: agy answers the tool's dialog request with a cancel at once, and its
+  # own question tool has no route to the phone, so the rule says which to use.
   home.file.".gemini/config/plugins/flakelab/plugin.json" = lib.mkIf cfg.questions.enable {
     text = builtins.toJSON { name = "flakelab"; };
+  };
+  home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md" = lib.mkIf cfg.questions.enable {
+    text =
+      builtins.readFile ../../files/config/question-instructions.md
+      + builtins.readFile ../../files/config/agy-question-instructions.md;
   };
   home.file.".gemini/config/plugins/flakelab/mcp_config.json" = lib.mkIf cfg.questions.enable {
     text = builtins.toJSON {

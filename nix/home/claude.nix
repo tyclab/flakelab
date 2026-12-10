@@ -199,6 +199,28 @@ let
     | if .hooks == {} then del(.hooks) else . end
   '';
 
+  # Claude Code's own question dialog reaches the phone too: a PermissionRequest
+  # hook on AskUserQuestion sends its questions to the inbox and answers the
+  # dialog once the phone answered them all (questions.py, DialogHook). The
+  # timeout covers the inbox's 25 minutes; the default would stop it after ten.
+  # Owned by its command, like the hooks above.
+  questionsHook = cfg.questions.enable;
+  questionsHookCmd = "${sharedMcp.servers.flakelab-questions.command or ""} --hook";
+  questionsHookArg = lib.optionalString questionsHook "--arg questionsHook ${lib.escapeShellArg questionsHookCmd}";
+  questionsHookJq = ''
+    | .hooks = ((.hooks // {})
+        | .PermissionRequest = (((.PermissionRequest // [])
+            | map(select((.hooks // []) | any((.command // "") | test("^/nix/store/[^/ ]+-flakelab-questions/bin/flakelab-questions --hook$")) | not)))
+            + ${
+              if questionsHook then
+                ''[{matcher: "AskUserQuestion", hooks: [{type: "command", command: $questionsHook, timeout: 1560}]}]''
+              else
+                "[]"
+            })
+        | if .PermissionRequest == [] then del(.PermissionRequest) else . end)
+    | if .hooks == {} then del(.hooks) else . end
+  '';
+
   # Written when absent or when it is flakelab's own (an earlier generation's
   # tee script into the retired engine, or the plain plugin command), and
   # flakelab's own is removed once the statusbar plugin is not enabled, so a
@@ -580,7 +602,7 @@ in
           mkdir -p "$HOME/.claude"
           # `-s`, not `-f`, so a zero-byte settings.json heals.
           [ -s "$_settings" ] || printf '{}' > "$_settings"
-          if jq --argjson a "$_attrs" --argjson e "$_env" --argjson prev "$_prev" --argjson d "$_deny" --argjson dm "$_deniedMcp" --slurpfile am ${claudeAutoModeFile} ${claudeStatePushArg} ${tycswapHookArg} ${tycswapStartedArg} ${notifyHookArg} ${claudeStatuslineArg} '
+          if jq --argjson a "$_attrs" --argjson e "$_env" --argjson prev "$_prev" --argjson d "$_deny" --argjson dm "$_deniedMcp" --slurpfile am ${claudeAutoModeFile} ${claudeStatePushArg} ${tycswapHookArg} ${tycswapStartedArg} ${notifyHookArg} ${questionsHookArg} ${claudeStatuslineArg} '
             .attribution = ($a + (.attribution // {}))
             | .feedbackSurveyRate = 0
             | .cleanupPeriodDays = ${toString claudeCleanupPeriodDays}
@@ -600,6 +622,7 @@ in
             ${tycswapHookJq}
             ${tycswapStartedJq}
             ${notifyHookJq}
+            ${questionsHookJq}
             ${claudeStatuslineJq}
           ' "$_settings" > "$_settings.tmp" && mv "$_settings.tmp" "$_settings"; then
             ${claudeEnvRecord.save}

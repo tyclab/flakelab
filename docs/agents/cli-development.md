@@ -74,9 +74,18 @@ rules and the measured behaviour the code does not show.
 
 ## Questions and notifications
 
-- `flakelab-questions` does not intercept native dialogs or approve tools. A
-  running session keeps the server process it started with; only a restarted
-  session runs a newly deployed server.
+- `flakelab-questions` approves no tool. Of the native dialogs it answers one,
+  Claude Code's AskUserQuestion, through the PermissionRequest hook
+  `flakelab-questions --hook`, and only with answers the inbox holds for every
+  question of that dialog. The hook prints its decision on stdout and nothing
+  else, ever; every other end prints nothing and cancels its inbox records.
+- Claude Code runs that hook beside the open dialog and does not stop it when
+  the terminal answers, which is observed, not documented: the hook learns of
+  it from the call's result in the transcript. Check both on a Claude Code
+  update with a real session.
+- A running session keeps the server process it started with; only a restarted
+  session runs a newly deployed server. The hook is read from `settings.json`
+  per call.
 - `NOTIFY_WEBHOOK_URL` is a secret: never on a command line or in output.
 
 ## Codex cleanup

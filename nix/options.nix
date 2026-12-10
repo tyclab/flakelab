@@ -499,7 +499,7 @@ in
     questions.enable = mkOption {
       type = types.bool;
       default = false;
-      description = "Register the shared ask_question MCP tool in Claude, Codex and the Antigravity CLI (agy; as the plugin `flakelab` in ~/.gemini/config/plugins/flakelab, leaving agy's own ~/.gemini/config/mcp_config.json alone). Questions and replies are retained by the flakelab_questions Home Assistant integration. Reads NOTIFY_WEBHOOK_URL at runtime from the secret render; the question endpoint adds -questions. Requires the HA integration; native question dialogs and tool approvals are not intercepted.";
+      description = "Register the shared ask_question MCP tool in Claude, Codex and the Antigravity CLI (agy; as the plugin `flakelab` in ~/.gemini/config/plugins/flakelab, leaving agy's own ~/.gemini/config/mcp_config.json alone). In Claude Code it also adds a PermissionRequest hook on the native AskUserQuestion dialog, which sends that dialog's questions to the same inbox and answers it once the phone answered them all; the agy plugin carries a rule that names the tool to use. Questions and replies are retained by the flakelab_questions Home Assistant integration. Reads NOTIFY_WEBHOOK_URL at runtime from the secret render; the question endpoint adds -questions. Requires the HA integration; tool approvals and other native dialogs are not intercepted.";
     };
 
     # Legacy notification hooks (remote-sessions.md).
