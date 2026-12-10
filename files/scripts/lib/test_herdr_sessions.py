@@ -18,6 +18,12 @@ import herdr_helpers
 import herdr_supervisor
 
 SID = "01a224d6-a9a0-71b1-a215-e16d13a11d4b"
+LEAD = "0b0e5d1a-2c3d-4e5f-8a9b-0c1d2e3f4a5b"
+LEAD_SPACE = "flakelab-lead-claude-0b0e5d1a"
+
+
+def lead_caller(terminal=None, tool="claude", session=LEAD):
+    return {"tool": tool, "session": session, "pid": 4242, "start": 99, "terminal": terminal}
 
 
 class Core:
@@ -140,9 +146,37 @@ class Sessions(unittest.TestCase):
             patch.object(herdr_claude, "metadata", return_value={"model": "claude-fable-5-2", "effort": "xhigh", "transcript": str(self.base / "native.jsonl")}),
             patch.object(herdr_claude, "input_marker", return_value="previous-input", create=True),
             patch.object(herdr_claude, "current", return_value={"session": SID}),
+            # A person's shell by default, whatever agent runs the suite.
+            patch.object(hs.session_map, "caller", return_value=None),
         ):
             stub.start()
             self.addCleanup(stub.stop)
+
+    def lead_home(self, *registry):
+        """HOME holding Claude registry files, one per pid as Claude Code writes them."""
+        home = self.base / "home"
+        (home / ".claude/sessions").mkdir(parents=True, exist_ok=True)
+        for pid, entry in enumerate(registry, 100):
+            (home / ".claude/sessions" / f"{pid}.json").write_text(json.dumps(entry))
+        env = patch.dict(os.environ, {"HOME": str(home)})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("CODEX_HOME", None)
+        return home
+
+    def start_lead(self, caller, **env):
+        args = SimpleNamespace(tool="claude", directory=str(self.base), prompt="the brief", prompt_file=None,
+                               model=None, effort=None, name=None, parent=None, trust=False)
+        with patch.dict(os.environ, env), patch.object(hs, "Core", return_value=self.core), \
+                patch.object(hs, "parent_record", return_value=None), \
+                patch.object(hs.session_map, "caller", return_value=caller):
+            return hs.start(args, self.store)
+
+    def spaces(self):
+        return {item["id"]: item for item in self.core.document["value"]["spaces"]}
+
+    def run_labels(self):
+        return [params["labels"] for method, params in self.core.calls if method == "terminal.run"]
 
     def test_recovery_argv_preserves_native_identity_without_input(self):
         for tool in ("codex", "claude"):
@@ -476,6 +510,352 @@ class Sessions(unittest.TestCase):
         before = copy.deepcopy(self.core.document)
         hs.layout(self.core, self.row)
         self.assertEqual(self.core.document, before)
+
+    def test_lane_of_a_lead_in_a_herdr_tab_goes_into_that_tab_space(self):
+        self.lead_home({"sessionId": LEAD, "name": "Lead title", "nameSource": "user", "updatedAt": 1})
+        self.core.others["t5"] = {"address": "t5", "state": "live", "labels": {"herdr.space": "private"}}
+        row = self.start_lead(lead_caller("t5"))
+        self.assertEqual((row["space"], self.store.find(row["key"])["space"]), ("private", "private"))
+        self.assertEqual(self.run_labels()[-1]["herdr.space"], "private")
+        spaces = self.spaces()
+        self.assertEqual(list(spaces), ["private"])
+        self.assertEqual(spaces["private"]["name"], "Private", "a space a person made keeps its name")
+        self.assertEqual([tab["id"] for tab in spaces["private"]["tabs"]], ["lead-" + row["key"]])
+
+    def test_lead_tab_space_counts_only_on_this_core_and_while_it_exists(self):
+        self.lead_home()
+        self.core.others["t5"] = {"address": "t5", "state": "live", "labels": {"herdr.space": "private"}}
+        self.core.others["t6"] = {"address": "t6", "state": "live", "labels": {"herdr.space": "closed-space"}}
+        cases = {"another core": ("t5", "/other/core.sock"), "space gone": ("t6", self.core.socket),
+                 "terminal not on this core": ("t9", self.core.socket)}
+        for case, (tid, sock) in cases.items():
+            with self.subTest(case):
+                row = self.start_lead(lead_caller(tid), HC_TERMINAL_SOCKET=sock)
+                self.assertEqual(row["space"], LEAD_SPACE)
+                self.assertEqual(self.run_labels()[-1]["herdr.space"], LEAD_SPACE)
+                self.assertNotIn("closed-space", self.spaces())
+                self.assertEqual(self.spaces()["private"]["tabs"], [])
+
+    def test_lead_outside_herdr_gets_a_space_named_by_its_conversation_title(self):
+        self.lead_home(
+            {"sessionId": LEAD, "name": "Old title", "nameSource": "auto", "updatedAt": 100},
+            {"sessionId": LEAD, "name": "Tycstation open MRs", "nameSource": "user", "updatedAt": 200},
+            {"sessionId": LEAD, "name": "git-93", "nameSource": "derived", "updatedAt": 300},
+            {"sessionId": SID, "name": "Another conversation", "nameSource": "user", "updatedAt": 400})
+        row = self.start_lead(lead_caller())
+        self.assertEqual(row["space"], LEAD_SPACE)
+        space = self.spaces()[LEAD_SPACE]
+        self.assertEqual(space["name"], "Tycstation open MRs")
+        self.assertEqual([tab["id"] for tab in space["tabs"]], ["lead-" + row["key"]])
+        self.assertEqual(self.run_labels()[-1]["herdr.space"], LEAD_SPACE)
+
+    def test_lead_title_is_read_by_conversation_id_for_each_tool(self):
+        home = self.lead_home({"sessionId": LEAD, "name": "git-93", "nameSource": "derived", "updatedAt": 1})
+        (home / ".codex").mkdir()
+        (home / ".codex/session_index.jsonl").write_text("".join(json.dumps(entry) + "\n" for entry in (
+            {"id": SID, "thread_name": "First name"}, {"id": LEAD, "thread_name": "Other thread"},
+            {"id": SID, "thread_name": "Guardian review"})))
+        cache = home / ".gemini/antigravity-cli/cache"
+        cache.mkdir(parents=True)
+        (cache / "conversation_metadata.json").write_text(json.dumps(
+            {"conversations": {SID: {"summary": {"Title": "Agy lead"}}}}))
+        self.assertIsNone(hs.lead_title(lead_caller()), "a derived name is a folder number, no title")
+        self.assertEqual(hs.lead_title(lead_caller(tool="codex", session=SID)), "Guardian review")
+        self.assertEqual(hs.lead_title(lead_caller(tool="agy", session=SID)), "Agy lead")
+        self.start_lead(lead_caller())
+        self.assertEqual(self.spaces()[LEAD_SPACE]["name"], "claude 0b0e5d1a")
+
+    def test_lane_started_from_a_person_shell_goes_to_agents(self):
+        self.lead_home()
+        for caller in (None, lead_caller(session=None)):
+            with self.subTest(caller=caller):
+                row = self.start_lead(caller)
+                self.assertEqual(row["space"], "flakelab-agents")
+                self.assertEqual(self.run_labels()[-1]["herdr.space"], "flakelab-agents")
+                self.assertEqual(self.spaces()["flakelab-agents"]["name"], "Agents")
+        self.assertFalse([space for space in self.spaces() if space.startswith("flakelab-lead-")])
+
+    def test_worker_gets_no_space_label_or_tab(self):
+        args = SimpleNamespace(tool="codex", directory=str(self.base), prompt="", prompt_file=None,
+                               parent=SID, name="new-worker", model="gpt-6-astra", effort="ultra", trust=False)
+        before = copy.deepcopy(self.core.document)
+        with patch.object(hs, "for_record", return_value=self.core), \
+                patch.object(hs, "parent_record", return_value=self.row), \
+                patch.object(hs.session_map, "caller", return_value=lead_caller("t2")):
+            row = hs.start(args, self.store)
+        self.assertEqual(row["parent"], SID)
+        self.assertNotIn("space", row)
+        self.assertNotIn("herdr.space", self.run_labels()[-1])
+        self.assertEqual(self.core.document, before)
+
+    def test_space_is_written_with_its_name_after_its_record_and_before_the_terminal_runs(self):
+        self.lead_home({"sessionId": LEAD, "name": "Lead title", "nameSource": "user", "updatedAt": 1})
+        original, seen = self.core.call, []
+
+        def recording(method, params):
+            if method == "doc.set":
+                named = {item["id"]: item.get("name") for item in params["value"]["spaces"]}.get(LEAD_SPACE)
+                saved = LEAD_SPACE in {row.get("space") for row in self.store.read()["sessions"].values() if row["open"]}
+                seen.append(("doc.set", named, saved))
+            elif method in ("terminal.run", "terminal.label"):
+                seen.append((method,))
+            return original(method, params)
+
+        with patch.object(self.core, "call", side_effect=recording):
+            self.start_lead(lead_caller())
+        self.assertEqual(seen[0], ("doc.set", "Lead title", True))
+        self.assertEqual(seen[1], ("terminal.run",))
+
+    def test_restore_keeps_the_record_space_and_old_records_stay_in_agents(self):
+        self.lead_home({"sessionId": LEAD, "name": "Lead title", "nameSource": "user", "updatedAt": 1})
+        lead = self.store.update(self.row["key"], parent=None, parent_key=None, space=LEAD_SPACE, caller=lead_caller())
+        old = {key: value for key, value in lead.items() if key != "space"}  # every lane started before spaces
+        hs.restore_terminal(self.store, self.core, lead)
+        hs.restore_terminal(self.store, self.core, old)
+        hs.restore_terminal(self.store, self.core, {**lead, "parent": SID}, parent_terminal="t1")
+        labels = self.run_labels()
+        self.assertEqual([item.get("herdr.space") for item in labels], [LEAD_SPACE, "flakelab-agents", None])
+        self.assertEqual(self.spaces()[LEAD_SPACE]["name"], "Lead title")
+        hs.layout(self.core, old)
+        self.assertEqual([tab["id"] for tab in self.spaces()["flakelab-agents"]["tabs"]], ["lead-" + lead["key"]])
+        self.assertEqual(self.spaces()[LEAD_SPACE]["tabs"], [])
+
+    def test_layout_renames_a_lead_space_after_its_lead_title_changed(self):
+        home = self.lead_home({"sessionId": LEAD, "name": "First", "nameSource": "auto", "updatedAt": 1})
+        row = self.start_lead(lead_caller())
+        self.assertEqual(self.spaces()[LEAD_SPACE]["name"], "First")
+        registry = home / ".claude/sessions/100.json"
+        registry.write_text(json.dumps({"sessionId": LEAD, "name": "Renamed", "nameSource": "user", "updatedAt": 2}))
+        hs.layout(self.core, self.store.find(row["key"]))
+        self.assertEqual(self.spaces()[LEAD_SPACE]["name"], "Renamed")
+        registry.unlink()  # The lead exited: its registry file is gone, its last title stays.
+        hs.layout(self.core, self.store.find(row["key"]))
+        self.assertEqual(self.spaces()[LEAD_SPACE]["name"], "Renamed")
+        self.assertEqual(len(self.spaces()[LEAD_SPACE]["tabs"]), 1)
+
+    def test_a_doc_conflict_is_retried_on_the_new_version_without_losing_either_change(self):
+        self.lead_home()
+        original, conflicts = self.core.call, []
+
+        def racing(method, params):
+            if method == "doc.set" and not conflicts:
+                conflicts.append(params["version"])
+                # The app wrote in between: its space survives the retry.
+                spaces = [*self.core.document["value"]["spaces"], {"id": "sp-new", "name": "New", "tabs": []}]
+                self.core.document = {"value": {"spaces": spaces}, "version": self.core.document["version"] + 1}
+                raise hs.RpcError({"data": {"kind": "conflict"}, "message": "version changed"})
+            return original(method, params)
+
+        with patch.object(self.core, "call", side_effect=racing):
+            row = self.start_lead(lead_caller())
+        self.assertEqual(conflicts, [4])
+        spaces = self.spaces()
+        self.assertEqual(spaces["sp-new"]["name"], "New")
+        self.assertEqual(spaces[LEAD_SPACE]["name"], "claude 0b0e5d1a")
+        self.assertEqual([tab["id"] for tab in spaces[LEAD_SPACE]["tabs"]], ["lead-" + row["key"]])
+        self.assertEqual(self.run_labels()[-1]["herdr.space"], LEAD_SPACE)
+
+    def test_an_empty_lead_space_is_removed_only_when_no_open_record_names_it(self):
+        starting, ended, busy = ("flakelab-lead-claude-aaaaaaaa", "flakelab-lead-codex-bbbbbbbb",
+                                 "flakelab-lead-claude-cccccccc")
+        self.store.update(self.row["key"], open=False, phase="closed")
+        base = {"tool": "claude", "session": None, "cwd": str(self.base), "parent": None, "parent_key": None,
+                "core": self.core.id, "socket": self.core.socket, "terminal": None, "phase": "creating"}
+        # A start between writing its space and adding its tab: its record already names the space.
+        self.store.put({**base, "key": "starting", "name": "starting", "open": True, "space": starting})
+        self.store.put({**base, "key": "ended", "name": "ended", "open": False, "phase": "closed", "space": ended})
+        self.core.document["value"]["spaces"] += [
+            {"id": "flakelab-agents", "name": "Agents", "tabs": []}, {"id": "sp-person", "name": "Mine", "tabs": []},
+            {"id": starting, "name": "Starting", "tabs": []}, {"id": ended, "name": "Ended", "tabs": []},
+            {"id": busy, "name": "Busy", "tabs": [{"id": "lead-x", "name": "x", "root": {}}]}]
+        with patch.object(hs, "for_record", return_value=self.core):
+            hs.snapshot(self.store)
+            self.assertEqual(list(self.spaces()), ["private", "flakelab-agents", "sp-person", starting, busy])
+            writes = len([method for method, _ in self.core.calls if method == "doc.set"])
+            hs.snapshot(self.store)
+        self.assertEqual(len([method for method, _ in self.core.calls if method == "doc.set"]), writes,
+                         "nothing left to remove: the doc is not written")
+        self.store.update("starting", open=False, phase="closed")
+        lead = {**self.row, "key": "lead", "parent": None, "parent_key": None, "space": busy, "caller": lead_caller()}
+        self.lead_home()
+        hs.layout(self.core, lead)
+        self.assertIn(starting, self.spaces(), "only a listing removes a space")
+        self.assertEqual(len(self.spaces()[busy]["tabs"]), 2)
+        with patch.object(hs, "for_record", return_value=self.core):
+            hs.snapshot(self.store)
+        self.assertEqual(list(self.spaces()), ["private", "flakelab-agents", "sp-person", busy])
+
+    def test_a_listing_leaves_an_unreachable_core_as_it_is(self):
+        self.store.update(self.row["key"], open=False, phase="closed", space=LEAD_SPACE,
+                          socket=str(self.base / "no-core.sock"))
+        self.assertEqual(hs.snapshot(self.store), [])
+
+    def test_only_its_own_lead_space_and_agents_are_named(self):
+        other = "flakelab-lead-codex-aaaaaaaa"
+        self.lead_home({"sessionId": LEAD, "name": "Lead title", "nameSource": "user", "updatedAt": 1})
+        self.core.document["value"]["spaces"] += [{"id": "sp-unnamed", "name": "", "tabs": []},
+                                                  {"id": other, "name": "Lead A", "tabs": []}]
+        self.core.others["t5"] = {"address": "t5", "state": "live", "labels": {"herdr.space": "sp-unnamed"}}
+        self.core.others["t6"] = {"address": "t6", "state": "live", "labels": {"herdr.space": other}}
+        for tid, space in (("t5", "sp-unnamed"), ("t6", other)):
+            with self.subTest(space=space):
+                row = self.start_lead(lead_caller(tid))
+                hs.layout(self.core, self.store.find(row["key"]))
+                self.assertEqual(row["space"], space)
+                self.assertEqual(len(self.spaces()[space]["tabs"]), 1)
+        self.assertEqual(self.spaces()["sp-unnamed"]["name"], "", "a person's unnamed space stays unnamed")
+        self.assertEqual(self.spaces()[other]["name"], "Lead A", "another lead's space keeps its name")
+        self.assertNotIn(LEAD_SPACE, self.spaces())
+
+    def test_its_own_space_added_unnamed_by_the_app_gets_its_name(self):
+        self.lead_home()
+        self.core.document["value"]["spaces"] += [{"id": LEAD_SPACE, "name": "", "tabs": []},
+                                                  {"id": "flakelab-agents", "name": "", "tabs": []}]
+        lead = {**self.row, "parent": None, "parent_key": None, "space": LEAD_SPACE, "caller": lead_caller()}
+        hs.layout(self.core, lead)
+        hs.layout(self.core, {**lead, "key": "old", "space": None})
+        self.assertEqual((self.spaces()[LEAD_SPACE]["name"], self.spaces()["flakelab-agents"]["name"]),
+                         ("claude 0b0e5d1a", "Agents"))
+
+    def test_a_second_lane_of_the_same_lead_writes_the_doc_before_its_terminal_runs(self):
+        # The version moves even though the space is there: a removal that read the doc before this
+        # record was saved fails its write and reads the save again.
+        self.lead_home()
+        self.start_lead(lead_caller())
+        original, seen = self.core.call, []
+
+        def recording(method, params):
+            if method in ("doc.set", "terminal.run"):
+                seen.append(method)
+            return original(method, params)
+
+        with patch.object(self.core, "call", side_effect=recording):
+            self.start_lead(lead_caller())
+        self.assertEqual(seen[:2], ["doc.set", "terminal.run"])
+
+    def test_restore_runs_when_the_doc_cannot_be_written(self):
+        self.lead_home()
+        lead = self.store.update(self.row["key"], parent=None, parent_key=None, space=LEAD_SPACE, caller=lead_caller())
+        original = self.core.call
+
+        def refusing(method, params):
+            if method == "doc.set":
+                raise hs.RpcError({"data": {"kind": "invalid"}, "message": "document refused"})
+            return original(method, params)
+
+        with patch.object(self.core, "call", side_effect=refusing), \
+                patch("sys.stderr", new_callable=io.StringIO) as notes:
+            info = hs.restore_terminal(self.store, self.core, lead)
+        self.assertEqual(info["labels"]["herdr.space"], LEAD_SPACE)
+        self.assertIn("document refused", notes.getvalue())
+
+    def test_a_saved_space_that_is_gone_and_not_flakelabs_falls_back_at_restore(self):
+        self.lead_home({"sessionId": LEAD, "name": "Lead title", "nameSource": "user", "updatedAt": 1})
+        original, order = self.core.call, []
+
+        def recording(method, params):
+            if method == "doc.set":
+                order.append(self.store.find(self.row["key"])["space"])
+            return original(method, params)
+
+        cases = (("sp-closed", lead_caller(), LEAD_SPACE), ("sp-closed", lead_caller(session=None), "flakelab-agents"),
+                 ("flakelab-lead-codex-aaaaaaaa", lead_caller(), LEAD_SPACE))
+        for saved, caller, expected in cases:
+            with self.subTest(saved=saved, caller=caller["session"]):
+                lead = self.store.update(self.row["key"], parent=None, parent_key=None, space=saved, caller=caller)
+                order.clear()
+                with patch.object(self.core, "call", side_effect=recording):
+                    info = hs.restore_terminal(self.store, self.core, lead)
+                self.assertEqual(info["labels"]["herdr.space"], expected)
+                self.assertEqual(self.store.find(self.row["key"])["space"], expected)
+                self.assertEqual(order[0], expected, "the record names the space before the doc has it")
+                self.assertNotIn(saved, self.spaces())
+        self.assertEqual(self.spaces()[LEAD_SPACE]["name"], "Lead title")
+
+    def closed_space_lead(self):
+        """This lead in Herdr, its saved space and its terminal's label naming a space since closed."""
+        self.lead_home()
+        self.store.update(self.row["key"], parent=None, parent_key=None, space="sp-closed", caller=lead_caller(),
+                          tool="claude")
+        self.core.info["labels"]["herdr.space"] = "sp-closed"
+        self.core.document = {"value": {"spaces": [{"id": "private", "name": "Private", "tabs": []}]}, "version": 4}
+
+    def open_views(self, refuse=None):
+        """--open; refuse names a method refused at its first call. The record's space at each doc write
+        and label, and whether the lead space is in the doc then."""
+        original, order, refused = self.core.call, [], []
+
+        def recording(method, params):
+            if method == refuse and not refused:
+                refused.append(method)
+                raise hs.RpcError({"data": {"kind": "invalid"}, "message": "refused"})
+            if method in ("doc.set", "terminal.label"):
+                in_doc = LEAD_SPACE in {item["id"] for item in (params.get("value") or self.core.document["value"])["spaces"]}
+                order.append((method, self.store.find(self.row["key"])["space"], in_doc))
+            return original(method, params)
+
+        with patch.object(hs, "reconcile", return_value=[]), patch.object(hs, "for_record", return_value=self.core), \
+                patch.object(herdr_claude, "observe", return_value={"state": "idle"}, create=True), \
+                patch.object(self.core, "call", side_effect=recording):
+            hs.snapshot(self.store, open_views=True)
+        return order
+
+    def test_a_saved_space_that_is_gone_and_not_flakelabs_falls_back_at_open(self):
+        self.closed_space_lead()
+        order = self.open_views()
+        self.assertEqual(self.store.find(self.row["key"])["space"], LEAD_SPACE)
+        self.assertNotIn("sp-closed", self.spaces())
+        self.assertEqual([tab["id"] for tab in self.spaces()[LEAD_SPACE]["tabs"]], ["lead-" + self.row["key"]])
+        # As create() places a lane: the record, then the space in the doc, then the live terminal's label.
+        self.assertEqual(self.core.info["labels"]["herdr.space"], LEAD_SPACE)
+        self.assertEqual(order[:2], [("doc.set", LEAD_SPACE, True), ("terminal.label", LEAD_SPACE, True)])
+        self.assertNotIn("terminal.label", [method for method, *_ in self.open_views()], "nothing left to move")
+
+    def test_an_interrupted_move_is_finished_at_the_next_open(self):
+        for refuse in ("terminal.label", "doc.set"):
+            with self.subTest(refused=refuse):
+                self.closed_space_lead()
+                self.open_views(refuse)
+                self.assertEqual(self.store.find(self.row["key"])["space"], LEAD_SPACE, "the record moved first")
+                self.assertEqual(self.core.info["labels"]["herdr.space"], "sp-closed")
+                order = self.open_views()
+                self.assertEqual(self.core.info["labels"]["herdr.space"], LEAD_SPACE)
+                self.assertEqual(order[:2], [("doc.set", LEAD_SPACE, True), ("terminal.label", LEAD_SPACE, True)])
+                self.assertNotIn("sp-closed", self.spaces())
+
+    def test_a_finished_terminal_is_not_relabelled_when_its_space_falls_back(self):
+        self.closed_space_lead()
+        self.core.info.update(state="finished", reason="exited", exit_code=0)
+        order = self.open_views()
+        self.assertNotIn("terminal.label", [method for method, *_ in order])
+        self.assertEqual(self.core.info["labels"]["herdr.space"], "sp-closed")
+
+    def test_reconcile_moves_and_relabels_a_reused_lane(self):
+        # At login a lane whose restore reply was lost is reused, not restored: it moves here.
+        self.closed_space_lead()
+        result = [{"key": self.row["key"], "session": SID, "state": "reused", "terminal": "t2"}]
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs.recovery, "reconcile", return_value=result):
+            hs.reconcile(self.store)
+        self.assertEqual(self.store.find(self.row["key"])["space"], LEAD_SPACE)
+        self.assertEqual(self.core.info["labels"]["herdr.space"], LEAD_SPACE)
+        self.assertEqual([tab["id"] for tab in self.spaces()[LEAD_SPACE]["tabs"]], ["lead-" + self.row["key"]])
+
+    def test_here_takes_no_space_choice_and_removes_nothing(self):
+        empty = "flakelab-lead-claude-aaaaaaaa"
+        self.core.document["value"]["spaces"].append({"id": empty, "name": "Old lead", "tabs": []})
+        self.core.info.update(parent=None, labels={"herdr.space": "private"})
+        args = SimpleNamespace(tool="claude", directory=str(self.base), prompt="", prompt_file=None,
+                               parent=None, name="here-lead", model=None, effort=None, trust=False)
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs, "parent_record", return_value=None), \
+                patch.object(hs.session_map, "caller", return_value=lead_caller("t2")), \
+                patch.object(hs, "supervised_launch", side_effect=lambda store, key, initial: store.find(key)):
+            row = hs.start(args, self.store, here=True)
+        self.assertNotIn("space", row)
+        labels = next(params["labels"] for method, params in self.core.calls if method == "terminal.label")
+        self.assertEqual(labels["herdr.space"], "flakelab-agents")
+        self.assertNotIn("terminal.run", [method for method, _ in self.core.calls])
+        self.assertEqual(self.spaces()[empty], {"id": empty, "name": "Old lead", "tabs": []})
+        self.assertEqual(self.spaces()["private"]["tabs"], [])
 
     def test_started_lead_is_reported_and_kept_when_its_tab_cannot_be_added(self):
         # terminal.run has started the lane and its launcher holds the brief: a caller told
