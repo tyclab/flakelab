@@ -111,7 +111,7 @@ rules and the measured behaviour the code does not show.
   the same agy is idle, out of copy mode, its box holds just `/exit` with the
   cursor after it, `> /exit` under it and `esc to cancel` below; otherwise
   the typed text is erased in that same agy while the cursor stands right
-  after it, and nothing is entered.
+  after it on a last row of one-cell characters, and nothing is entered.
 - Measured on agy 1.5.28: plugin hooks run with the plugin root as cwd and
   agy as parent; SessionStart fires at a conversation's first message, not at
   TUI start; `/compact` fires PreInvocation and Stop (`fullyIdle`), also
