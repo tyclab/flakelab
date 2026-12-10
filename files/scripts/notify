@@ -18,6 +18,7 @@ usage() {
   cat <<'USAGE'
 Usage: flakelab notify                       (a Claude Code Notification hook: JSON on stdin)
        flakelab notify --codex JSON          (Codex's notify hook: the JSON it appends)
+       flakelab notify --agy                 (agy's Stop hook: JSON on stdin; prints {"decision": "stop"})
        flakelab notify --title T --message M [--priority 1-5] [--tags a,b]
        flakelab notify --dry-run ...         print the request, send nothing
 
@@ -37,6 +38,7 @@ _need() { (( $# > 1 )) && [[ -n "$2" || "$1" != --message ]] || { print -ru2 -- 
 while (( $# > 0 )); do
   case $1 in
     --codex) _need "$@"; MODE=codex; CODEX_JSON="$2"; shift ;;
+    --agy) MODE=agy ;;
     --title) _need "$@"; TITLE="$2"; shift ;;
     --message) _need "$@"; MESSAGE="$2"; shift ;;
     --priority) _need "$@"; PRIORITY="$2"; shift ;;
@@ -91,6 +93,23 @@ case "$MODE" in
     [[ -n "$tid" ]] && MESSAGE+=$'\n'"codex resume ${tid}"
     PRIORITY="${PRIORITY:-3}"; TAGS="${TAGS:-robot}"
     ;;
+  agy)
+    # agy's Stop hook: its required decision, which lets the turn end. A turn that queued more work
+    # (fullyIdle false) is not done.
+    HOOK=true
+    doc="$(cat 2>/dev/null | jq -c . 2>/dev/null)" || doc='{}'
+    print -r -- '{"decision": "stop"}'
+    [[ "$(print -r -- "$doc" | jq -r '.fullyIdle == true' 2>/dev/null)" == true ]] || exit 0
+    cwd="$(print -r -- "$doc" | jq -r '.cwd // empty')"
+    kind="$(print -r -- "$doc" | jq -r '.terminationReason // "Stop"')"
+    error="$(print -r -- "$doc" | jq -r '.error // empty')"
+    sid="$(print -r -- "$doc" | jq -r '.conversationId // empty')"
+    TITLE="$(ascii "agy - ${${cwd:t}:-agy}")"
+    MESSAGE="${kind}${error:+: $(short "$error")}"
+    [[ -n "$cwd" ]] && MESSAGE+=$'\n'"in ${cwd}"
+    [[ -n "$sid" ]] && MESSAGE+=$'\n'"flakelab sessions --attach ${sid}"
+    PRIORITY="${PRIORITY:-3}"; TAGS="${TAGS:-robot}"
+    ;;
   auto)
     # Hooks pipe JSON in; on a terminal show usage instead of waiting on cat.
     [[ -t 0 ]] && { usage >&2; exit 2 }
@@ -128,70 +147,77 @@ case "$MODE" in
     ;;
 esac
 
-# A topic with no token is one anyone who guesses its name can read: a hook
-# tells it the tool and the event, never a path, a session id or what the
-# model said. The webhook's URL is its secret, so it gets them all.
-ntfy_title="$TITLE" ntfy_body="$MESSAGE"
-if $HOOK && [[ -z "$NTFY_TOKEN" ]]; then
-  ntfy_title="${TITLE%% - *}"
-  ntfy_body="${MESSAGE%%$'\n'*}"; ntfy_body="${ntfy_body%%: *}"
-fi
+# agy keeps a turn open until its Stop hooks end (measured, 1.5.28), so its push is sent detached.
+deliver() {
+  # A topic with no token is one anyone who guesses its name can read: a hook
+  # tells it the tool and the event, never a path, a session id or what the
+  # model said. The webhook's URL is its secret, so it gets them all.
+  ntfy_title="$TITLE" ntfy_body="$MESSAGE"
+  if $HOOK && [[ -z "$NTFY_TOKEN" ]]; then
+    ntfy_title="${TITLE%% - *}"
+    ntfy_body="${MESSAGE%%$'\n'*}"; ntfy_body="${ntfy_body%%: *}"
+  fi
 
+  if [[ -z "$NTFY_URL" && -z "$NOTIFY_WEBHOOK_URL" ]]; then
+    note "NTFY_URL and NOTIFY_WEBHOOK_URL are not set (the sops render or ~/.config/flakelab/secrets.env); nothing sent"
+    $HOOK && exit 0 || exit 2
+  fi
 
-if [[ -z "$NTFY_URL" && -z "$NOTIFY_WEBHOOK_URL" ]]; then
-  note "NTFY_URL and NOTIFY_WEBHOOK_URL are not set (the sops render or ~/.config/flakelab/secrets.env); nothing sent"
-  $HOOK && exit 0 || exit 2
-fi
+  # jq, so quotes, newlines and non-ASCII stay valid JSON; the message goes on stdin, not argv.
+  [[ -n "$NOTIFY_WEBHOOK_URL" ]] && json="$(print -rn -- "$MESSAGE" | jq -cRs --arg t "$TITLE" --arg p "$PRIORITY" --arg g "$TAGS" \
+    '{title: $t, message: ., priority: ($p | tonumber), tags: ($g | split(",") | map(select(. != "")))}')"
 
-# jq, so quotes, newlines and non-ASCII stay valid JSON; the message goes on stdin, not argv.
-[[ -n "$NOTIFY_WEBHOOK_URL" ]] && json="$(print -rn -- "$MESSAGE" | jq -cRs --arg t "$TITLE" --arg p "$PRIORITY" --arg g "$TAGS" \
-  '{title: $t, message: ., priority: ($p | tonumber), tags: ($g | split(",") | map(select(. != "")))}')"
+  # Both URLs are credentials (a webhook id, an open topic's name), so neither is ever printed.
+  if $DRY_RUN; then
+    if [[ -n "$NTFY_URL" ]]; then
+      print -r -- "POST <NTFY_URL>"
+      print -r -- "Title: ${ntfy_title}"
+      print -r -- "Priority: ${PRIORITY}"
+      [[ -n "$TAGS" ]] && print -r -- "Tags: ${TAGS}"
+      [[ -n "$NTFY_TOKEN" ]] && print -r -- "Authorization: Bearer ****"
+      print -r -- ""
+      print -r -- "$ntfy_body"
+    fi
+    if [[ -n "$NOTIFY_WEBHOOK_URL" ]]; then
+      [[ -n "$NTFY_URL" ]] && print -r -- ""
+      print -r -- "POST <NOTIFY_WEBHOOK_URL>"
+      print -r -- "Content-Type: application/json"
+      print -r -- ""
+      print -r -- "$json"
+    fi
+    exit 0
+  fi
 
-# Both URLs are credentials (a webhook id, an open topic's name), so neither is ever printed.
-if $DRY_RUN; then
+  # post VAR [curl args] < body. The URL reaches curl as a config file (=() makes
+  # it 0600), never on a command line, where /proc shows it to every user.
+  typeset -a failed=()
+  post() {
+    local code
+    code="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -K =(print -r -- "url = \"${(P)1}\"") -X POST "${@:2}" --data-binary @- 2>/dev/null)" || code=000
+    [[ "$code" == 2* ]] || failed+=("post to <$1> failed (HTTP ${code})")
+  }
+
   if [[ -n "$NTFY_URL" ]]; then
-    print -r -- "POST <NTFY_URL>"
-    print -r -- "Title: ${ntfy_title}"
-    print -r -- "Priority: ${PRIORITY}"
-    [[ -n "$TAGS" ]] && print -r -- "Tags: ${TAGS}"
-    [[ -n "$NTFY_TOKEN" ]] && print -r -- "Authorization: Bearer ****"
-    print -r -- ""
-    print -r -- "$ntfy_body"
+    # Every header goes to curl in a private file (mktemp makes it 0600): the
+    # token never sits on a command line either.
+    HDRF="$(mktemp)" || { note "cannot make a temp file"; $HOOK && exit 0 || exit 1 }
+    {
+      print -r -- "Title: ${ntfy_title}"
+      print -r -- "Priority: ${PRIORITY}"
+      [[ -n "$TAGS" ]] && print -r -- "Tags: ${TAGS}"
+      [[ -n "$NTFY_TOKEN" ]] && print -r -- "Authorization: Bearer ${NTFY_TOKEN}"
+    } > "$HDRF"
+    print -rn -- "$ntfy_body" | post NTFY_URL -H @"$HDRF"
+    rm -f -- "$HDRF"
   fi
-  if [[ -n "$NOTIFY_WEBHOOK_URL" ]]; then
-    [[ -n "$NTFY_URL" ]] && print -r -- ""
-    print -r -- "POST <NOTIFY_WEBHOOK_URL>"
-    print -r -- "Content-Type: application/json"
-    print -r -- ""
-    print -r -- "$json"
-  fi
+  [[ -n "$NOTIFY_WEBHOOK_URL" ]] && print -r -- "$json" | post NOTIFY_WEBHOOK_URL -H 'Content-Type: application/json'
+
+  (( ${#failed} == 0 )) && exit 0
+  note "${(j:; :)failed}"
+  $HOOK && exit 0 || exit 1
+}
+if [[ "$MODE" == agy ]] && ! $DRY_RUN; then
+  deliver </dev/null >/dev/null 2>&1 &!
   exit 0
 fi
-
-# post VAR [curl args] < body. The URL reaches curl as a config file (=() makes
-# it 0600), never on a command line, where /proc shows it to every user.
-typeset -a failed=()
-post() {
-  local code
-  code="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -K =(print -r -- "url = \"${(P)1}\"") -X POST "${@:2}" --data-binary @- 2>/dev/null)" || code=000
-  [[ "$code" == 2* ]] || failed+=("post to <$1> failed (HTTP ${code})")
-}
-
-if [[ -n "$NTFY_URL" ]]; then
-  # Every header goes to curl in a private file (mktemp makes it 0600): the
-  # token never sits on a command line either.
-  HDRF="$(mktemp)" || { note "cannot make a temp file"; $HOOK && exit 0 || exit 1 }
-  {
-    print -r -- "Title: ${ntfy_title}"
-    print -r -- "Priority: ${PRIORITY}"
-    [[ -n "$TAGS" ]] && print -r -- "Tags: ${TAGS}"
-    [[ -n "$NTFY_TOKEN" ]] && print -r -- "Authorization: Bearer ${NTFY_TOKEN}"
-  } > "$HDRF"
-  print -rn -- "$ntfy_body" | post NTFY_URL -H @"$HDRF"
-  rm -f -- "$HDRF"
-fi
-[[ -n "$NOTIFY_WEBHOOK_URL" ]] && print -r -- "$json" | post NOTIFY_WEBHOOK_URL -H 'Content-Type: application/json'
-
-(( ${#failed} == 0 )) && exit 0
-note "${(j:; :)failed}"
-$HOOK && exit 0 || exit 1
+deliver

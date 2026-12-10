@@ -74,6 +74,16 @@ class Caller(unittest.TestCase):
         found = sm.caller({"ANTIGRAVITY_CONVERSATION_ID": AGY}, 61, self.procs(), self.home)
         self.assertEqual((found["tool"], found["session"], found["pid"]), ("agy", AGY, 60))
 
+    def test_a_running_agy_is_named_by_its_presence_lock_not_its_crash_log(self):
+        # agy 1.5.28 holds presence/<id>.lock open, its database only at times, and a crash log
+        # named by another uuid; a resumed one has --conversation=<id> in its argv.
+        cli = "/home/u/.gemini/antigravity-cli"
+        self.proc.add(60, "agy", 1, exe="/home/u/.local/bin/agy", argv=["agy", f"--conversation={AGY}"],
+                      fds=[f"{cli}/presence/{AGY}.lock", f"{cli}/crashes/crash_60_{LEAD}.log"])
+        self.proc.add(61, "agy", 1, exe="/home/u/.local/bin/agy", argv=["agy", "mcp", "list"])
+        found = sm.agent_processes(self.procs(), self.home)
+        self.assertEqual([(item["pid"], item["session"]) for item in found], [(60, AGY)])
+
     def test_without_an_agent_ancestor_only_one_unambiguous_variable_counts(self):
         self.proc.add(30, "python3", 1)
         self.assertIsNone(sm.caller({}, 30, self.procs(), self.home))

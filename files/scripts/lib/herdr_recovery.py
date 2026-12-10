@@ -109,6 +109,9 @@ def _displaced_ready(store, core, row):
     if info and owner.get("tool") == "claude":
         import herdr_claude
         matches = herdr_claude.current(info).get("session") == sid
+    elif info and owner.get("tool") == "agy":
+        import agy_lane
+        matches = agy_lane.observe(info.get("pid")).get("session") == sid
     if (not info or info.get("state") != "live" or owner.get("current_session")
             or info.get("labels", {}).get("flakelab.session") != sid or not matches):
         raise Refusal("The original lead still runs another conversation or has not confirmed its native identity")

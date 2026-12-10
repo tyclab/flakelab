@@ -1,6 +1,6 @@
 # Remote sessions
 
-How to keep an agent session (Claude Code, Codex) running on this box and reach
+How to keep an agent session (Claude Code, Codex, agy) running on this box and reach
 it from another window, another machine or a phone.
 
 | Need                              | Answer                                                                                                               |
@@ -74,7 +74,11 @@ and the watch. The first answer wins. How it is asked depends on the client:
 
 `flakelab notify` sends a plain push to an ntfy topic (`NTFY_URL`, `NTFY_TOKEN`)
 or a JSON webhook when a session waits; `--dry-run` shows the request. A hook
-run never fails its caller.
+run never fails its caller. With `flakelab.notify.enable`, Claude Code's
+Notification hook calls it; agy's Stop hook does too once a turn has fully
+ended, where the flakelab agy plugin is installed (`agy.instructions`,
+`questions.enable` or `agy.enable`); Codex calls it from the `notify` hook you set in its
+`config.toml`.
 
 ## The browser dashboard
 
