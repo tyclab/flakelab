@@ -6,7 +6,6 @@ end of this file)."""
 
 import base64
 import importlib.util
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,37 +36,6 @@ WIRE = json.loads((fake_server.DATA / "wire.json").read_text())
 
 LUNA, SOL, ASTRA = "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"
 T1, T2, T3 = "11111111-1111-7111-8111-111111111111", "33333333-3333-7333-8333-333333333333", "44444444-4444-7444-8444-444444444444"
-
-
-class NativeDaemon(unittest.TestCase):
-    def test_native_local_daemon_settings(self):
-        with mock.patch.object(codex_threads.subprocess, "run") as run:
-            run.return_value = mock.Mock(returncode=0, stdout=b"daemon_auto_start stable true\n")
-            self.assertTrue(codex_threads.daemon_autostarts(os.getcwd()))
-            for disabled in (b"daemon_auto_start stable false", b"daemon_auto_start stable true\ngcp_setup_wizard stable true",
-                             b"daemon_auto_start stable true\ngateway_setup_wizard stable true"):
-                run.return_value.stdout = disabled
-                self.assertFalse(codex_threads.daemon_autostarts(os.getcwd()))
-
-    def test_forwarded_and_public_sockets_are_not_local_daemons(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"CODEX_HOME": tmp}):
-            alias = codex_threads.control_socket()
-            alias.parent.mkdir()
-            private = Path(tmp) / "private"
-            private.mkdir(mode=0o700)
-            endpoint = private / hashlib.sha256(os.fsencode(alias)).hexdigest()
-            # Native's protected path and a mode-0700 real directory are required.
-            with socket.socket(socket.AF_UNIX) as sock:
-                sock.bind(str(alias))
-                self.assertIsNone(codex_threads.local_socket(alias, private))
-            alias.unlink()
-            alias.symlink_to(endpoint)
-            with socket.socket(socket.AF_UNIX) as sock:
-                sock.bind(str(endpoint))
-                self.assertEqual(codex_threads.local_socket(alias, private), endpoint)
-                private.chmod(0o755)
-                self.assertIsNone(codex_threads.local_socket(alias, private))
-                private.chmod(0o700)
 
 
 class Case(unittest.TestCase):

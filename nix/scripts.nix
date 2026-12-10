@@ -201,7 +201,7 @@ rec {
       ]
     }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}${
       lib.optionalString (cfg.sessionsBackend == "herdr") ":${pkgs.herdr-core}/bin"
-    }${lib.optionalString cfg.installCodex ":$HOME/.local/share/flakelab/codex/bin"}:$HOME/.local/bin:$PATH
+    }:$HOME/.local/bin:$PATH
     exec ${zsh} ${s}/claude-sessions "$@"
   '';
 
