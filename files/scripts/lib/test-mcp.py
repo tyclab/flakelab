@@ -253,6 +253,13 @@ class NativeMcpTest(unittest.TestCase):
         plugin.parent.mkdir()
         plugin.write_text(json.dumps({'mcpServers': {'questions': {'command': str(self.flakelab), 'args': []}}}))
         self.assertEqual(statuses()['flakelab_questions'], 'configured')
+        # `agy mcp disable flakelab_questions` (agy 1.5.28) writes this to agy's own file, the plugin's being read-only.
+        mine = json.loads(Path(files['agy']).read_text())
+        Path(files['agy']).write_text(json.dumps({'mcpServers': dict(mine['mcpServers'], flakelab_questions={'disabled': True})}))
+        self.assertEqual(statuses()['flakelab_questions'], 'agy-server-disabled')
+        Path(files['agy']).write_text(json.dumps({'mcpServers': dict(mine['mcpServers'], flakelab_questions={'disabled': False})}))
+        self.assertEqual(statuses()['flakelab_questions'], 'configured')
+        Path(files['agy']).write_text(json.dumps(mine))
         plugin.write_text(json.dumps({'mcpServers': {'questions': {'command': '/nonexistent/flakelab-questions'}}}))
         self.assertEqual(statuses()['flakelab_questions'], 'agy-command-missing')
         plugin.write_text(json.dumps({'mcpServers': {'other': {'command': str(self.flakelab)}}}))

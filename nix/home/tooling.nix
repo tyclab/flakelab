@@ -130,10 +130,12 @@ in
 
   # agy updates itself in the background, as its installer says, so only a missing
   # binary is installed. The installer takes no flag but --dir and ends with a bare
-  # `agy install`, which configures the shell profile (known-issues.md).
+  # `agy install`, which configures the shell profile (known-issues.md). Both steps
+  # are time-limited inside the unit's 5 min, so a stall is deferred, not killed.
   home.activation.installAgyCli = lib.hm.dag.entryAfter [ "writeBoundary" "flakelabWarnReset" ] (
     lib.optionalString cfg.agy.enable ''
-      if [ ! -x "$HOME/.local/bin/agy" ]; then
+      _agyBin="$HOME/.local/bin/agy"
+      if [ ! -x "$_agyBin" ]; then
         # ~/.local/bin on PATH, as a login shell has it, for that `agy install`.
         export PATH="${
           lib.makeBinPath [
@@ -149,15 +151,28 @@ in
         export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
         _agyUrl=https://antigravity.google/cli/install.sh
         _agyThen=". Retry: flakelab update, or curl -fsSL $_agyUrl | bash"
+        _agyHad=
+        if [ -e "$_agyBin" ] || [ -L "$_agyBin" ]; then _agyHad=1; fi
         # Fetched to a file, not piped: a cut-off fetch never reaches bash, and curl's
         # own error (a 404, no DNS) goes into the deferral.
-        _agySh="$(mktemp)"
-        if ! _agyErr="$($DRY_RUN_CMD curl -fsSL -o "$_agySh" "$_agyUrl" 2>&1)"; then
+        if ! _agySh="$(mktemp 2>/dev/null)"; then
+          _agySh=
+          ${flakelabDefer} "agy not installed: no work file for its installer$_agyThen"
+        elif ! _agyErr="$($DRY_RUN_CMD curl -fsSL --proto =https --proto-redir =https \
+            --connect-timeout 20 --max-time 60 -o "$_agySh" "$_agyUrl" 2>&1)"; then
           ${flakelabDefer} "agy not installed: ''${_agyErr:-its installer could not be fetched}$_agyThen"
-        elif ! $DRY_RUN_CMD bash "$_agySh"; then
-          ${flakelabDefer} "agy not installed: its installer failed$_agyThen"
+        elif ! $DRY_RUN_CMD timeout -k 10 180 bash "$_agySh"; then
+          # Stopped inside its copy, it leaves a cut binary that is already executable.
+          [ -n "$_agyHad" ] || $DRY_RUN_CMD rm -f "$_agyBin" || true
+          ${flakelabDefer} "agy not installed: its installer failed or ran past 3 minutes$_agyThen"
+        elif [ -z "$DRY_RUN_CMD" ] && [ ! -x "$_agyBin" ]; then
+          if [ -n "$_agyHad" ]; then
+            ${flakelabDefer} "agy not installed: ~/.local/bin/agy is there but not executable, and agy's installer leaves it alone. Remove it, then: flakelab update"
+          else
+            ${flakelabDefer} "agy not installed: its installer left no executable ~/.local/bin/agy$_agyThen"
+          fi
         fi
-        rm -f "$_agySh"
+        [ -z "$_agySh" ] || rm -f "$_agySh" || true
       fi
     ''
   );

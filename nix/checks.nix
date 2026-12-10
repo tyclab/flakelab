@@ -2034,6 +2034,12 @@ in
       nothingDeferred
       noWarn
 
+      echo "agy: the installer is fetched over https only, redirects included, time-limited"
+      tr '\n' ' ' < "$HOME/curl-args" > "$HOME/curl-line"
+      grep -q -- '--proto =https --proto-redir =https' "$HOME/curl-line"
+      grep -q -- '--connect-timeout [0-9]' "$HOME/curl-line"
+      grep -q -- '--max-time [0-9]' "$HOME/curl-line"
+
       echo "agy: installed, it is left to update itself"
       rm "$HOME/curl-args"
       fetches 'touch "$HOME/installer-ran"'
@@ -2042,6 +2048,52 @@ in
       test ! -e "$HOME/curl-args"
       test ! -e "$HOME/installer-ran"
       nothingDeferred
+
+      echo "agy: an installer that exits 0 and installs nothing is deferred"
+      fresh agy-noop
+      fetches 'echo "Notice: nothing to do"'
+      activate ${agyEntry}
+      offline
+      test ! -e "$HOME/.local/bin/agy"
+      deferred "agy not installed: its installer left no executable"
+      noWarn
+
+      # The real installer exits 0 at once when any file is at its path.
+      echo "agy: a file there that is not executable counts as missing, and is left for the operator"
+      fresh agy-stub
+      printf 'cut short' > "$HOME/.local/bin/agy"
+      fetches '[ -f "$HOME/.local/bin/agy" ] && exit 0' 'exit 3'
+      activate ${agyEntry}
+      offline
+      test "$(cat "$HOME/.local/bin/agy")" = "cut short"
+      deferred "agy not installed: ~/.local/bin/agy is there but not executable"
+      noWarn
+
+      echo "agy: an installer stopped by its time limit is deferred, and the binary it cut is removed"
+      fresh agy-stalled
+      fetches 'exit 0'
+      timeout() {
+        printf '%s\n' "$@" > "$HOME/timeout-args"
+        printf 'cut' > "$HOME/.local/bin/agy" && chmod +x "$HOME/.local/bin/agy"
+        return 124
+      }
+      export -f timeout
+      activate ${agyEntry}
+      unset -f timeout
+      offline
+      test ! -e "$HOME/.local/bin/agy"
+      grep -qx bash "$HOME/timeout-args"
+      deferred "agy not installed: its installer failed or ran past"
+      noWarn
+
+      echo "agy: no work file for the installer is deferred, not an aborted activation"
+      fresh agy-no-tmp
+      mktemp() { return 1; }
+      export -f mktemp
+      activate ${agyEntry}
+      unset -f mktemp
+      deferred "agy not installed: no work file"
+      noWarn
 
       touch $out
     '';

@@ -161,9 +161,10 @@ rules and the measured behaviour the code does not show.
 
 - Only the `flakelab-codex-cleanup` timer runs it. It deletes a local rollout
   only when its last entry is older than the window and the state root's copy
-  is complete: at least as many lines and the same timestamp on the last
-  timestamped line. Never compare bytes: the secret scan's redaction makes a
-  complete copy shorter.
+  is complete: the same timestamp on the last timestamped line, and after it
+  each line the rollout's own or its redaction (whole JSON holding
+  `[REDACTED:`); a count alone passes a copy cut inside an unstamped last line.
+  Never compare bytes: the secret scan's redaction makes a complete copy shorter.
 - The local copy has to go: while a box keeps a rollout, the push leg puts it
   back into a state root that pruned it.
 - The backup wrapper exports the same `CODEX_CLEANUP_PERIOD_DAYS`. Keep the two
@@ -172,7 +173,9 @@ rules and the measured behaviour the code does not show.
 ## agy cleanup
 
 - Only the `flakelab-agy-cleanup` timer runs it, with the Codex cleanup's
-  completeness rule (`transcript_copy_complete`) on `created_at`.
+  completeness rule (`transcript_copy_complete`) on `created_at`. A link on
+  the transcript's path or in place of the database keeps the conversation:
+  never prove its age or copy by a file a link points at.
 - Delete a conversation's database only through agy's own
   `agy conversations clean --yes <uuid>`, options before the id, then its
   `brain/<uuid>/`, which agy leaves. agy exits 0 when it skips a conversation

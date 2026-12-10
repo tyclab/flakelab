@@ -172,6 +172,18 @@ absent  "the local rollout is deleted"    "${R}"
 check   "the counts"                      "${OUT}" "codex-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
 check   "nothing on stderr"               "${ERR}" ""
 
+print -r -- "a copy cut inside a local last line without a top-level timestamp stays"
+fresh
+R="${CX}/sessions/2026/09/01/rollout-2026-09-01T10-00-00-def2.jsonl"
+rollout "${R}" "${OLD}"
+print -r -- "{\"type\":\"event_msg\",\"payload\":{\"timestamp\":\"${OLD}\"}}" >> "${R}"
+mkdir -p "${ST}/2026/09/01"
+{ head -n 3 -- "${R}"; print -rn -- '{"type":"ev' } > "${ST}/2026/09/01/${R:t}"
+run
+check   "the run exits 0"                 "${RC}" "0"
+present "the local rollout stays"         "${R}"
+check   "the counts"                      "${OUT}" "codex-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+
 print -r -- "a copy whose line at the local last stamped one carries another timestamp stays"
 fresh
 R="${CX}/sessions/2026/09/01/rollout-2026-09-01T10-00-00-def1.jsonl"
