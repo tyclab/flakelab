@@ -59,6 +59,13 @@ also initializes each of those endpoints and lists its tools without calling
 any; it refuses redirects, so a bearer token cannot be forwarded to another
 endpoint.
 
+For a client without native `headersHelper` / `http_headers_helper` support
+(such as `agy`), `flakelab mcp connect <name>` also launches any enabled
+`http_headers_helper` server in `codexSettings.mcp_servers` locally over stdio
+through the pinned `mcp-remote` (`--transport http-only --no-oauth --header-command`),
+re-running the helper on HTTP 401 without copying the bearer token into that
+client's config file.
+
 ## Headless browser
 
 `mcpBrowsers.headless = true` registers `playwright-headless` in Claude and

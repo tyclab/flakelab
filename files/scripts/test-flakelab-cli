@@ -4,7 +4,7 @@ set -uo pipefail
 
 # The terminal cases need prompts, and this suite may itself run in an agent's
 # shell, where lib/prompt.zsh's prompt_tty says no to any terminal.
-unset CLAUDECODE CODEX_THREAD_ID
+unset CLAUDECODE CODEX_THREAD_ID ANTIGRAVITY_CONVERSATION_ID
 
 # Offline suite for the flakelab router: the real script against a throwaway dispatch
 # dir of stub wrappers, so no case depends on nix/cli.nix having built anything.
@@ -176,7 +176,7 @@ excludes "a target's gated verbs are not offered" "${OUT}" " provision"
 at_tty "" "${WSLENV[@]}" FLAKELAB_NO_PROMPT=1 zsh "${ROUTER}"
 contains "FLAKELAB_NO_PROMPT=1 gets the list at a terminal" "${OUT}" "Commands:"
 excludes "and no menu" "${OUT}" "ran:flakelab-menu"
-for marker in CLAUDECODE=1 CODEX_THREAD_ID=019a; do
+for marker in CLAUDECODE=1 CODEX_THREAD_ID=019a ANTIGRAVITY_CONVERSATION_ID=11111111-1111-4111-8111-111111111111; do
   at_tty "" "${WSLENV[@]}" "${marker}" zsh "${ROUTER}"
   contains "an agent's shell on a pty (${marker%%=*}) gets the list" "${OUT}" "Commands:"
   excludes "and no menu" "${OUT}" "ran:flakelab-menu"
@@ -318,6 +318,8 @@ at_tty '' env CLAUDECODE=1 zsh -c "source ${(q)PLIB}; prompt_tty && print yes ||
 contains "or it is Claude Code's shell" "${OUT}" "no"
 at_tty '' env CODEX_THREAD_ID=019a zsh -c "source ${(q)PLIB}; prompt_tty && print yes || print no"
 contains "or Codex's" "${OUT}" "no"
+at_tty '' env ANTIGRAVITY_CONVERSATION_ID=11111111-1111-4111-8111-111111111111 zsh -c "source ${(q)PLIB}; prompt_tty && print yes || print no"
+contains "or agy's" "${OUT}" "no"
 
 print -r -- ""
 print -r -- "a shell from before TycSnap's removal: its hook's calls are quiet, its codex alias runs Codex"

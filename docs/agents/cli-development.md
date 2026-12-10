@@ -21,7 +21,8 @@ rules and the measured behaviour the code does not show.
   (`(N.)`, `<->`), arrays are 1-based, `read -A` fills an array, and
   `$path`/`$fpath` are live arrays.
 - Only a person at a terminal is asked instead of refused (`lib/prompt.zsh`).
-  In an agent's shell (`CLAUDECODE`, `CODEX_THREAD_ID`), without a terminal or
+  In an agent's shell (`CLAUDECODE`, `CODEX_THREAD_ID`,
+  `ANTIGRAVITY_CONVERSATION_ID`), without a terminal or
   with `FLAKELAB_NO_PROMPT=1` nothing prompts, so an agent always passes the
   flags. Every `[y/N]` goes through `prompt_confirm`/`prompt_keys`, never a
   bare `read`.

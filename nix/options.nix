@@ -496,10 +496,16 @@ in
       description = "Connect Claude Code's Remote Control at the start of every interactive session (settings.remoteControlAtStartup = true), so each one is steerable from claude.ai/code and the Claude app, and remove the four env vars (DISABLE_TELEMETRY, DO_NOT_TRACK, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, DISABLE_GROWTHBOOK) that would defeat the feature-flag evaluation Remote Control depends on. Off by default: the session transcript is stored on Anthropic's servers while a session is connected, which an adopter must choose. Independent of claudeAgentDefaults: neither implies the other. Needs a full claude.ai login on the box and, on Team and Enterprise, the admin toggle.";
     };
 
+    agy.instructions = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Include flakelab's shared instructions (files/config/agent-instructions.md, the target file and claudeMdExtra, without Claude-only permission tiers) in the Antigravity CLI plugin's always-on rule file ~/.gemini/config/plugins/flakelab/rules/AGENTS.md, beside the question-tool rule when questions.enable is also on.";
+    };
+
     questions.enable = mkOption {
       type = types.bool;
       default = false;
-      description = "Register the shared ask_question MCP tool in Claude, Codex and the Antigravity CLI (agy; as the plugin `flakelab` in ~/.gemini/config/plugins/flakelab, leaving agy's own ~/.gemini/config/mcp_config.json alone). In Claude Code it also adds a PermissionRequest hook on the native AskUserQuestion dialog, which sends that dialog's questions to the same inbox and answers it once the phone answered them all; the agy plugin carries a rule that names the tool to use. Questions and replies are retained by the flakelab_questions Home Assistant integration. Reads NOTIFY_WEBHOOK_URL at runtime from the secret render; the question endpoint adds -questions. Requires the HA integration; tool approvals and other native dialogs are not intercepted.";
+      description = "Register the shared ask_question MCP tool in Claude, Codex and the Antigravity CLI (agy; as the plugin `flakelab` in ~/.gemini/config/plugins/flakelab, shared with agy.instructions and leaving agy's own ~/.gemini/config/mcp_config.json alone, with ask_question eagerly registered as mcp_flakelab_questions_ask_question). In Claude Code it also adds a PermissionRequest hook on the native AskUserQuestion dialog, which sends that dialog's questions to the same inbox and answers it once the phone answered them all; the agy plugin carries a rule that names the tool to use. Questions and replies are retained by the flakelab_questions Home Assistant integration. Reads NOTIFY_WEBHOOK_URL at runtime from the secret render; the question endpoint adds -questions. Requires the HA integration; tool approvals and other native dialogs are not intercepted.";
     };
 
     # Legacy notification hooks (remote-sessions.md).
@@ -572,7 +578,7 @@ in
     claudeMdExtra = mkOption {
       type = types.lines;
       default = "";
-      description = "Extra markdown appended INSIDE the managed blocks of ~/.claude/rules/AGENTS.md and, with installCodex, ~/.codex/AGENTS.md ($CODEX_HOME/AGENTS.md when the activation environment sets CODEX_HOME), after the neutral text this repo ships (files/config/agent-instructions.md), so Claude Code and Codex work from the same rules. Where personal workflow rules go — which forge CLI to use for which remote, agent and skill preferences, post-merge housekeeping. The shipped half stays limited to facts about the distro itself, so an adopter is not handed someone else's workflow.";
+      description = "Extra markdown appended INSIDE the managed blocks of ~/.claude/rules/AGENTS.md, with installCodex ~/.codex/AGENTS.md ($CODEX_HOME/AGENTS.md when the activation environment sets CODEX_HOME), and with agy.instructions ~/.gemini/config/plugins/flakelab/rules/AGENTS.md, after the neutral text this repo ships (files/config/agent-instructions.md), so the clients work from the same rules. Where personal workflow rules go — which forge CLI to use for which remote, agent and skill preferences, post-merge housekeeping. The shipped half stays limited to facts about the distro itself, so an adopter is not handed someone else's workflow.";
     };
 
     whatsappMcpDir = mkOption {

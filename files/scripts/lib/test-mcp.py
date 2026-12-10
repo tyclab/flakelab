@@ -342,6 +342,57 @@ class SharedMcpTest(unittest.TestCase):
         self.assertEqual(json.loads(source.read_text()), data)
         self.assertFalse(mcp.auth_dir("personal").exists())
 
+    def test_connect_runs_pinned_mcp_remote_for_helper_native_server(self):
+        helper = 'printf \'{"Authorization":"Bearer fixture"}\''
+        self.cfg["gateway"] = "operator@devbox"
+        self.cfg["nativeServers"] = {
+            "hub": {"url": "https://hub.example.test/mcp", "helper": helper, "tokenEnv": None}
+        }
+        with patch.dict(os.environ, {"DEBUG": "1"}), patch.object(mcp.os, "execvpe") as execvpe:
+            mcp.connect(self.cfg, "hub")
+        execvpe.assert_called_once()
+        exe, command, env = execvpe.call_args.args
+        self.assertEqual(exe, "npx")
+        self.assertEqual(command, [
+            "npx", "--yes", "--package=mcp-remote@0.14.3", "mcp-remote",
+            "https://hub.example.test/mcp", "--transport", "http-only", "--no-oauth",
+            "--header-command", helper,
+        ])
+        self.assertEqual(env["BROWSER"], "false")
+        self.assertNotIn("DEBUG", env)
+
+    def test_connect_rejects_token_env_and_unsafe_helper_native_servers(self):
+        self.cfg["nativeServers"] = {
+            "envonly": {"url": "https://hub.example.test/mcp", "helper": None, "tokenEnv": "KEY"},
+            "bad": {"url": "http://hub.example.test/mcp", "helper": "echo '{}'"},
+        }
+        with patch.object(mcp.os, "execvpe") as execvpe:
+            with self.assertRaises(mcp.Refusal):
+                mcp.connect(self.cfg, "envonly")
+            for url in ("http://hub.example.test/mcp", "https://u:p@hub.example.test/mcp",
+                        "https://hub.example.test/mcp?x=1", "https://hub.example.test/mcp#f",
+                        "https://hub.example.test:0/mcp", "https://hub.example.test:bad/mcp"):
+                self.cfg["nativeServers"]["bad"]["url"] = url
+                with self.assertRaises(ValueError):
+                    mcp.connect(self.cfg, "bad")
+        execvpe.assert_not_called()
+
+    def test_non_connect_actions_still_refuse_helper_native_server(self):
+        cfg_file = self.root / "mcp.json"
+        self.cfg["nativeServers"] = {
+            "hub": {"url": "https://hub.example.test/mcp", "helper": "echo '{}'"}
+        }
+        cfg_file.write_text(json.dumps(self.cfg))
+        with patch.dict(os.environ, {"FLAKELAB_MCP_CONFIG": str(cfg_file)}):
+            for argv in (["flakelab mcp", "login", "hub"], ["flakelab mcp", "_login", "hub"]):
+                with patch.object(sys, "argv", argv):
+                    with self.assertRaises(mcp.Refusal):
+                        mcp.main()
+            with patch.object(sys, "argv", ["flakelab mcp", "connect", "hub"]), \
+                 patch.object(mcp.os, "execvpe") as execvpe:
+                mcp.main()
+            execvpe.assert_called_once()
+
 
 class McpProcess:
     """One stdio MCP server, spoken to with newline-delimited JSON-RPC."""

@@ -55,7 +55,8 @@ and the watch. The first answer wins. How it is asked depends on the client:
   terminal takes the pushes down. A phone answer to only some of them does not
   count. `flakelab notify` sends no second push for such a dialog.
 - **Codex and agy** ask with the `ask_question` tool of the `flakelab-questions`
-  server (agy: the plugin `flakelab`, with a rule that names the tool). Codex
+  server (agy: the plugin `flakelab`, with `ask_question` marked eager so it
+  registers as `mcp_flakelab_questions_ask_question` and a rule that names it). Codex
   shows it as a terminal dialog as well; agy shows none (`known-issues.md`).
   Claude Code has the tool too, for a session without a terminal dialog
   (`claude -p`); its dialog there shows three lines of a question.

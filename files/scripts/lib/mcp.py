@@ -103,14 +103,44 @@ def status(cfg):
     return 0
 
 
+def is_helper_server(cfg, name):
+    server = (cfg.get("nativeServers") or {}).get(name)
+    return isinstance(server, dict) and isinstance(server.get("helper"), str) and bool(server["helper"].strip())
+
+
+def helper_adapter(cfg, name):
+    """Run the pinned mcp-remote locally in HTTP-only mode using the server's headers helper."""
+    server = (cfg.get("nativeServers") or {}).get(name)
+    if not isinstance(server, dict) or not isinstance(server.get("helper"), str) or not server["helper"].strip():
+        raise Refusal(f"{name}: no headers helper configured.")
+    url = urlsplit(server.get("url", ""))
+    if (url.scheme != "https" or not url.hostname or url.username or url.password
+            or url.query or url.fragment or url.port == 0):
+        raise ValueError(f"{name}: expected an HTTPS endpoint without credentials, query or fragment.")
+    command = ["npx", "--yes", f"--package=mcp-remote@{cfg['remoteVersion']}",
+               "mcp-remote", server["url"], "--transport", "http-only", "--no-oauth",
+               "--header-command", server["helper"]]
+    env = os.environ.copy()
+    env["BROWSER"] = "false"
+    env.pop("DEBUG", None)
+    return command, env
+
+
 def connect(cfg, name):
-    if cfg.get("gateway"):
-        command = ssh_command(cfg, ["connect", name])
-        os.execvp(command[0], command)
-    if not usable(cfg, name):
-        raise Refusal(f"{name}: login required. Run 'flakelab mcp login {name}' on your desktop.")
-    command, env = adapter(cfg, name)
-    os.execvpe(command[0], command, env)
+    if name in cfg["servers"]:
+        if cfg.get("gateway"):
+            command = ssh_command(cfg, ["connect", name])
+            os.execvp(command[0], command)
+        if not usable(cfg, name):
+            raise Refusal(f"{name}: login required. Run 'flakelab mcp login {name}' on your desktop.")
+        command, env = adapter(cfg, name)
+        os.execvpe(command[0], command, env)
+        return
+    if is_helper_server(cfg, name):
+        command, env = helper_adapter(cfg, name)
+        os.execvpe(command[0], command, env)
+        return
+    raise Refusal("Unknown MCP account.")
 
 
 def authorization_url(line, port):
@@ -294,7 +324,8 @@ def main():
     if args.action == "doctor":
         return mcp_native.doctor(cfg, live=args.live)
     named = [args.name] if getattr(args, "name", None) is not None else getattr(args, "names", [])
-    if any(name not in cfg["servers"] for name in named):
+    allowed = (lambda name: name in cfg["servers"] or is_helper_server(cfg, name)) if args.action == "connect" else (lambda name: name in cfg["servers"])
+    if any(not allowed(name) for name in named):
         raise Refusal("Unknown MCP account.")
     if args.action == "status":
         return status(cfg)
