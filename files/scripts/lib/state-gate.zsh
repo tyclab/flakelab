@@ -595,10 +595,12 @@ gate_encoded_carriers() {
 # the whole file. <held-file> empty records nothing (dry run). <only-fp> redacts
 # that one finding and ignores decisions — the review's `delete`, which
 # re-scans rather than keeping the secret around. <live-path> is what the held
-# entry names: <src> is a staging copy that is gone by the review.
+# entry names: <src> is a staging copy that is gone by the review. <name>, its
+# file name by default, is what the entry calls it (agy's are all alike).
 gate_redact_transcript() {
   local src="$1" findings="$2" out="$3" held_file="${4:-}" only_fp="${5:-}"
   local live_src="${6:-${src}}"
+  local live_name="${7:-${live_src:t}}"
   GATE_REDACT_HELD=0
 
   local spec
@@ -693,13 +695,13 @@ gate_redact_transcript() {
         || { [[ "${decision}" == keep ]] && ${REVISIT_KEEPS} }; then
         red="$(gate_mask "${match}" "${secrets[@]}")"
         (( ${#red} > 200 )) && red="${red[1,200]}…"
-        id="$(gate_id transcript "${fp}" "${live_src:t}")"
+        id="$(gate_id transcript "${fp}" "${live_name}")"
         ptext="$(sed -n "${start},${end}p;${end}q" "${src}")" || ptext=""
         pv="$(gate_preview "${ptext}" "${secrets[@]}")"
         entry="$(jq -c -n --arg id "${id}" --arg fingerprint "${fp}" \
           --arg rule "${rule}" --arg desc "${desc}" --arg redacted "${red}" \
           --arg preview "${pv}" \
-          --arg file "${live_src:t}" --arg path "${live_src}" --argjson first_seen "${now}" \
+          --arg file "${live_name}" --arg path "${live_src}" --argjson first_seen "${now}" \
           '{id:$id,kind:"transcript",fingerprint:$fingerprint,rule:$rule,desc:$desc,
             redacted:$redacted,preview:$preview,file:$file,path:$path,
             first_seen:$first_seen}')" \
@@ -1173,8 +1175,10 @@ gate_delete_history_record() {
 # Redact one finding in a local transcript by re-scanning it (the secret was
 # never written down). GATE_SCRUB_OK only when the finding is provably gone —
 # redacted, or no longer found; a file that is GONE is not proof and stays held.
+# <name> (the held entry's `file`, else the file name) labels its staging copy
+# and its pre-scrub copy: two agy transcripts scrubbed in one second share a name.
 gate_scrub_transcript() {
-  local live_path="$1" fp="$2"
+  local live_path="$1" fp="$2" name="${${3:-$1}:t}"
   GATE_SCRUB_OK=false
   GATE_SCRUB_MISSING=false
   if [[ ! -f "${live_path}" ]]; then
@@ -1187,23 +1191,23 @@ gate_scrub_transcript() {
   local stage findings out
   if ! stage="$(mktemp -d)" || ! findings="$(mktemp)" || ! out="$(mktemp)"; then
     rm -rf "${stage}" "${findings}" "${out}"
-    record_failure "Could not create work files to scrub ${live_path:t}"
+    record_failure "Could not create work files to scrub ${name}"
     return 0
   fi
-  if ! cp "${live_path}" "${stage}/${live_path:t}" || ! gate_scan "${stage}" "${findings}"; then
+  if ! cp "${live_path}" "${stage}/${name}" || ! gate_scan "${stage}" "${findings}"; then
     rm -rf "${stage}" "${findings}" "${out}"
-    record_failure "Could not re-scan ${live_path:t}; it was not changed"
+    record_failure "Could not re-scan ${name}; it was not changed"
     return 0
   fi
-  if ! gate_redact_transcript "${stage}/${live_path:t}" "${findings}" "${out}" "" "${fp}"; then
+  if ! gate_redact_transcript "${stage}/${name}" "${findings}" "${out}" "" "${fp}"; then
     rm -rf "${stage}" "${findings}" "${out}"
-    record_failure "Redaction of ${live_path:t} could not be verified; the file was NOT changed"
+    record_failure "Redaction of ${name} could not be verified; the file was NOT changed"
     return 0
   fi
   if (( GATE_REDACT_HELD == 0 )); then
     rm -rf "${stage}" "${findings}" "${out}"
     GATE_SCRUB_OK=true
-    log_warn "No matching finding left in ${live_path:t}; nothing to scrub."
+    log_warn "No matching finding left in ${name}; nothing to scrub."
     return 0
   fi
   # Belt and braces for the one path that rewrites a live transcript: the
@@ -1211,9 +1215,9 @@ gate_scrub_transcript() {
   # scanner agrees — the candidate re-scans clean for the ruled fingerprint.
   local vstage vfindings vstart vend vrule vdesc vmatch vsecret vfp
   if ! vstage="$(mktemp -d)" || ! vfindings="$(mktemp)" \
-    || ! cp "${out}" "${vstage}/${live_path:t}" || ! gate_scan "${vstage}" "${vfindings}"; then
+    || ! cp "${out}" "${vstage}/${name}" || ! gate_scan "${vstage}" "${vfindings}"; then
     rm -rf "${stage}" "${findings}" "${out}" "${vstage}" "${vfindings}"
-    record_failure "Could not verify the redaction of ${live_path:t}; the file was NOT changed"
+    record_failure "Could not verify the redaction of ${name}; the file was NOT changed"
     return 0
   fi
   while IFS=$'\x01' read -r vstart vend vrule vdesc vmatch vsecret; do
@@ -1223,12 +1227,12 @@ gate_scrub_transcript() {
     vfp="$(gate_fingerprint "${vrule}" "${vsecret}")" || continue
     if [[ "${vfp}" == "${fp}" ]]; then
       rm -rf "${stage}" "${findings}" "${out}" "${vstage}" "${vfindings}"
-      record_failure "Redaction of ${live_path:t} did not survive a re-scan; the file was NOT changed"
+      record_failure "Redaction of ${name} did not survive a re-scan; the file was NOT changed"
       return 0
     fi
-  done < <(gate_findings_for_file "${vfindings}" "${vstage}/${live_path:t}")
+  done < <(gate_findings_for_file "${vfindings}" "${vstage}/${name}")
   rm -rf "${vstage}" "${vfindings}"
-  if ! gate_pre_scrub "${live_path}" "transcript-${live_path:t}"; then
+  if ! gate_pre_scrub "${live_path}" "transcript-${name}"; then
     rm -rf "${stage}" "${findings}" "${out}"
     return 0
   fi
@@ -1317,7 +1321,7 @@ gate_apply_pending_deletes() {
     gate_read_held "${line}"
     [[ -n "${seen[${fp}]:-}" ]] || { seen[${fp}]=1; order+=("${fp}") }
     if [[ "${kind}" == transcript ]]; then
-      gate_scrub_transcript "${live_path}" "${fp}"
+      gate_scrub_transcript "${live_path}" "${fp}" "${file}"
       if ${GATE_SCRUB_OK}; then
         applied_now=true
       elif ${GATE_SCRUB_MISSING}; then
@@ -1504,7 +1508,7 @@ do_review_secrets() {
       for gline in "${glines[@]}"; do
         gate_read_held "${gline}"
         if [[ "${kind}" == transcript ]]; then
-          gate_scrub_transcript "${live_path}" "${gfp}"
+          gate_scrub_transcript "${live_path}" "${gfp}" "${file}"
           if ${GATE_SCRUB_OK}; then
             del_ids[${gfp}]="${del_ids[${gfp}]:-} ${entry_id}"
           else

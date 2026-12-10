@@ -1,0 +1,433 @@
+#!/usr/bin/env zsh
+
+set -uo pipefail
+
+# Offline suite for agy-cleanup (files/scripts/agy-cleanup): conversations in a
+# fixture home (a database and a brain folder with its transcript), their
+# copies in a fixture state root, a fake /proc tree for a running agy and a
+# fake agy whose `conversations clean` does what agy 1.5.28 was measured to do.
+# Every case checks what is left on disk and the one counts line the run prints.
+#
+# Usage: files/scripts/test-agy-cleanup
+
+SCRIPT_DIR="${0:A:h}"
+CMD="${SCRIPT_DIR}/agy-cleanup"
+typeset -i PASS=0 FAIL=0
+
+ok()       { print -r -- "  ok   $1"; (( PASS++ )); return 0 }
+bad()      { print -r -u2 -- "  FAIL $1"; (( FAIL++ )); return 0 }
+check()    { [[ "$2" == "$3" ]] && ok "$1" || { bad "$1"; print -r -u2 -- "       expected: $3"; print -r -u2 -- "       actual:   $2" } }
+contains() { [[ "$2" == *"$3"* ]] && ok "$1" || bad "$1 (missing: $3)" }
+excludes() { [[ "$2" != *"$3"* ]] && ok "$1" || bad "$1 (unexpected: $3)" }
+present()  { [[ -e "$2" ]] && ok "$1" || bad "$1 (gone: ${2:t})" }
+absent()   { [[ ! -e "$2" ]] && ok "$1" || bad "$1 (still there: ${2:t})" }
+
+BASE="$(mktemp -d)"
+trap 'chmod -R u+w "${BASE}" 2> /dev/null; rm -rf "${BASE}"' EXIT
+
+# The fake agy, first on a PATH that holds no other: the real one never runs here.
+mkdir -p "${BASE}/bin"
+cat > "${BASE}/bin/agy" <<'FAKE'
+#!/usr/bin/env zsh
+print -r -- "$*" >> "${AGY_CALLS}"
+print -r -- "${AGY_CLI_DISABLE_AUTO_UPDATE:-unset}" > "${AGY_CALLS}.update"
+[[ -n "${AGY_FAIL:-}" ]] && exit 1
+[[ "$1 $2" == "conversations clean" ]] || exit 2
+shift 2
+yes=false ids=()
+for a in "$@"; do
+  if (( ${#ids} )) && [[ "${a}" == -* ]]; then
+    print -r -u2 -- "Error: conversation \"${a}\" not found"
+    exit 1
+  fi
+  case "${a}" in
+    --yes) yes=true ;;
+    -*) ;;
+    *) ids+=("${a}") ;;
+  esac
+done
+${yes} || exit 1
+conv="${HOME}/.gemini/antigravity-cli/conversations"
+for id in "${ids[@]}"; do
+  [[ -e "${conv}/${id}.db" ]] || { print -r -u2 -- "Error: conversation \"${id}\" not found"; exit 1 }
+  if [[ -e "${HOME}/.gemini/antigravity-cli/presence/${id}.active" ]]; then
+    print -r -- "Skipped 1 active conversation(s) currently open in another process."
+    continue
+  fi
+  rm -f -- "${conv}/${id}.db" "${conv}/${id}.db-wal" "${conv}/${id}.db-shm"
+  print -r -- "Deleted 1 conversation(s)"
+done
+FAKE
+chmod +x "${BASE}/bin/agy"
+NOAGY_PATH=""
+for d in "${path[@]}"; do
+  [[ -x "${d}/agy" ]] || NOAGY_PATH+="${NOAGY_PATH:+:}${d}"
+done
+
+NOW="$(date +%s)"
+# stamp <days>: a created_at that many days ago, in agy's own format.
+stamp() { date -u -d "@$(( NOW - $1 * 86400 ))" +%Y-%m-%dT%H:%M:%SZ }
+FIRST="$(stamp 40)"
+OLD="$(stamp 30)"
+YOUNG="$(stamp 1)"
+ID1=11111111-1111-4111-8111-111111111111
+ID2=22222222-2222-4222-8222-222222222222
+
+# fresh: an empty home, state root and /proc for the next case.
+fresh() {
+  rm -rf "${BASE}/case"
+  H="${BASE}/case/home"
+  S="${BASE}/case/state"
+  P="${BASE}/case/proc"
+  AG="${H}/.gemini/antigravity-cli"
+  ST="${S}/agy/conversations"
+  mkdir -p "${AG}/conversations" "${AG}/brain" "${AG}/presence" "${ST}" "${P}"
+  : > "${BASE}/calls"
+}
+
+# tx <id>: the path of its transcript.
+tx() { print -r -- "${AG}/brain/$1/.system_generated/logs/transcript_full.jsonl" }
+
+# conversation <id> <last created_at> [<days ago for the database's mtime>]: its
+# database (with -wal and -shm), its brain folder and a transcript whose last
+# line carries that created_at, every file dated 30 days back unless told.
+conversation() {
+  local t f
+  t="$(tx "$1")"
+  mkdir -p "${t:h}" "${AG}/brain/$1/scratch"
+  {
+    print -r -- "{\"created_at\":\"${FIRST}\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"a line of the conversation\"}"
+    print -r -- "{\"created_at\":\"${FIRST}\",\"source\":\"MODEL\",\"status\":\"DONE\",\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"a reply\"}"
+    print -r -- "{\"created_at\":\"$2\",\"source\":\"MODEL\",\"status\":\"DONE\",\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"content\":\"the last line\"}"
+  } > "${t}"
+  : > "${AG}/brain/$1/scratch/note.md"
+  for f in "${AG}/conversations/$1".db{,-wal,-shm}; do
+    print -r -- "fixture database" > "${f}"
+  done
+  touch -d "@$(( NOW - ${3:-30} * 86400 ))" -- "${t}" "${AG}/conversations/$1".db{,-wal,-shm}
+}
+
+# synced <id>: its state-root copy, byte for byte, as the push leg leaves it.
+synced() { cp -- "$(tx "$1")" "${ST}/$1.jsonl" }
+
+run() {
+  OUT="$(env FLAKELAB_HOME_DIR="${H}" FLAKELAB_STATE_ROOT="${S}" FLAKELAB_PROC_ROOT="${P}" \
+    AGY_CLEANUP_PERIOD_DAYS="${DAYS}" AGY_CALLS="${BASE}/calls" PATH="${RUN_PATH}" \
+    "${CMD}" "$@" 2> "${BASE}/err")"
+  RC=$?
+  ERR="$(< "${BASE}/err")"
+  CALLS="$(< "${BASE}/calls")"
+}
+DAYS=7
+RUN_PATH="${BASE}/bin:${NOAGY_PATH}"
+
+# ---------------------------------------------------------------------------
+print -r -- "an old conversation whose state-root copy is complete is deleted"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+run
+check   "the run exits 0"                       "${RC}" "0"
+absent  "the database is deleted"               "${AG}/conversations/${ID1}.db"
+absent  "and its -wal"                          "${AG}/conversations/${ID1}.db-wal"
+absent  "and its -shm"                          "${AG}/conversations/${ID1}.db-shm"
+absent  "the brain folder agy leaves goes too"  "${AG}/brain/${ID1}"
+present "the state-root copy stays"             "${ST}/${ID1}.jsonl"
+check   "agy's own clean ran, options first"    "${CALLS}" "conversations clean --yes ${ID1}"
+check   "with its self-update off"              "$(< "${BASE}/calls.update")" "true"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
+check   "nothing on stderr"                     "${ERR}" ""
+
+print -r -- "an old conversation without a state-root copy stays"
+fresh
+conversation "${ID1}" "${OLD}"
+run
+check   "the run exits 0"                       "${RC}" "0"
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+present "and the brain folder"                  "${AG}/brain/${ID1}"
+check   "agy is not called"                     "${CALLS}" ""
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+
+print -r -- "an old conversation whose copy has fewer lines stays"
+fresh
+conversation "${ID1}" "${OLD}"
+head -n 2 -- "$(tx "${ID1}")" > "${ST}/${ID1}.jsonl"
+run
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+
+print -r -- "a redacted copy, fewer bytes but the same lines and last created_at, is complete"
+fresh
+conversation "${ID1}" "${OLD}"
+SECRET="sk-0123456789abcdefghijklmnopqrstuvwxyzAB"
+print -r -- "{\"created_at\":\"${OLD}\",\"status\":\"DONE\",\"step_index\":3,\"type\":\"USER_INPUT\",\"content\":\"key ${SECRET}\"}" >> "$(tx "${ID1}")"
+synced "${ID1}"
+sed -i "s/${SECRET}/[REDACTED:generic-api-key]/" "${ST}/${ID1}.jsonl"
+touch -d "@$(( NOW - 30 * 86400 ))" -- "$(tx "${ID1}")"
+if (( $(stat -c %s -- "${ST}/${ID1}.jsonl") < $(stat -c %s -- "$(tx "${ID1}")") )); then
+  ok "the fixture's redacted copy is shorter in bytes"
+else
+  bad "the fixture's redacted copy is shorter in bytes"
+fi
+run
+absent  "the conversation is deleted"           "${AG}/brain/${ID1}"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
+
+print -r -- "a copy with as many lines but another last created_at stays"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+sed -i "\$s/${OLD}/${FIRST}/" "${ST}/${ID1}.jsonl"
+run
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+
+print -r -- "a young conversation stays, its copy complete or not"
+fresh
+conversation "${ID1}" "${YOUNG}" 1
+synced "${ID1}"
+run
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "an old transcript whose database changed inside the window stays"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+touch -d "@$(( NOW - 86400 ))" -- "${AG}/conversations/${ID1}.db-wal"
+run
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "the window is AGY_CLEANUP_PERIOD_DAYS"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+DAYS=31 run
+present "30 days old is young in a 31-day window" "${AG}/brain/${ID1}"
+DAYS=29 run
+absent  "and old in a 29-day one"               "${AG}/brain/${ID1}"
+
+print -r -- "a conversation whose age cannot be read stays"
+fresh
+conversation "${ID1}" "${OLD}"
+print -r -- '{"status":"DONE","type":"CHECKPOINT"}' > "$(tx "${ID1}")"
+touch -d "@$(( NOW - 30 * 86400 ))" -- "$(tx "${ID1}")"
+synced "${ID1}"
+run
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "a conversation whose presence lock a running agy holds stays"
+fresh
+conversation "${ID1}" "${OLD}"
+conversation "${ID2}" "${OLD}"
+synced "${ID1}"
+synced "${ID2}"
+: > "${AG}/presence/${ID1}.lock"
+mkdir -p "${P}/4242/fd"
+ln -s "${AG:A}/presence/${ID1}.lock" "${P}/4242/fd/9"
+ln -s /dev/null "${P}/4242/fd/0"
+run
+check   "the run exits 0"                       "${RC}" "0"
+present "the open one stays"                    "${AG}/conversations/${ID1}.db"
+absent  "a closed one beside it goes"           "${AG}/brain/${ID2}"
+check   "only the closed one reaches agy"       "${CALLS}" "conversations clean --yes ${ID2}"
+check   "the open one counts as young"          "${OUT}" "agy-cleanup: scanned=2 deleted=1 kept_unsynced=0 kept_young=1"
+
+print -r -- "a conversation whose database a process holds open stays"
+for ext in db db-wal db-shm; do
+  fresh
+  conversation "${ID1}" "${OLD}"
+  synced "${ID1}"
+  mkdir -p "${P}/4242/fd"
+  ln -s "${AG:A}/conversations/${ID1}.${ext}" "${P}/4242/fd/5"
+  run
+  present "held through its .${ext}, it stays"  "${AG}/brain/${ID1}"
+  check   "and counts as young"                 "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+done
+
+print -r -- "a conversation agy skips as active stays, though agy exits 0"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+: > "${AG}/presence/${ID1}.active"
+run
+check   "the run exits 0"                       "${RC}" "0"
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+present "and so does its brain folder"          "${AG}/brain/${ID1}"
+check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "a clean that fails keeps the conversation whole and fails the run"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+AGY_FAIL=1 run
+check   "the run exits 1"                       "${RC}" "1"
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+present "and so does its brain folder"          "${AG}/brain/${ID1}"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=0"
+check   "stderr says how many"                  "${ERR}" "agy-cleanup: 1 conversation(s) could not be deleted"
+
+print -r -- "without agy on PATH nothing with a database is deleted"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+RUN_PATH="${NOAGY_PATH}" run
+check   "the run exits 1"                       "${RC}" "1"
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+present "and so does its brain folder"          "${AG}/brain/${ID1}"
+check   "stderr names the cause"                "${ERR}" "agy-cleanup: agy is not on PATH
+agy-cleanup: 1 conversation(s) could not be deleted"
+
+print -r -- "an old brain folder whose database is already gone goes without agy"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+rm -f -- "${AG}/conversations/${ID1}".db{,-wal,-shm}
+RUN_PATH="${NOAGY_PATH}" run
+check   "the run exits 0"                       "${RC}" "0"
+absent  "the brain folder goes"                 "${AG}/brain/${ID1}"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
+
+print -r -- "a database without a transcript stays: there is no copy to prove"
+fresh
+conversation "${ID1}" "${OLD}"
+rm -rf -- "${AG}/brain/${ID1}"
+run
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "agy is not called"                     "${CALLS}" ""
+check   "it counts as unsynced"                 "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+
+print -r -- "a conversation written to while it is measured stays"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+# An awk that moves the transcript's mtime after every read, as a resumed conversation would.
+mkdir -p "${BASE}/stubs"
+cat > "${BASE}/stubs/awk" <<'STUB'
+#!/usr/bin/env zsh
+"${REAL_AWK}" "$@"
+rc=$?
+touch -c -m -d '+1 hour' -- "${TOUCHED}"
+exit ${rc}
+STUB
+chmod +x "${BASE}/stubs/awk"
+export REAL_AWK="$(command -v awk)" TOUCHED="$(tx "${ID1}")"
+RUN_PATH="${BASE}/stubs:${BASE}/bin:${NOAGY_PATH}" run
+unset REAL_AWK TOUCHED
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "a database a process opens during the run is seen just before the delete"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+# An awk that, once read, leaves a process holding the database, as a reader
+# that starts after the run did.
+cat > "${BASE}/stubs/awk" <<'STUB'
+#!/usr/bin/env zsh
+"${REAL_AWK}" "$@"
+rc=$?
+mkdir -p "${OPENS_IN}"
+ln -sf "${OPENED}" "${OPENS_IN}/5"
+exit ${rc}
+STUB
+chmod +x "${BASE}/stubs/awk"
+export REAL_AWK="$(command -v awk)" OPENED="${AG:A}/conversations/${ID1}.db" OPENS_IN="${P}/4242/fd"
+RUN_PATH="${BASE}/stubs:${BASE}/bin:${NOAGY_PATH}" run
+unset REAL_AWK OPENED OPENS_IN
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "agy is not called"                     "${CALLS}" ""
+check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "a brain folder whose transcript a process holds open stays"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+rm -f -- "${AG}/conversations/${ID1}".db{,-wal,-shm}
+mkdir -p "${P}/4242/fd"
+ln -s "${AG:A}/brain/${ID1}/.system_generated/logs/transcript_full.jsonl" "${P}/4242/fd/3"
+run
+present "the brain folder stays"                "${AG}/brain/${ID1}"
+check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "a conversation whose files cannot be read again before the delete stays"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+# A stat that answers the first full read and fails the second, its output unchanged.
+cat > "${BASE}/stubs/stat" <<'STUB'
+#!/usr/bin/env zsh
+"${REAL_STAT}" "$@"
+rc=$?
+if [[ "$*" == *%n:%d:%i:%s:%Y* ]]; then
+  n=$(( $(cat -- "${STAT_COUNT}" 2> /dev/null || print 0) + 1 ))
+  print -r -- "${n}" > "${STAT_COUNT}"
+  (( n >= 2 )) && exit 1
+fi
+exit ${rc}
+STUB
+chmod +x "${BASE}/stubs/stat"
+rm -f -- "${BASE}/stat-count"
+mkdir -p "${BASE}/stat-only"
+ln -sf "${BASE}/stubs/stat" "${BASE}/stat-only/stat"
+export REAL_STAT="$(command -v stat)" STAT_COUNT="${BASE}/stat-count"
+RUN_PATH="${BASE}/stat-only:${BASE}/bin:${NOAGY_PATH}" run
+unset REAL_STAT STAT_COUNT
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+check   "it counts as young"                    "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=0 kept_young=1"
+
+print -r -- "only conversations are scanned"
+fresh
+mkdir -p "${AG}/brain/not-a-conversation" "${AG}/conversations"
+print -r -- "x" > "${AG}/conversations/notes.db"
+touch -d "@$(( NOW - 30 * 86400 ))" -- "${AG}/brain/not-a-conversation" "${AG}/conversations/notes.db"
+run
+present "a folder not named by a uuid stays"    "${AG}/brain/not-a-conversation"
+present "a database not named by a uuid stays"  "${AG}/conversations/notes.db"
+check   "neither is scanned"                    "${OUT}" "agy-cleanup: scanned=0 deleted=0 kept_unsynced=0 kept_young=0"
+
+print -r -- "one run over several cases: one counts line, no id, path or content"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+conversation "${ID2}" "${OLD}"
+run
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=2 deleted=1 kept_unsynced=1 kept_young=0"
+excludes "stdout names no conversation"         "${OUT}" "${ID2}"
+excludes "stdout carries no content"            "${OUT}" "the last line"
+excludes "stdout names no path"                 "${OUT}" "${BASE}"
+check   "nothing on stderr"                     "${ERR}" ""
+
+print -r -- "no state root, or one that is not there, deletes nothing"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+OUT="$(env -u FLAKELAB_STATE_ROOT FLAKELAB_HOME_DIR="${H}" FLAKELAB_PROC_ROOT="${P}" \
+  AGY_CLEANUP_PERIOD_DAYS=7 AGY_CALLS="${BASE}/calls" PATH="${RUN_PATH}" "${CMD}" 2> "${BASE}/err")"
+RC=$?
+check   "unset: the run exits 1"                "${RC}" "1"
+contains "and says so"                          "$(< "${BASE}/err")" "FLAKELAB_STATE_ROOT is not set"
+present "the conversation stays"                "${AG}/conversations/${ID1}.db"
+S="${BASE}/case/unmounted"
+run
+check   "unreachable: the run exits 1"          "${RC}" "1"
+check   "and says so without the path"          "${ERR}" "agy-cleanup: the state root is unreachable; nothing deleted"
+present "the conversation stays"                "${AG}/conversations/${ID1}.db"
+
+print -r -- "usage"
+fresh
+for d in "" 0 -1 seven; do
+  DAYS="${d}" run
+  check "AGY_CLEANUP_PERIOD_DAYS='${d}' exits 2" "${RC}" "2"
+done
+run --help
+check   "--help exits 0"                        "${RC}" "0"
+contains "and names the variable"               "${OUT}" "AGY_CLEANUP_PERIOD_DAYS"
+run --all
+check   "an unknown argument exits 2"           "${RC}" "2"
+
+print -r -- ""
+print -r -- "${PASS} passed, ${FAIL} failed"
+(( FAIL == 0 ))

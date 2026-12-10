@@ -26,7 +26,8 @@ let
   # What only the transcript sync writes (files/scripts/lib/state-sync.zsh): a
   # session's transcript and its <session uuid>/ folder of subagent transcripts
   # and tool results, both beside the memory/ and memory-tombstones/ the same
-  # project slug holds, plus the parked branches and the Codex sessions. (?d)
+  # project slug holds, plus the parked branches, the Codex sessions and agy/,
+  # which holds nothing but agy's transcripts and their parked branches. (?d)
   # lets Syncthing remove a leftover that alone keeps a folder another box
   # deleted from going here too.
   transcriptIgnores = [
@@ -36,6 +37,7 @@ let
     "(?d)/claude/diverged"
     "(?d)/codex/sessions"
     "(?d)/codex/diverged"
+    "(?d)/agy"
   ];
 in
 {
