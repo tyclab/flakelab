@@ -47,12 +47,15 @@ cat > "${BASE}/bin/claude-sessions" <<'STUB'
 print -r -- "claude-sessions $*" >> "${FAKE_LOG}"
 case "$1" in
   --json) print -r -- '[{"tool":"claude","pid":100,"age":"2h01m","session":"11111111-2222-3333-4444-555555555555","host":{"session":"agents","window":"claude-work","id":"@1"},"dir":"/w"}]' ;;
+  --map) print -r -- '{"version":1,"generated":1796929393,"nodes":[{"id":"herdr:t1","tool":"claude","session":"11111111-2222-3333-4444-555555555555","name":"work","status":"working","running":true,"cwd":"/w"}],"edges":[]}' ;;
   --start) print -r -- "started $2 in $3" ;;
   *) exit 2 ;;
 esac
 STUB
 chmod +x "${BASE}/bin/"*
 print -r -- '<!doctype html><title>flakelab</title><p>dashboard' > "${BASE}/static/index.html"
+print -r -- '<!doctype html><title>agents</title><script src="/agents.js"></script>' > "${BASE}/static/agents.html"
+print -r -- '/* agents stub */' > "${BASE}/static/agents.js"
 
 typeset -i RC=0
 OUT=""; ERR=""
@@ -320,9 +323,30 @@ BODY="$(curl -s -o - -w '\n%{http_code}' -b "flakelab_terminal=${SID}" "${URL}/t
 check "the terminal session issued against the old token is over" "${BODY##*$'\n'}" "401"
 TOKEN="${NEW_TOKEN}"
 
+print -r -- ""
+print -r -- "/agents static shell and authenticated /api/agents"
+check "/agents needs no token" "$(curl -s -o /dev/null -w '%{http_code}' "${URL}/agents")" "200"
+check "/agents.js needs no token" "$(curl -s -o /dev/null -w '%{http_code}' "${URL}/agents.js")" "200"
+check "/agents rejects unexpected Host" "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "${URL}/agents")" "421"
+get /api/agents ""
+check "/api/agents without token is 401" "${CODE}" "401"
+get /api/agents "${TOKEN}"
+check "/api/agents with bearer token is 200" "${CODE}" "200"
+contains "/api/agents returns explorer v2 payload" "${BODY}" '"v": 2'
+contains "/api/agents includes fleet entry" "${BODY}" '"name": "work"'
+
 kill "${SERVER_PID}" 2>/dev/null; wait "${SERVER_PID}" 2>/dev/null; SERVER_PID=""
 excludes "the server never printed the token" "$(<"${BASE}/server.err")" "${TOKEN}"
 excludes "nor the terminal session" "$(<"${BASE}/server.err")" "${SID}"
+
+print -r -- ""
+print -r -- "agent_explorer unit suite"
+if PYTHONDONTWRITEBYTECODE=1 python3 -m unittest "${SCRIPT_DIR}/lib/test_agent_explorer.py" >"${BASE}/explorer.out" 2>&1; then
+  ok "test_agent_explorer.py passed"
+else
+  bad "test_agent_explorer.py failed"
+  cat "${BASE}/explorer.out" >&2
+fi
 
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"
