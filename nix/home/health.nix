@@ -56,6 +56,7 @@ in
         "codexWritableConfig"
         "pinNpm"
         "bwConfigServer"
+        "installAgyCli"
         "agySettings"
         "flakelabSecretsDir"
       ]
@@ -132,6 +133,13 @@ in
               _hcOk "codex installed (~/.local/bin/codex)"
             else
               _hcBadUnlessDeferred "codex missing or not executable: ~/.local/bin/codex" "Codex CLI not installed"
+            fi
+          ''}
+          ${lib.optionalString cfg.agy.enable ''
+            if [ -x "$HOME/.local/bin/agy" ]; then
+              _hcOk "agy installed (~/.local/bin/agy)"
+            else
+              _hcBadUnlessDeferred "agy missing or not executable: ~/.local/bin/agy" "agy not installed"
             fi
           ''}
 
