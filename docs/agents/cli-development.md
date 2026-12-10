@@ -53,6 +53,24 @@ rules and the measured behaviour the code does not show.
   reads the save without its lock and never calls `snapshot()`, which closes
   exited records. The Session Map mod (`files/herdr-app/mods/session-map`)
   polls it.
+- A Herdr lead's tab goes into the space `--start` saves as the record's
+  `space`: the caller's `herdr.space` when it runs in a terminal of this core
+  (`HC_TERMINAL_SOCKET`) and the space is in doc `herdr-app`; else, with a
+  conversation id, `flakelab-lead-<tool>-<id[:8]>`, named by its title (the
+  newest Claude registry entry whose `nameSource` is not `derived`, Codex's
+  `session_index.jsonl`, agy's metadata cache) or `<tool> <id[:8]>`; else
+  `flakelab-agents`. A record without `space` and a `--here` start stay in
+  `flakelab-agents`; a worker has no tab. The space is saved, then written
+  before the terminal is labelled, because the app adds an unknown one
+  unnamed. flakelab adds or names only the record's own lead space and
+  `flakelab-agents`; a saved space that is gone and neither of those is not
+  brought back: restore and `--open` move the record to its own lead space,
+  else `flakelab-agents`; after the doc, a live terminal whose `herdr.space`
+  differs from the record's is relabelled, so a cut-off move is finished
+  later (the app shows a terminal in its `herdr.space` and adds an unknown
+  id as a new space). `snapshot()` alone removes a `flakelab-lead-*`
+  space, only when it has no tab and no open record names it, so a listing
+  (`flakelab sessions`, `--json`, `--autosave`) can write the doc.
 - Suites: `test-claude-sessions`, and `test-codex-threads` against recorded
   answers (`FLAKELAB_CODEX_LIVE=1` runs the live checks after a Codex update).
 

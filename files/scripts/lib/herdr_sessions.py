@@ -25,6 +25,8 @@ import session_map
 LIB = Path(__file__).resolve().parent
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 TITLE = re.compile(r"([0-9a-f-]{36}|[0-9a-f-]{29}\.\.\.)")
+AGENTS = "flakelab-agents"
+LEAD_SPACE = "flakelab-lead-"
 
 
 def machine_id():
@@ -228,30 +230,207 @@ def parent_record(store, explicit=None):
     return None
 
 
-def layout(core, row):
-    if row.get("parent"):
-        return
-    # Only the owned lead tab is merged. Workers stay in the native Agents tree.
+def space_of(row):
+    # A record saved before lanes went beside their lead has no space and stays in Agents.
+    return row.get("space") or AGENTS
+
+
+def lead_title(caller):
+    """The calling conversation's own title, read by its id; None while it has none."""
+    tool, session, home = caller.get("tool"), caller.get("session"), session_map.home_dir()
+    title = None
+    if session and tool == "claude":
+        # One conversation can have several registry files; a derived name is a folder number, no title.
+        named = [entry for entry in (session_map.claude_registry(path.stem, home)
+                                     for path in (home / ".claude/sessions").glob("*.json"))
+                 if entry.get("sessionId") == session and entry.get("nameSource") != "derived"]
+        newest = max(named, default={}, key=lambda entry: entry.get("updatedAt") if isinstance(
+            entry.get("updatedAt"), (int, float)) else 0)
+        title = newest.get("name")
+    elif session and tool == "codex":
+        # Codex appends a line per rename; the last one for the id is its title.
+        index = Path(os.environ.get("CODEX_HOME") or home / ".codex") / "session_index.jsonl"
+        try:
+            lines = index.read_text().splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and entry.get("id") == session and entry.get("thread_name"):
+                title = entry["thread_name"]
+    elif session and tool == "agy":
+        title = session_map.agy_titles(home).get(session)
+    return (title.strip() or None) if isinstance(title, str) else None
+
+
+def lead_space(caller):
+    """The space of the calling conversation's lanes outside Herdr; None for a caller without an id."""
+    if caller and caller.get("session"):
+        return f"{LEAD_SPACE}{caller['tool']}-{caller['session'][:8]}"
+    return None
+
+
+def choose_space(core, caller):
+    """A new lead's space: the caller's own Herdr space on this core, else one per calling conversation, else Agents."""
+    if caller and caller.get("terminal") and os.environ.get("HC_TERMINAL_SOCKET") == core.socket:
+        try:
+            space = core.call("terminal.get", {"terminal": caller["terminal"]}).get("labels", {}).get("herdr.space")
+        except RpcError:
+            space = None
+        value = (core.call("doc.get", {"name": "herdr-app"})["value"] or {}) if space else {}
+        if any(item.get("id") == space for item in value.get("spaces", [])):
+            return space
+    return lead_space(caller) or AGENTS
+
+
+def target_space(value, row):
+    """The space a record's tab belongs in: its saved one while the doc has it or flakelab may add it, else
+    its caller's lead space, else Agents. A space someone else made and closed is not brought back."""
+    saved, own = space_of(row), lead_space(row.get("caller"))
+    if saved in (own, AGENTS) or any(item.get("id") == saved for item in value.get("spaces", [])):
+        return saved
+    return own or AGENTS
+
+
+def place(value, row, title):
+    """The record's space in value. Only its caller's lead space and Agents are added or named."""
+    space_id, own = target_space(value, row), lead_space(row.get("caller"))
+    spaces = value.setdefault("spaces", [])
+    space = next((item for item in spaces if item.get("id") == space_id), None)
+    if space_id not in (own, AGENTS):
+        return space
+    caller = row.get("caller") or {}
+    name = "Agents" if space_id == AGENTS else title or f"{caller['tool']} {caller['session'][:8]}"
+    if space is None:
+        space = {"id": space_id, "name": name, "tabs": []}
+        spaces.append(space)
+    elif not space.get("name") or (space_id == own and title):
+        # A lead space follows its lead's title; once the lead is gone its last title stays.
+        space["name"] = name
+    return space
+
+
+def keep_space(store, row, space):
+    # A record without a space stays without one while it is in Agents.
+    if not space or space == space_of(row):
+        return row
+    return store.update(row["key"], space=space)
+
+
+def own_title(row):
+    caller = row.get("caller") or {}
+    return lead_title(caller) if lead_space(caller) else None
+
+
+def edit_layout(core, change):
+    """Write doc herdr-app as change leaves it, at the version read; a conflict reads and applies it again.
+
+    change returns False to leave the doc unwritten.
+    """
     while True:
         doc = core.call("doc.get", {"name": "herdr-app"})
         value = doc["value"] or {}
-        spaces = value.setdefault("spaces", [])
-        space = next((item for item in spaces if item["id"] == "flakelab-agents"), None)
-        if space is None:
-            space = {"id": "flakelab-agents", "name": "Agents", "tabs": []}
-            spaces.append(space)
-        tab_id = "lead-" + row["key"]
-        tabs = space.setdefault("tabs", [])
-        if not any(tab["id"] == tab_id for tab in tabs):
-            tabs.append({"id": tab_id, "name": row["name"], "root": {
-                "id": "root-" + row["key"], "type": "row", "children": [{
-                    "id": "pane-" + row["key"], "type": "block", "content": {"terminal": row["terminal"]}}]}})
+        if change(value) is False:
+            return
         try:
             core.call("doc.set", {"name": "herdr-app", "version": doc["version"], "value": value})
             return
         except RpcError as error:
             if error.kind != "conflict":
                 raise
+
+
+def ensure_space(core, row):
+    """Write the record's space to the doc; the space id it wrote."""
+    # Written even when present, so a removal that read the doc before this record was saved
+    # meets a newer version and reads the save again.
+    title, placed = own_title(row), []
+
+    def change(value):
+        placed[:] = [place(value, row, title)["id"]]
+
+    edit_layout(core, change)
+    return placed[0]
+
+
+def settle_space(store, core, row):
+    """Before a terminal is labelled with it (the app adds an unknown space unnamed): the record's space,
+    saved first and then written to the doc."""
+    row = keep_space(store, row, target_space(core.call("doc.get", {"name": "herdr-app"})["value"] or {}, row))
+    return keep_space(store, row, ensure_space(core, row))
+
+
+def follow_space(store, core, row):
+    """A lead whose saved space is gone moves as create() places one: record, doc, then its live terminal's
+    label, since the app shows a terminal in its herdr.space and adds an unknown id unnamed."""
+    if row.get("parent"):
+        return row
+    target = target_space(core.call("doc.get", {"name": "herdr-app"})["value"] or {}, row)
+    info = core.call("terminal.get", {"terminal": row["terminal"]}) if row.get("terminal") else {}
+    # Read from the terminal, not the record: a move whose doc write or label failed is finished later.
+    relabel = info.get("state") == "live" and info.get("labels", {}).get("herdr.space") != target
+    if target != space_of(row) or relabel:
+        row = settle_space(store, core, row)
+    if relabel:
+        core.call("terminal.label", {"terminal": row["terminal"], "labels": {"herdr.space": space_of(row)}})
+    return row
+
+
+def settled(store, core, row):
+    """settle_space(); a doc that cannot be written leaves a note, and the terminal starts all the same."""
+    try:
+        return settle_space(store, core, row)
+    except Exception as error:
+        print(f"note: space {space_of(row)} was not written before its terminal: {error}", file=sys.stderr)
+        return store.find(row["key"])
+
+
+def prune_lead_spaces(value, store):
+    """Drop lead spaces with no tab that no open record names; False when none went.
+
+    Called after the doc is read: a start saves its record before it writes its space.
+    """
+    named = {row.get("space") for row in store.read()["sessions"].values() if row["open"]}
+    spaces = value.get("spaces", [])
+    kept = [item for item in spaces if not (str(item.get("id")).startswith(LEAD_SPACE) and not item.get("tabs")
+                                            and item.get("id") not in named)]
+    value["spaces"] = kept
+    return len(kept) != len(spaces)
+
+
+def tidy_spaces(store):
+    """Remove empty lead spaces on each core one was made on; an unreachable core is left as it is."""
+    rows = store.read()["sessions"].values()
+    for row in {(row["socket"], row["core"]): row for row in rows
+                if (row.get("space") or "").startswith(LEAD_SPACE)}.values():
+        try:
+            with for_record(row) as core:
+                edit_layout(core, lambda value: prune_lead_spaces(value, store))
+        except Refusal:
+            continue
+
+
+def layout(core, row):
+    """Add the lead's tab to its space; the space id, which the caller saves when it fell back."""
+    if row.get("parent"):
+        return None
+    # Only the owned lead tab is merged. Workers stay in the native Agents tree.
+    tab_id, title, placed = "lead-" + row["key"], own_title(row), []
+
+    def change(value):
+        space = place(value, row, title)
+        placed[:] = [space["id"]]
+        tabs = space.setdefault("tabs", [])
+        if not any(tab["id"] == tab_id for tab in tabs):
+            tabs.append({"id": tab_id, "name": row["name"], "root": {
+                "id": "root-" + row["key"], "type": "row", "children": [{
+                    "id": "pane-" + row["key"], "type": "block", "content": {"terminal": row["terminal"]}}]}})
+
+    edit_layout(core, change)
+    return placed[0]
 
 
 def prompt_of(args):
@@ -317,6 +496,9 @@ def create(args, store, here=False):
                # Who ran --start, also outside Herdr: the session map draws the lane under it.
                "caller": session_map.caller()}
         row["core_name"] = row["name"] if re.fullmatch(r"[a-z0-9_.-]{1,32}", row["name"]) else args.tool + "-" + key[:8]
+        if not parent and not here:
+            # Saved with the record, before the doc names the space: a removal skips a space an open record names.
+            row["space"] = choose_space(core, row["caller"])
         if getattr(args, "extra", None):
             row["initial_args"] = list(args.extra)
         live = core.call("terminal.list", {})["terminals"]
@@ -346,9 +528,11 @@ def create(args, store, here=False):
         else:
             row["phase"] = "created"
             store.put(row)
+        if row.get("space"):
+            row = settled(store, core, row)
         labels = {"flakelab.record": key, "flakelab.session": row["session"] or "", "flakelab.tool": row["tool"]}
         if not parent:
-            labels.update({"herdr.space": "flakelab-agents", "herdr.tab": "lead-" + key})
+            labels.update({"herdr.space": space_of(row), "herdr.tab": "lead-" + key})
         if here:
             core.call("terminal.label", {"terminal": tid, "labels": labels})
             core.call("terminal.keep", {"terminal": tid, "keep": True})
@@ -363,9 +547,9 @@ def create(args, store, here=False):
         row = store.update(key, terminal=tid)
         # The terminal runs from here on: a caller told the start failed would start a second lane.
         try:
-            layout(core, row)
+            row = keep_space(store, row, layout(core, row))
         except Exception as error:
-            print(f"note: terminal {tid} runs, but its tab in Agents was not added: {error}; "
+            print(f"note: terminal {tid} runs, but its tab in space {space_of(row)} was not added: {error}; "
                   "flakelab sessions --open adds it", file=sys.stderr)
     return row
 
@@ -539,7 +723,8 @@ def restore_terminal(store, core, row, parent_terminal=None):
         ensure_codex()
     labels = {"flakelab.record": row["key"], "flakelab.session": row["session"], "flakelab.tool": row["tool"]}
     if not parent_terminal:
-        labels.update({"herdr.space": "flakelab-agents", "herdr.tab": "lead-" + row["key"]})
+        row = settled(store, core, row)
+        labels.update({"herdr.space": space_of(row), "herdr.tab": "lead-" + row["key"]})
     result = core.call("terminal.run", {
         "argv": [sys.executable, str(LIB / "herdr_sessions.py"), "--restore", row["key"]],
         "cwd": row["cwd"], "name": row.get("core_name") or row["name"], "parent": parent_terminal,
@@ -556,9 +741,10 @@ def reconcile(store, expected=None):
     with Core(expected=expected) as core:
         results = recovery.reconcile(store, core, restore_terminal)
         for result in results:
-            if result["state"] in ("restored", "reused"):
-                layout(core, store.find(result["key"]))
             row = store.find(result["key"])
+            if result["state"] in ("restored", "reused"):
+                row = follow_space(store, core, row)
+                row = keep_space(store, row, layout(core, row))
             if row["open"] and row.get("restore_hold"):
                 result.update(state="held", **hold_summary(row))
             held = held_children(store, row)
@@ -835,7 +1021,8 @@ def snapshot(store, open_views=False):
             with for_record(row) as core:
                 observed = inspect(row, core, store)
                 if open_views:
-                    layout(core, row)
+                    row = follow_space(store, core, row)
+                    row = keep_space(store, row, layout(core, row))
                 if observed["state"] == "exited":
                     info = observed["herdr"]
                     if not (info.get("keep") and info.get("reason") in recovery.LOST):
@@ -846,6 +1033,7 @@ def snapshot(store, open_views=False):
             result.append({"session": row["session"], "tool": row["tool"], "name": row["name"],
                            "state": "conversation_changed" if row.get("current_session") else "unavailable",
                            "error": str(error), "notice": store.family_notice(row)})
+    tidy_spaces(store)
     return result
 
 
