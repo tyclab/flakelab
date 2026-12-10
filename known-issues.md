@@ -503,10 +503,10 @@ Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).
   and `/exit`; type others in the terminal.
 - **`starting` until the first turn.** The hooks name a conversation's state
   from its first turn on. Before that, a lane counts as idle on Herdr once agy
-  reports idle to it, and on tmux once agy's empty input box and prompt footer
-  show. A lane
-  started without a prompt has no conversation id until its first message;
-  its tmux window stays marked `agy:`.
+  reports idle to it, and on tmux once agy's cursor waits in its empty input
+  box above the prompt footer. A lane started without a prompt has no
+  conversation id until its first message; its tmux window stays marked
+  `agy:`.
 - **Dialogs after a turn.** A turn's Stop hook cannot see what agy shows after
   it (the feedback survey, an artifact review). Herdr refuses to type while
   agy reports a dialog; on tmux agy's cursor must show in its empty input box

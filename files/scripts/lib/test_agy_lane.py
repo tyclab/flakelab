@@ -433,6 +433,7 @@ class Tmux(Base):
         for screen in (DIALOG, EMPTY.replace(CURSOR, "") + DIALOG, DRAFT, WRAPPED,
                        EMPTY.replace("? for shortcuts", "STATUSX"), rule_lines,
                        f"x\n{RULE}\n  {CURSOR}not a prompt\n{RULE}\n? for shortcuts\n",
+                       EMPTY.replace(f"{CURSOR}Auto mode", f"Auto{CURSOR} mode"), EMPTY.replace(f"> {CURSOR}", f"{CURSOR}> "),
                        f"x\n{RULE[:12]} heading\n> {CURSOR}\n{RULE[:12]} tail\n? for shortcuts\n"):
             with self.subTest(screen=screen), self.tmux("", screen):
                 self.assertEqual(agy_lane.tmux_state(lane), "blocked")
@@ -499,7 +500,9 @@ class Tmux(Base):
             shutil.rmtree(self.proc.root / "80")
             self.proc.add(80, "python3", 1, argv=launcher, start=9999)
 
-        with patch.object(agy_lane.time, "sleep", side_effect=recycled):
+        clock = iter(range(0, 100, 5))
+        with patch.object(agy_lane.time, "sleep", side_effect=recycled), \
+                patch.object(agy_lane.time, "monotonic", side_effect=lambda: next(clock)):
             self.assertEqual(agy_lane.named(80, 30)["state"], "exited")
 
     def test_a_pane_before_agy_is_never_idle_nor_closed(self):
@@ -548,7 +551,10 @@ class Tmux(Base):
         dialog = "Allow access to this file?\n> 1. Yes\n  2. No\n"
         for second, cleared in ((DRAFT.replace("hello draft", "hello draft/exit"), True), (dialog, False),
                                 (TYPED.replace("esc to cancel", "? for shortcuts"), True),
-                                (TYPED.replace(CURSOR, ""), False)):  # a dialog that took the focus
+                                (TYPED.replace(CURSOR, ""), False),  # a dialog that took the focus
+                                # the cursor moved: no Enter, and no erase that would hit other text
+                                (TYPED.replace(f"/exit{CURSOR}", f"/ex{CURSOR}it"), False),
+                                (TYPED.replace(f"> /exit{CURSOR}", f"> keep {CURSOR}/exit"), False)):
             with self.subTest(second=second):
                 error, sent, _ = self.close(EMPTY, second)
                 self.assertRegex(str(error), "Enter was not sent")

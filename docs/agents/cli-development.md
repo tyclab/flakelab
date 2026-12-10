@@ -91,13 +91,13 @@ rules and the measured behaviour the code does not show.
   yet is `starting`, and a lane marked with a conversation its agy does not
   hold is never idle. Herdr adds agy's own status reports: `blocked` (a
   dialog), and `idle` before the first turn. On tmux, idle also needs agy's
-  cursor shown right after the `>` of its input box (the text between the
-  last two rules; the bottom one may end in `ctx …`) and the footer
-  `? for shortcuts` as the first line under it: a dialog or a viewer hides
-  the cursor, a draft moves it and removes the footer, and the placeholder's
-  colour follows the colour scheme. A tmux pane whose shell or launcher runs
-  flakelab's own window command is `starting` until it execs agy; any other
-  process there has ended.
+  cursor shown right after the prompt `>` and its space in its input box
+  (the text between the last two rules; the bottom one may end in `ctx …`)
+  and the footer `? for shortcuts` as the first line under it: a dialog or a
+  viewer hides the cursor, a draft moves it and removes the footer, and the
+  placeholder's colour follows the colour scheme. A tmux pane whose shell or
+  launcher runs flakelab's own window command is `starting` until it execs
+  agy; any other process there has ended.
 - Herdr's `--send`, `--compact` and `--close` type only while idle, with
   `terminal.send`; it refuses a blocked terminal, and its `if: "idle"`
   precondition is passed while agy reports `idle`: after a turn agy reports
@@ -110,7 +110,8 @@ rules and the measured behaviour the code does not show.
   goes into the empty input box, and Enter follows a second later only while
   the same agy is idle, out of copy mode, its box holds just `/exit` with the
   cursor after it, `> /exit` under it and `esc to cancel` below; otherwise
-  the typed text is erased in that same agy and nothing is entered.
+  the typed text is erased in that same agy while the cursor stands right
+  after it, and nothing is entered.
 - Measured on agy 1.5.28: plugin hooks run with the plugin root as cwd and
   agy as parent; SessionStart fires at a conversation's first message, not at
   TUI start; `/compact` fires PreInvocation and Stop (`fullyIdle`), also

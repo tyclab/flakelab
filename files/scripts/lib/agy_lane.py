@@ -453,18 +453,21 @@ def screen(pane):
     `> /exit` once /exit is typed. While agy takes input its cursor shows in the box, after `> ` and
     what is typed; a dialog or a viewer hides it.
     """
-    lines = [line.rstrip() for line in tmux("capture-pane", "-p", "-t", pane).splitlines()]
+    lines = [line.rstrip() for line in tmux("capture-pane", "-p", "-t", pane).split("\n")]
     shown, x, y = (tmux("display-message", "-p", "-t", pane, "#{cursor_flag} #{cursor_x} #{cursor_y}").split()
                    + ["", "", ""])[:3]
     rules = [index for index, line in enumerate(lines) if RULE.fullmatch(line.strip())]
     box = cursor = None
+    end = False
     if len(rules) >= 2 and rules[-1] - rules[-2] > 1 and lines[rules[-2] + 1].lstrip().startswith(">"):
-        first = rules[-2] + 1
-        box = "\n".join(line.strip() for line in lines[first:rules[-1]]).removeprefix(">").strip()
-        if shown == "1" and x.isdigit() and y.isdigit() and first <= int(y) < rules[-1]:
-            cursor = (int(x) - lines[first].index(">") - 2, int(y) - first)
+        first, last = rules[-2] + 1, rules[-1] - 1
+        box = "\n".join(line.strip() for line in lines[first:last + 1]).removeprefix(">").strip()
+        prompt = lines[first].index(">") + 2
+        if shown == "1" and x.isdigit() and y.isdigit() and first <= int(y) <= last:
+            cursor = (int(x) - prompt, int(y) - first)
+            end = int(y) == last and int(x) == len(lines[last])  # after the box's last character
     after = [line.strip() for line in lines[rules[-1] + 1:]] if rules else []
-    return {"box": box, "cursor": cursor, "after": after}
+    return {"box": box, "cursor": cursor, "end": end, "after": after}
 
 
 def tmux_state(lane):
@@ -514,7 +517,7 @@ def tmux_close(target):
     try:
         seen = screen(lane["pane"])
     except subprocess.CalledProcessError:
-        seen = {"box": None, "cursor": None, "after": []}
+        seen = {"box": None, "cursor": None, "end": False, "after": []}
     try:
         again = tmux_lane(lane["window"])  # last, nearest the Enter
     except Refusal:  # another conversation or a second pane
@@ -525,8 +528,8 @@ def tmux_close(target):
             or seen["cursor"] != (len("/exit"), 0)
             or not (seen["after"][:1] and seen["after"][0].startswith("> /exit"))
             or not any(line.startswith("esc to cancel") for line in seen["after"])):
-        # Erased only in the same agy, out of copy mode, whose cursor is in a box that ends in what was typed.
-        if same and not again["in_mode"] and seen["cursor"] and (seen["box"] or "").endswith("/exit"):
+        # Erased only in the same agy, out of copy mode, whose cursor stands right after what was typed.
+        if same and not again["in_mode"] and seen["end"] and (seen["box"] or "").endswith("/exit"):
             try:
                 keys(lane["pane"], *["BSpace"] * len("/exit"))
             except subprocess.CalledProcessError:  # the pane is gone
