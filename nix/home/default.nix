@@ -169,6 +169,7 @@ in
     ./herdr.nix
     ./prune.nix
     ./codex-cleanup.nix
+    ./agy-cleanup.nix
     ./lane-cleanup.nix
     ./tycswap.nix
     ./web.nix

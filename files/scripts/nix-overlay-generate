@@ -91,7 +91,7 @@ Value flags - each one overrides the matching user_data.yaml key:
                              added as origin, never pushed)
   --state-root <path>        shareable-state directory (flakelab.stateRoot);
                              never a git checkout
-  --state-transcripts <bool> also sync Claude transcripts and Codex sessions there
+  --state-transcripts <bool> also sync Claude, Codex and agy transcripts there
                              (flakelab.stateTranscripts; requires --state-root,
                              ignored without it)
 
