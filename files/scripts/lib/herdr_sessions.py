@@ -16,6 +16,7 @@ import time
 from types import SimpleNamespace
 import uuid
 
+import agy_lane
 import codex_threads as codex
 import herdr_launch_hold as admission
 import herdr_recovery as recovery
@@ -205,7 +206,8 @@ def terminal(core, row):
 
 
 def parent_record(store, explicit=None):
-    target = explicit or os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    target = (explicit or os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+              or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
     if target:
         try:
             return store.find(target, open_only=True)
@@ -440,20 +442,28 @@ def prompt_of(args):
 
 
 def start(args, store, here=False):
+    # Read once: a --prompt-file may be a stream, and the launcher may consume the record's brief
+    # before create() returns.
+    prompt = prompt_of(args)
     with recovery.creation_lock(store):
-        row = create(args, store, here)
+        row = create(args, store, here, prompt)
     if here:
         return supervised_launch(store, row["key"], initial=True)
+    if args.tool == "agy":
+        # Outside the creation lock: other starts need not wait for this one's first turn.
+        return agy_identity(store, row, bool(prompt.strip()), args.timeout)
     return row
 
 
-def create(args, store, here=False):
-    if args.tool not in ("claude", "codex"):
-        raise Refusal("Choose claude or codex")
+def create(args, store, here=False, prompt=None):
+    if args.tool not in ("claude", "codex", "agy"):
+        raise Refusal("Choose claude, codex or agy")
+    if args.tool == "agy" and getattr(args, "trust", False):
+        raise Refusal("--trust is for --start codex; flakelab adds agy's folder to its trustedWorkspaces")
     cwd = str(Path(args.directory or os.getcwd()).resolve())
     if not Path(cwd).is_dir():
         raise Refusal(f"No such directory: {cwd}")
-    prompt = prompt_of(args)
+    prompt = prompt_of(args) if prompt is None else prompt
     if args.tool == "codex":
         ensure_codex()
     parent = parent_record(store, args.parent)
@@ -504,6 +514,9 @@ def create(args, store, here=False):
         live = core.call("terminal.list", {})["terminals"]
         if any(item.get("name") == row["core_name"] for item in live):
             raise Refusal("A live Herdr terminal already has this name")
+        if args.tool == "agy":
+            # Before anything is saved or started: an invalid settings file refuses the start.
+            agy_lane.trust(cwd)
         store.put(row)
         if args.tool == "codex" and prompt.strip():
             command = [sys.executable, str(LIB / "codex_threads.py"), "start", "--cwd", cwd,
@@ -520,7 +533,7 @@ def create(args, store, here=False):
             row.update(json.loads(result.stdout))
             row["phase"] = "created"
             store.put(row)
-        elif args.tool == "claude":
+        elif args.tool in ("claude", "agy"):
             # The brief is consumed once, before native exec, and never read by recovery.
             row["initial_prompt"] = prompt
             row["phase"] = "created"
@@ -554,7 +567,28 @@ def create(args, store, here=False):
     return row
 
 
+def agy_identity(store, row, prompted, seconds):
+    """Wait for the launcher to save the conversation agy holds; the lane runs on, unless agy ended."""
+    deadline = time.monotonic() + seconds
+    while (prompted and not row.get("session") and row["open"] and row.get("phase") != "launch_failed"
+           and time.monotonic() < deadline):
+        time.sleep(0.25)
+        row = store.find(row["key"])
+    if row.get("session"):
+        return row
+    if row.get("phase") == "launch_failed":
+        raise Refusal(f"agy ended before it named a conversation: {row.get('launch_error')}; "
+                      f"flakelab sessions --close {row['name']} removes its record")
+    if not row["open"]:
+        raise Refusal(f"agy ended before it named a conversation (exit status {row.get('exit_code')})")
+    why = (f"agy named no conversation within {seconds:g} s" if prompted
+           else "agy names its conversation at its first message")
+    return {**row, "notice": f"{why}; the lane runs: flakelab sessions --state {row['name']}"}
+
+
 def native_argv(row, prompt=None, new=False):
+    if row["tool"] == "agy":
+        return agy_lane.argv(row.get("model"), row.get("effort"), prompt, None if new else row.get("session"))
     if row["tool"] == "codex":
         import herdr_codex
         if not row.get("session") and not new:
@@ -644,7 +678,9 @@ def launch(store, key, initial=False, leased=False):
                 raise Refusal("Saved native conversation ID is missing or invalid; recovery created nothing")
             if row["tool"] == "codex":
                 ensure_codex()
-            if not initial:
+            if not initial and row["tool"] == "agy":
+                native_argv(row)  # The saved conversation exists; agy would start a fresh one.
+            elif not initial:
                 if row["tool"] == "codex":
                     import herdr_codex
                     observed = herdr_codex.metadata(row["session"], allow_missing=True)
@@ -663,7 +699,7 @@ def launch(store, key, initial=False, leased=False):
                 if row["tool"] == "claude":
                     row = store.update(key, restore_input=herdr_claude.input_marker(row))
             prompt = None
-            if initial and row["phase"] == "created" and row["tool"] == "claude":
+            if initial and row["phase"] == "created" and row["tool"] in ("claude", "agy"):
                 prompt = row.get("initial_prompt", "")
             # The words after --start's --, as tmux passes them: to the first start, not to a resume.
             extra = row.get("initial_args", []) if initial and row["phase"] == "created" else []
@@ -679,7 +715,9 @@ def launch(store, key, initial=False, leased=False):
             args = native_argv(row, prompt, new=initial and row["phase"] == "created") + extra
             if row.get("restore_hold"):
                 admission.report()
-            child = subprocess.Popen(args, cwd=row["cwd"], env=clean_agent_env())
+            # agy may take its workspace from PWD: the folder trust() listed.
+            env = {**clean_agent_env(), "PWD": row["cwd"]} if row["tool"] == "agy" else clean_agent_env()
+            child = subprocess.Popen(args, cwd=row["cwd"], env=env)
             with store.edit() as rows:
                 rows[key].pop("restore_hold", None)
                 rows[key].pop("launch_error", None)
@@ -698,9 +736,12 @@ def launch(store, key, initial=False, leased=False):
                                for item in store.read()["sessions"].values()):
                             recovery.reconcile(store, labels, restore_terminal)
 
-            watcher = herdr_codex.follow(row["socket"], row["core"], tid, on_identity,
-                                        lambda error: store.update(key, identity_error=str(error)), stopped,
-                                        identity_reader=herdr_claude.current if row["tool"] == "claude" else None)
+            identity_error = lambda error: store.update(key, identity_error=str(error))
+            if row["tool"] == "agy":
+                watcher = agy_lane.follow(child.pid, on_identity, identity_error, stopped)
+            else:
+                watcher = herdr_codex.follow(row["socket"], row["core"], tid, on_identity, identity_error, stopped,
+                                            identity_reader=herdr_claude.current if row["tool"] == "claude" else None)
             try:
                 result = child.wait()
             except KeyboardInterrupt:
@@ -803,6 +844,8 @@ def inspect(row, core, store=None):
             raise Refusal(f"Terminal {row['terminal']} runs conversation {actual}; saved conversation "
                           f"{row['session']} still owns its workers. No command was sent.")
         result = herdr_claude.observe(row, info)
+    elif row["tool"] == "agy":
+        result = observe_agy(row, info)
     else:
         server = codex.Server()
         try:
@@ -838,10 +881,40 @@ def inspect(row, core, store=None):
             **result, **({"notice": notice} if notice else {})}
 
 
+def observe_agy(row, info):
+    observed = agy_lane.observe(info.get("pid"))
+    if row.get("session") and observed.get("session") not in (None, row["session"]):
+        raise Refusal(f"Terminal {row['terminal']} runs conversation {observed['session']}; saved conversation "
+                      f"{row['session']} still owns its workers. No command was sent.")
+    state = agy_lane.herdr_state(observed, info)
+    if observed["state"] == "exited":
+        # Its launcher, before agy starts or after it ended; a terminal Herdr gave a plain shell is no lane.
+        if not any(word.endswith("/herdr_sessions.py") for word in session_map.Procs().argv(info.get("pid"))):
+            raise Refusal(f"Terminal {row['terminal']} runs neither agy nor its flakelab launcher. No command was sent.")
+        state = "starting"
+    elif row.get("session") and not observed.get("session") and state == "idle":
+        # agy holds no conversation (yet, or a new one): not the saved one, so nothing is typed into it.
+        state = "starting"
+    status = info.get("status") if isinstance(info.get("status"), dict) else {}
+    return {"state": state, "native": {**{key: observed.get(key) for key in ("session", "pid", "start", "reason", "updated")},
+                                       "status": status.get("state")}}
+
+
 def message(row, core, text, steer=False):
     if not row["open"]:
         raise Refusal("This conversation is closed; no message was sent")
     state = inspect(row, core)
+    if row["tool"] == "agy":
+        # agy holds a message typed during a turn, or takes Enter as a dialog's answer.
+        if steer:
+            raise Refusal("agy takes a message only while idle; --steer is not supported. No message sent")
+        if state["state"] != "idle":
+            raise Refusal("No message sent while agy is " + state["state"])
+        # agy runs most slash commands without a turn, so no hook would report the lane idle again.
+        if text.lstrip().startswith("/"):
+            raise Refusal("agy runs a slash command without a turn; use --compact or --close, or type it "
+                          "in the terminal. No message sent")
+        return agy_lane.herdr_type(core, row, text, state["native"])
     if state["state"] not in ("idle", "working"):
         raise Refusal("No message sent while the agent is " + state["state"])
     if row["tool"] == "claude":
@@ -889,6 +962,8 @@ def compact(row, core):
     if row["tool"] == "claude":
         import herdr_claude
         return herdr_claude.lifecycle(row, core, "/compact")
+    if row["tool"] == "agy":
+        return agy_lane.herdr_type(core, row, "/compact", state["native"])
     server = codex.Server()
     try:
         if codex.state_of(server, codex.read(server, row["session"])) != "idle":
@@ -936,6 +1011,9 @@ def close(row, core, store):
                 final = inspect(current, core)
             if (phase == "closed" and not finished(final)) or (phase != "closed" and final["state"] != state["state"]):
                 raise Refusal("Close state changed; no close command was sent")
+            if row["tool"] == "agy" and state["state"] == "idle" and any(
+                    final["native"].get(field) != state["native"].get(field) for field in ("session", "pid", "start")):
+                raise Refusal("agy changed during close; /exit was not typed")
             if final["state"] == "held":
                 hold = current["restore_hold"]
                 expected = {field: hold.get(field) for field in ("pid", "start", "exe")}
@@ -945,6 +1023,8 @@ def close(row, core, store):
             if row["tool"] == "claude" and final["state"] == "held":
                 import herdr_supervisor
                 herdr_supervisor.assert_no_live_claude(current)
+            elif row["tool"] == "agy" and final["state"] == "held" and agy_lane.holder(row["session"]):
+                raise Refusal("Held agy's conversation runs in another agy; its terminal was not closed")
             elif row["tool"] == "codex" and final["state"] == "held":
                 server = codex.Server()
                 try:
@@ -956,6 +1036,7 @@ def close(row, core, store):
                 unchanged(rows[row["key"]])
                 no_workers(rows)
                 rows[row["key"]].update(open=False, phase=phase)
+            return final
 
     unchanged(row, requested)
     no_workers(store.read()["sessions"])
@@ -970,9 +1051,37 @@ def close(row, core, store):
         result = herdr_claude.lifecycle(row, core, "/exit", before_submit=lambda: intent("closing", pending_exit=True))
         # The launcher records closed only after wait() observes native exit.
         return {**result, "state": store.find(row["key"])["phase"]}
-    if row["tool"] == "claude":
+    if row["tool"] == "agy" and state["state"] == "idle":
+        def reopen():
+            # Only this close's own intent: a record the launcher closed on agy's exit stays closed.
+            with store.edit() as rows:
+                if rows[row["key"]].get("phase") == "closing":
+                    rows[row["key"]].update(open=True, phase="running")
+
+        final = intent("closing")
+        try:
+            # Herdr's idle precondition from what agy reported under the lock.
+            result = agy_lane.herdr_type(core, row, "/exit", final["native"], turn=False)
+        except RpcError:
+            reopen()  # Herdr typed nothing (a dialog opened since).
+            raise
+        # The launcher records closed once agy has exited.
+        deadline = time.monotonic() + 15
+        while store.find(row["key"])["phase"] == "closing" and time.monotonic() < deadline:
+            time.sleep(0.25)
+        if store.find(row["key"])["phase"] == "closing":
+            try:
+                info = terminal(core, row)
+            except Refusal:  # its terminal is gone, and agy with it
+                info = {}
+            running = info.get("state") == "live" and agy_lane.observe(info.get("pid"))["pid"]
+            if running:
+                reopen()
+                raise Refusal(f"agy has not exited after /exit; the lane stays open: flakelab sessions --read {row['name']}")
+        return {**result, "submitted": "/exit", "state": store.find(row["key"])["phase"]}
+    if row["tool"] in ("claude", "agy"):
         if row["restore_hold"].get("kind") != "launch_failure":
-            raise Refusal("This Claude conversation has no failed-launch hold")
+            raise Refusal(f"This {row['tool']} conversation has no failed-launch hold")
     else:
         check = codex.close_check(SimpleNamespace(id=row["session"], after_stop=False))
         if not check["finished"]:
@@ -988,6 +1097,15 @@ def wait(row, core, store, seconds):
     if seconds < 0:
         raise Refusal("--timeout must not be negative")
     deadline = time.monotonic() + seconds
+    if row["tool"] == "agy":
+        # agy's hooks write a file, which raises no Herdr event: poll.
+        while True:
+            result = inspect(row, core, store)
+            if result["state"] not in ("working", "starting"):
+                return result
+            if time.monotonic() >= deadline:
+                return {**result, "timeout": True}
+            time.sleep(0.5)
     # Subscribe before checking native state; a completion between them is queued.
     with for_record(row) as events:
         events.call("events.subscribe", {"terminal": row["terminal"]})
@@ -1054,7 +1172,7 @@ def tmux_lane(session):
                                 "-F", "#{@flakelab_session}"], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return bool({session, "claude:" + session} & set(marks.splitlines()))
+    return bool({session, "claude:" + session, "agy:" + session} & set(marks.splitlines()))
 
 
 def legacy(argv, store, capture=False):
@@ -1070,6 +1188,11 @@ FORWARDED = """\
                         hands <args> to the tool's first start, not to a resume
                         (not with --prompt, --prompt-file, --model, --effort,
                         --name or --trust)
+--start agy [dir]       agy in a new lead tab, after its folder is added to
+                        agy's trustedWorkspaces; --timeout bounds the wait for
+                        its conversation id. Its hooks (the flakelab plugin)
+                        tell idle from working: --send, --compact and --close
+                        type only while it is idle, and --steer is refused
 
 These work here too; where no Herdr record is meant, the tmux host answers:
   --attach [id|window]  a Herdr conversation in its terminal (hc attach); any
@@ -1160,8 +1283,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="flakelab sessions", description=__doc__, epilog=FORWARDED,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--start", dest="tool", choices=("claude", "codex"))
-    mode.add_argument("--here", dest="here", choices=("claude", "codex"))
+    mode.add_argument("--start", dest="tool", choices=("claude", "codex", "agy"))
+    mode.add_argument("--here", dest="here", choices=("claude", "codex", "agy"))
     mode.add_argument("--import-plan", metavar="FILE", help="check an explicit migration manifest without saving or launching")
     mode.add_argument("--import", dest="import_file", metavar="FILE", help="save a validated migration manifest; --open launches it separately")
     # The launcher's, recovery's and claude-wake-parked's own entries: not for a person to type.
