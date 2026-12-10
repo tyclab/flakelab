@@ -363,6 +363,18 @@ def settle_space(store, core, row):
     return keep_space(store, row, ensure_space(core, row))
 
 
+def follow_space(store, core, row):
+    """A lead whose saved space is gone moves as create() places one: record, doc, then its live terminal's
+    label, since the app shows a terminal in its herdr.space and adds an unknown id unnamed."""
+    if row.get("parent") or target_space(core.call("doc.get", {"name": "herdr-app"})["value"] or {},
+                                         row) == space_of(row):
+        return row
+    moved = settle_space(store, core, row)
+    if row.get("terminal") and core.call("terminal.get", {"terminal": row["terminal"]}).get("state") == "live":
+        core.call("terminal.label", {"terminal": row["terminal"], "labels": {"herdr.space": space_of(moved)}})
+    return moved
+
+
 def settled(store, core, row):
     """settle_space(); a doc that cannot be written leaves a note, and the terminal starts all the same."""
     try:
@@ -727,6 +739,7 @@ def reconcile(store, expected=None):
         for result in results:
             row = store.find(result["key"])
             if result["state"] in ("restored", "reused"):
+                row = follow_space(store, core, row)
                 row = keep_space(store, row, layout(core, row))
             if row["open"] and row.get("restore_hold"):
                 result.update(state="held", **hold_summary(row))
@@ -1004,6 +1017,7 @@ def snapshot(store, open_views=False):
             with for_record(row) as core:
                 observed = inspect(row, core, store)
                 if open_views:
+                    row = follow_space(store, core, row)
                     row = keep_space(store, row, layout(core, row))
                 if observed["state"] == "exited":
                     info = observed["herdr"]

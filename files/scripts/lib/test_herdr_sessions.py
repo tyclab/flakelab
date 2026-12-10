@@ -772,16 +772,40 @@ class Sessions(unittest.TestCase):
                 self.assertNotIn(saved, self.spaces())
         self.assertEqual(self.spaces()[LEAD_SPACE]["name"], "Lead title")
 
-    def test_a_saved_space_that_is_gone_and_not_flakelabs_falls_back_at_open(self):
+    def open_with_closed_space(self):
+        """--open over this lead, its saved space closed; the record's space at each doc write and label."""
         self.lead_home()
         self.store.update(self.row["key"], parent=None, parent_key=None, space="sp-closed", caller=lead_caller(),
                           tool="claude")
+        self.core.info["labels"]["herdr.space"] = "sp-closed"
+        original, order = self.core.call, []
+
+        def recording(method, params):
+            if method in ("doc.set", "terminal.label"):
+                in_doc = LEAD_SPACE in {item["id"] for item in (params.get("value") or self.core.document["value"])["spaces"]}
+                order.append((method, self.store.find(self.row["key"])["space"], in_doc))
+            return original(method, params)
+
         with patch.object(hs, "reconcile", return_value=[]), patch.object(hs, "for_record", return_value=self.core), \
-                patch.object(herdr_claude, "observe", return_value={"state": "idle"}, create=True):
+                patch.object(herdr_claude, "observe", return_value={"state": "idle"}, create=True), \
+                patch.object(self.core, "call", side_effect=recording):
             hs.snapshot(self.store, open_views=True)
+        return order
+
+    def test_a_saved_space_that_is_gone_and_not_flakelabs_falls_back_at_open(self):
+        order = self.open_with_closed_space()
         self.assertEqual(self.store.find(self.row["key"])["space"], LEAD_SPACE)
         self.assertNotIn("sp-closed", self.spaces())
         self.assertEqual([tab["id"] for tab in self.spaces()[LEAD_SPACE]["tabs"]], ["lead-" + self.row["key"]])
+        # As create() places a lane: the record, then the space in the doc, then the live terminal's label.
+        self.assertEqual(self.core.info["labels"]["herdr.space"], LEAD_SPACE)
+        self.assertEqual(order[:2], [("doc.set", LEAD_SPACE, True), ("terminal.label", LEAD_SPACE, True)])
+
+    def test_a_finished_terminal_is_not_relabelled_when_its_space_falls_back(self):
+        self.core.info.update(state="finished", reason="exited", exit_code=0)
+        order = self.open_with_closed_space()
+        self.assertNotIn("terminal.label", [method for method, *_ in order])
+        self.assertEqual(self.core.info["labels"]["herdr.space"], "sp-closed")
 
     def test_here_takes_no_space_choice_and_removes_nothing(self):
         empty = "flakelab-lead-claude-aaaaaaaa"
