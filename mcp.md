@@ -77,8 +77,11 @@ that server's row says `"agy": "present"` or `"absent"`. Every other entry
 that runs `flakelab mcp connect`, and each plugin server, gets an agy row:
 `configured`, `agy-server-disabled`, `agy-command-missing`,
 `agy-server-not-served` (connect refuses that name) or
-`agy-plugin-server-missing`. A file agy cannot read is one
-`agy-client-config-invalid` row.
+`agy-plugin-server-missing`. A plugin server is `agy-server-disabled` too when
+`agy mcp disable` turned it off: agy records that in its own file, under the
+server's full name. A file agy cannot read makes the row of each helper server
+with `agyEnabled` `agy-client-config-invalid`, or is one such row when there is
+none.
 
 ## Headless browser
 
