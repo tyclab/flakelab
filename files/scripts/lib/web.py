@@ -20,7 +20,8 @@ The terminal: with FLAKELAB_WEB_TERMINAL_SOCKET set, ttyd listens on that
 Unix socket with no credential of its own and this server is its only door.
 POST /api/terminal, with the bearer, issues a session cookie scoped to
 /terminal (HttpOnly, SameSite=Strict, 12 hours); /terminal/ and everything
-under it is then tunnelled to the socket as it came, WebSocket included. A
+under it is then tunnelled to the socket as it came, WebSocket included (an
+upgrade request must carry one Origin matching Host and this server's port). A
 token rotation ends every session.
 
 Environment (set by the zsh wrapper):
@@ -64,6 +65,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_explorer
@@ -345,8 +347,49 @@ class Handler(BaseHTTPRequestHandler):
     def is_terminal(self, path) -> bool:
         return path == "/terminal" or path.startswith("/terminal/")
 
+    def is_upgrade(self) -> bool:
+        conn = ",".join(self.headers.get_all("Connection") or [])
+        tokens = {part.strip().lower() for part in conn.split(",")}
+        return "upgrade" in tokens or bool(self.headers.get_all("Upgrade"))
+
+    def origin_ok(self) -> bool:
+        """An upgrade to the terminal must carry one http Origin matching Host
+        and this server's listening port: cookies scope by host, not port, so a
+        page on another port of the same host must not open ttyd's WebSocket."""
+        hosts = self.headers.get_all("Host") or []
+        origins = self.headers.get_all("Origin") or []
+        if len(hosts) != 1 or len(origins) != 1:
+            return False
+        host_raw, origin = hosts[0].strip(), origins[0].strip()
+        if not host_raw or not origin or any(c.isspace() for c in host_raw + origin):
+            return False
+        try:
+            h = urlsplit("//" + host_raw)
+            o = urlsplit(origin)
+            host_port, origin_port = h.port, o.port
+        except ValueError:
+            return False
+        if o.scheme != "http" or h.netloc.endswith(":") or o.netloc.endswith(":"):
+            return False
+        if any((o.username is not None, o.password is not None, o.path, o.query, o.fragment)):
+            return False
+        if any((h.username is not None, h.password is not None, h.path, h.query, h.fragment)):
+            return False
+        if not o.hostname or not h.hostname:
+            return False
+        expected_port = self.server.server_address[1]
+        return (
+            o.hostname == h.hostname
+            and (80 if host_port is None else host_port) == expected_port
+            and (80 if origin_port is None else origin_port) == expected_port
+        )
+
     def tunnel(self):
         """This request, then the bytes both ways, to ttyd on its socket."""
+        upgrade = self.is_upgrade()
+        if upgrade and not self.origin_ok():
+            self.send_json(403, {"error": "unexpected Origin"})
+            return
         up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             up.settimeout(5)
@@ -355,7 +398,6 @@ class Handler(BaseHTTPRequestHandler):
             up.close()
             self.send_json(502, {"error": "the terminal is not running"})
             return
-        upgrade = "upgrade" in self.headers.get("Connection", "").lower()
         head = [f"{self.command} {self.path} {self.request_version}"]
         for k, v in self.headers.items():
             if k.lower() == "cookie":
