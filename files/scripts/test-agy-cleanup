@@ -22,6 +22,12 @@ excludes() { [[ "$2" != *"$3"* ]] && ok "$1" || bad "$1 (unexpected: $3)" }
 present()  { [[ -e "$2" ]] && ok "$1" || bad "$1 (gone: ${2:t})" }
 absent()   { [[ ! -e "$2" ]] && ok "$1" || bad "$1 (still there: ${2:t})" }
 
+# agy's conversation list is a SQLite database the cases build with it.
+if ! command -v sqlite3 > /dev/null 2>&1; then
+  print -r -u2 -- "  FAIL sqlite3 is required to run this suite"
+  exit 1
+fi
+
 BASE="$(mktemp -d)"
 trap 'chmod -R u+w "${BASE}" 2> /dev/null; rm -rf "${BASE}"' EXIT
 
@@ -107,8 +113,12 @@ conversation() {
   touch -d "@$(( NOW - ${3:-30} * 86400 ))" -- "${t}" "${AG}/conversations/$1".db{,-wal,-shm}
 }
 
-# synced <id>: its state-root copy, byte for byte, as the push leg leaves it.
-synced() { cp -- "$(tx "$1")" "${ST}/$1.jsonl" }
+# synced <id>: its state-root copy, byte for byte, and the metadata beside it,
+# as the push leg leaves them.
+synced() {
+  cp -- "$(tx "$1")" "${ST}/$1.jsonl"
+  print -r -- '{"workspaces":["/work/project"],"parent":null}' > "${ST}/$1.meta.json"
+}
 
 run() {
   OUT="$(env FLAKELAB_HOME_DIR="${H}" FLAKELAB_STATE_ROOT="${S}" FLAKELAB_PROC_ROOT="${P}" \
@@ -356,6 +366,95 @@ RUN_PATH="${NOAGY_PATH}" run
 check   "the run exits 0"                       "${RC}" "0"
 absent  "the brain folder goes"                 "${AG}/brain/${ID1}"
 check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
+
+# listed [<id>...]: agy's conversation_summaries.db, in WAL mode as agy keeps it,
+# with a row for each id.
+listed() {
+  local sql="PRAGMA journal_mode=wal; CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY,
+    workspace_uris TEXT, parent_conversation_id TEXT);" id
+  for id in "$@"; do sql+="INSERT INTO conversation_summaries VALUES ('${id}', '[]', '');"; done
+  sqlite3 "${AG}/conversation_summaries.db" "${sql}" > /dev/null
+}
+
+print -r -- "a conversation agy's list names waits for its metadata beside the copy"
+fresh
+conversation "${ID1}" "${OLD}"
+synced "${ID1}"
+listed "${ID1}"
+rm -f -- "${ST}/${ID1}.meta.json"
+run
+check   "the run exits 0"                       "${RC}" "0"
+present "the database stays"                    "${AG}/conversations/${ID1}.db"
+present "and the brain folder"                  "${AG}/brain/${ID1}"
+check   "agy is not called"                     "${CALLS}" ""
+check   "it counts as unsynced"                 "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+: > "${ST}/${ID1}.meta.json"
+run
+present "an empty metadata file is none"        "${AG}/conversations/${ID1}.db"
+print -r -- '{"workspaces":[],"parent":null}' > "${BASE}/elsewhere.json"
+rm -f -- "${ST}/${ID1}.meta.json"
+ln -s -- "${BASE}/elsewhere.json" "${ST}/${ID1}.meta.json"
+run
+present "nor is a link"                         "${AG}/conversations/${ID1}.db"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+rm -f -- "${ST}/${ID1}.meta.json"
+for bad in '{bad' 'null' '{}' '{"workspaces":"corrupt","parent":null}' '{"workspaces":["/work"],"parent":123}' \
+  '{"workspaces":["relative"],"parent":null}' '{"workspaces":[]}' unreadable; do
+  if [[ "${bad}" == unreadable ]]; then
+    print -r -- '{"workspaces":["/work/project"],"parent":null}' > "${ST}/${ID1}.meta.json"
+    chmod 000 "${ST}/${ID1}.meta.json"
+  else
+    print -r -- "${bad}" > "${ST}/${ID1}.meta.json"
+  fi
+  run
+  chmod 600 "${ST}/${ID1}.meta.json"
+  present "metadata ${bad} is none either"      "${AG}/conversations/${ID1}.db"
+  check   "and agy is not called"               "${CALLS}" ""
+done
+rm -f -- "${ST}/${ID1}.meta.json"
+synced "${ID1}"
+run
+absent  "with it, the conversation goes"        "${AG}/brain/${ID1}"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
+
+print -r -- "a conversation agy's list does not name goes without metadata, its database there or not"
+fresh
+conversation "${ID1}" "${OLD}"
+conversation "${ID2}" "${OLD}"
+synced "${ID1}"
+synced "${ID2}"
+rm -f -- "${ST}/${ID1}.meta.json" "${ST}/${ID2}.meta.json" "${AG}/conversations/${ID2}".db{,-wal,-shm}
+listed
+run
+check   "the run exits 0"                       "${RC}" "0"
+absent  "one with its database goes"            "${AG}/conversations/${ID1}.db"
+absent  "and its brain folder"                  "${AG}/brain/${ID1}"
+absent  "one whose database is gone goes too"   "${AG}/brain/${ID2}"
+check   "the counts"                            "${OUT}" "agy-cleanup: scanned=2 deleted=2 kept_unsynced=0 kept_young=0"
+present "the copies stay"                       "${ST}/${ID1}.jsonl"
+
+print -r -- "an unreadable conversation list keeps every conversation without metadata and fails the run"
+for broken in file link; do
+  fresh
+  conversation "${ID1}" "${OLD}"
+  conversation "${ID2}" "${OLD}"
+  synced "${ID1}"
+  synced "${ID2}"
+  rm -f -- "${ST}/${ID2}.meta.json"
+  if [[ "${broken}" == file ]]; then
+    print -r -- "not a database" > "${AG}/conversation_summaries.db"
+  else
+    listed
+    mv -- "${AG}/conversation_summaries.db" "${BASE}/case/list.db"
+    ln -s -- "${BASE}/case/list.db" "${AG}/conversation_summaries.db"
+  fi
+  run
+  check   "${broken}: the run exits 1"            "${RC}" "1"
+  absent  "one with its metadata goes"            "${AG}/brain/${ID1}"
+  present "one without stays"                     "${AG}/conversations/${ID2}.db"
+  check   "the counts"                            "${OUT}" "agy-cleanup: scanned=2 deleted=1 kept_unsynced=1 kept_young=0"
+  check   "stderr says why without a path"        "${ERR}" "agy-cleanup: agy's conversation list cannot be read; conversations without their metadata stay"
+done
 
 print -r -- "a database without a transcript stays: there is no copy to prove"
 fresh

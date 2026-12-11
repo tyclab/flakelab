@@ -548,6 +548,7 @@
           shellcheck
           zsh
           jq
+          sqlite
           gnumake
         ];
         # To stderr, or the banner prefixes what `nix develop -c <cmd>` prints.

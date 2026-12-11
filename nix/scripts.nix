@@ -526,6 +526,8 @@ rec {
         # Load-bearing: without gitleaks and jq the gate writes nothing to the state root.
         pkgs.gitleaks
         pkgs.jq
+        # Reads agy's conversation_summaries.db for each conversation's <uuid>.meta.json.
+        pkgs.sqlite
       ]
     }:$PATH
     exec ${zsh} ${s}/nix-backup "$@"

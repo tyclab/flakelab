@@ -183,6 +183,12 @@ rules and the measured behaviour the code does not show.
 - Never add a pull or restore leg for agy transcripts: a transcript without
   its database is no conversation agy can open, and no pull is what keeps a
   cleaned conversation gone.
+- A conversation's workspace folders and parent exist only in its row of
+  agy's `conversation_summaries.db`, which `agy conversations clean` deletes:
+  keep a conversation that list names until its `<uuid>.meta.json` is in the
+  state root, and decide that from the list itself. Read it with
+  `sqlite3 -readonly`, never `immutable=1`, which misses what a running agy
+  holds in its write-ahead log.
 
 ## gitchecker and gitcleaner
 

@@ -1200,7 +1200,17 @@ pull_transcript_tree() {
 # every run until a ruling frees it, and a partially-redacted transcript stops
 # re-warning about already-held findings until it grows again. An unreadable
 # source falls through to staging, where the existing failure paths name it.
+# TX_COPIED gets the path below TX_STATE of each copy the run found current or
+# placed: not one of a transcript it skipped, through a link or held back whole.
+typeset -ga TX_COPIED=()
 backup_transcripts() {
+  TX_COPIED=()
+  backup_transcript_copies
+  [[ "${TX_KIND}" == agy ]] && write_agy_meta
+  return 0
+}
+
+backup_transcript_copies() {
   local -a srcs=() dsts=() found rels
   local dst src_lines dst_lines
   local -i unchanged=0 i
@@ -1216,6 +1226,7 @@ backup_transcripts() {
       && transcript_lines "${dst}" && dst_lines="${REPLY}" \
       && (( src_lines <= dst_lines )); then
       unchanged=$(( unchanged + 1 ))
+      TX_COPIED+=("${rels[i]}")
       continue
     fi
     srcs+=("${found[i]}")
@@ -1265,6 +1276,7 @@ backup_transcripts() {
     # The held entry names the LIVE transcript: the staging tree is gone by the review.
     if gate_redact_transcript "${staged}" "${findings}" "${candidate}" "${held_file}" "" "${srcs[i]}" "${name}"; then
       sync_transcript "${candidate}" "${dsts[i]}"
+      { ${DRY_RUN} || [[ -f "${dsts[i]}" ]] } && TX_COPIED+=("${dsts[i]#${TX_STATE}/}")
       if (( GATE_REDACT_HELD > 0 )); then
         GATE_HELD_COUNT=$(( GATE_HELD_COUNT + GATE_REDACT_COUNTABLE ))
         if ${DRY_RUN}; then
@@ -1302,6 +1314,105 @@ backup_transcripts() {
       log_info "Transcripts: ${#srcs} staged and scanned, ${unchanged} unchanged, $(( phase_ended - phase_started ))s"
     fi
   fi
+  return 0
+}
+
+# No agy transcript record names its conversation's workspace folders or its
+# parent: agy keeps both in conversation_summaries.db. Beside each copy in
+# TX_COPIED goes <uuid>.meta.json, {"workspaces":[<path>,...],"parent":<uuid>|null},
+# the folders in agy's order (its file:// URIs decoded), read with sqlite3
+# -readonly, which sees what a running agy committed to its write-ahead log.
+# Grow-only and written in one rename when it changes: a known list or parent
+# is never emptied, and a file that cannot be read is reported, never replaced.
+# A row that cannot be read fails its own conversation's file only.
+# AGY_META_SHAPE (jq -s, $re SIDE_UUID_RE) is the one shape a metadata file
+# passes, here, in agy-cleanup and in tycmcp's agy.meta.
+AGY_META_SHAPE='length == 1 and (.[0] | type == "object" and has("workspaces") and has("parent")
+  and (.workspaces | type == "array" and all(.[]; type == "string" and startswith("/")))
+  and (.parent == null or (.parent | type == "string" and length == 36 and test($re))))'
+agy_meta_valid() { jq -e -s --arg re "${SIDE_UUID_RE}" "${AGY_META_SHAPE}" > /dev/null 2>&1 }
+write_agy_meta() {
+  (( ${#TX_COPIED} )) || return 0
+  local db="${TX_HOME:h}/conversation_summaries.db"
+  if [[ -L "${db}" || -L "${db}-wal" || -L "${db}-shm" ]]; then
+    record_failure "agy's conversation list is a link, not read; no conversation metadata written this run"
+    return 0
+  fi
+  [[ -e "${db}" ]] || return 0
+  if [[ ! -f "${db}" ]]; then
+    record_failure "agy's conversation list is not a file, not read; no conversation metadata written this run"
+    return 0
+  fi
+  if (( ! ${+commands[sqlite3]} || ! ${+commands[jq]} )); then
+    record_failure "agy conversation metadata: sqlite3 or jq is not on PATH; none written this run"
+    return 0
+  fi
+  local rows lines
+  if ! rows="$(sqlite3 -readonly -json -cmd '.timeout 5000' "${db}" \
+    'SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries' 2> /dev/null)" \
+    || ! lines="$(print -r -- "${rows:-[]}" | jq -r --arg re "${SIDE_UUID_RE}" '
+      .[] | (.conversation_id | strings | select(length == 36 and test($re))) as $id
+      | "\($id) \(try ({
+          workspaces: ((.workspace_uris // "") | if . == "" then [] else fromjson end
+            | if type == "array" then . else error("not a list") end
+            | [.[] | strings | select(startswith("file:///")) | ltrimstr("file://") | @urid]),
+          parent: ((.parent_conversation_id // "") | if . == "" then null elif length == 36 and test($re) then .
+            else error end)
+        } | tojson) catch "!")"' 2> /dev/null)"; then
+    record_failure "Could not read agy's conversation list; no conversation metadata written this run"
+    return 0
+  fi
+  local -A meta=()
+  local line rel id json old dst tmp
+  local -i written=0
+  for line in "${(@f)lines}"; do
+    [[ -n "${line}" ]] && meta[${line%% *}]="${line#* }"
+  done
+  for rel in "${TX_COPIED[@]}"; do
+    id="${rel%.jsonl}"
+    tmp=""
+    json="${meta[${id}]:-}"
+    [[ -n "${json}" ]] || continue
+    dst="${TX_STATE}/${id}.meta.json"
+    if [[ "${json}" == "!" ]]; then
+      record_failure "agy's conversation list holds a row that cannot be read; no metadata for ${id}"
+      continue
+    fi
+    if [[ -L "${dst}" ]]; then
+      record_failure "agy conversation metadata is a link, left as it is: ${dst}"
+      continue
+    fi
+    if [[ -e "${dst}" ]]; then
+      if ! old="$(cat -- "${dst}" 2> /dev/null)"; then
+        record_failure "agy conversation metadata cannot be read, left as it is: ${dst}"
+        continue
+      fi
+      [[ "${json}" == "${old}" ]] && continue
+      if ! agy_meta_valid <<< "${old}" || ! json="$(jq -cn --argjson new "${json}" --argjson old "${old}" '{
+        workspaces: (if ($new.workspaces | length) > 0 then $new.workspaces else ($old.workspaces // []) end),
+        parent: ($new.parent // $old.parent)
+      }' 2> /dev/null)"; then
+        record_failure "agy conversation metadata is not flakelab's JSON, left as it is: ${dst}"
+        continue
+      fi
+      [[ "${json}" == "${old}" ]] && continue
+    fi
+    if ${DRY_RUN}; then
+      log_dry "Would write ${dst}"
+      written=$(( written + 1 ))
+      continue
+    fi
+    if ! tmp="$(mktemp)" || ! print -r -- "${json}" > "${tmp}" || ! place_atomically "${tmp}" "${dst}"; then
+      [[ -n "${tmp}" ]] && rm -f -- "${tmp}"
+      record_failure "Could not write agy conversation metadata: ${dst}"
+      continue
+    fi
+    rm -f -- "${tmp}"
+    chmod 600 "${dst}" 2> /dev/null || record_failure "Cannot set mode 600 on ${dst}"
+    written=$(( written + 1 ))
+    STATE_WROTE=true
+  done
+  (( written > 0 )) && log_info "agy conversation metadata: ${written} written"
   return 0
 }
 
