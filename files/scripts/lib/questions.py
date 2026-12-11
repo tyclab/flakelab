@@ -1,5 +1,6 @@
-"""Shared stdio MCP question tool for Claude, Codex and agy, and the hook that sends Claude Code's own
-question dialog to the same inbox; no background observer."""
+"""Shared stdio MCP question tool for Claude, Codex and agy, the hook that sends Claude Code's own question
+dialog to the same inbox, and the hook that asks there before agy prompts for an MCP tool; no background
+observer."""
 
 import itertools
 import json
@@ -780,6 +781,142 @@ class DialogHook:
             self.mark(marker, False)
 
 
+class ToolHook:
+    """agy's PreToolUse hook on MCP tool calls; the hook's JSON on stdin, its decision on stdout.
+
+    agy asks in its terminal before an MCP tool no allow rule covers, and nothing outside that terminal can
+    answer the prompt. The hook runs before it: such a call goes to the inbox with its whole arguments and the
+    options Allow once and Deny, and the answer is the decision, `auto_approve` or `deny`. A reply that is
+    neither option denies the call and reaches the agent as the reason.
+
+    Every other end answers `allow`, which leaves the call to agy and so to its own rules and prompt: a call
+    that is no MCP call or that a rule in agy's settings allows, an agy that cannot prompt (print mode refuses
+    such a call itself) or never does (always-proceed), a call too long for a record, an inbox that is
+    unreachable or ended the record, and the inbox lifetime. While the hook waits agy shows no prompt.
+    """
+
+    ALLOW = {"decision": "allow"}
+    APPROVE = ("allow once", "allow", "yes")
+    OPTIONS = ["Allow once", "Deny"]
+    # Print mode refuses such a call itself, the next never prompts, the last replaces the rules read here.
+    NO_PROMPT = {"-p", "--print", "--prompt", "--dangerously-skip-permissions", "--settings"}
+
+    def __init__(self, agent, output=sys.stdout, transport=Transport, interval=3, timeout=1500, outage=60,
+                 settings=None, argv=None, signals=()):
+        self.agent, self.output, self.transport, self.signals = agent, output, transport, signals
+        self.interval, self.timeout, self.outage = interval, timeout, outage
+        self.settings = Path(settings or Path.home() / ".gemini/antigravity-cli/settings.json")
+        self.argv = argv or self.parent_argv
+
+    @staticmethod
+    def parent_argv():
+        """The command line of the agy that started the hook (measured on 1.5.29: its direct parent)."""
+        try:
+            return [part.decode(errors="replace")
+                    for part in Path(f"/proc/{os.getppid()}/cmdline").read_bytes().split(b"\0") if part]
+        except OSError:
+            return []
+
+    @staticmethod
+    def call(event):
+        """(server, tool, arguments, eager name) of an MCP call, None for any other tool."""
+        call = event.get("toolCall")
+        name, args = (call.get("name"), call.get("args")) if isinstance(call, dict) else (None, None)
+        args = args if isinstance(args, dict) else {}
+        if name == "call_mcp_tool":
+            server, tool = args.get("ServerName"), args.get("ToolName")
+            if isinstance(server, str) and isinstance(tool, str) and server and tool:
+                return server, tool, args.get("Arguments"), None
+        elif isinstance(name, str) and name.startswith("mcp_"):
+            return None, None, args, name  # eager: mcp_<server>_<tool>, and either may hold an underscore
+        return None
+
+    def asks(self, server, tool, eager):
+        """Would agy prompt for this call? No where a rule of its settings decides it, where it never prompts,
+        or where that cannot be read."""
+        argv = self.argv()
+        if not argv or Path(argv[0]).name != "agy" or {a.split("=", 1)[0] for a in argv[1:]} & self.NO_PROMPT:
+            return False
+        try:
+            settings = json.loads(self.settings.read_text())
+            rules = settings["permissions"]["allow"] + settings["permissions"].get("deny", [])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        if settings.get("toolPermission") == "always-proceed":
+            return False
+        for rule in rules:
+            if not isinstance(rule, str) or not rule.startswith("mcp(") or not rule.endswith(")"):
+                continue
+            target = rule[4:-1]
+            if target == "*":
+                return False
+            rule_server, _, rule_tool = target.partition("/")
+            if eager is None and rule_server == server and rule_tool in ("*", tool):
+                return False
+            if eager is not None and (eager == f"mcp_{rule_server}_{rule_tool}"
+                                      or (rule_tool == "*" and eager.startswith(f"mcp_{rule_server}_"))):
+                return False
+        return True
+
+    def decide(self, event):
+        found = self.call(event)
+        if found is None or not self.asks(found[0], found[1], found[3]):
+            return self.ALLOW
+        server, tool, arguments, eager = found
+        cwd, conversation = event.get("cwd"), event.get("conversationId")
+        where = cwd if isinstance(cwd, str) and cwd else project()
+        question = (f"agy {Path(where).name or where}: allow {eager or f'{server}/{tool}'}?\n"
+                    + json.dumps(arguments, ensure_ascii=False))
+        if len(question) > 12000:
+            return self.ALLOW
+        auth = {"id": str(uuid.uuid4()), "token": secrets.token_hex(32)}
+        create = {**auth, "op": "create", "question": question, "options": self.OPTIONS,
+                  "context": f"flakelab sessions --attach {conversation}" if isinstance(conversation, str) else "",
+                  "agent": self.agent, "project": where, "host": socket.gethostname()}
+        parent, deadline = os.getppid(), time.monotonic() + self.timeout
+        transport, created, down_since, answer = None, False, None, None
+        try:
+            transport = self.transport()
+            while time.monotonic() < deadline and os.getppid() == parent:
+                try:
+                    reply = transport.post({**auth, "op": "poll"} if created else create)
+                    created, down_since = True, None
+                    if reply["status"] == "answered":
+                        answer = str(reply["answer"]).strip()
+                        break
+                    if reply["status"] != "pending":
+                        return self.ALLOW
+                except ConnectionError:
+                    down_since = down_since or time.monotonic()
+                    if not created or time.monotonic() - down_since > self.outage:
+                        return self.ALLOW
+                time.sleep(self.interval)
+            if answer is None:
+                return self.ALLOW
+            if answer.lower() in self.APPROVE:
+                return {"decision": "auto_approve", "reason": "Allowed once from the question inbox."}
+            return {"decision": "deny", "reason": "Denied from the question inbox." if answer.lower() == "deny"
+                    else f"Not run. The operator answered from the question inbox: {answer}"}
+        finally:
+            # A second stop signal must not cut this short and leave a push on the phone.
+            for number in self.signals:
+                signal.signal(number, signal.SIG_IGN)
+            if transport:
+                try:
+                    transport.post({**auth, "op": "cancel" if answer is None else "delivered"}, timeout=5)
+                except (ConnectionError, ValueError):
+                    pass
+
+    def run(self, source=sys.stdin):
+        decision = self.ALLOW
+        try:
+            decision = self.decide(json.load(source))
+        except (ValueError, ConnectionError, KeyError, TypeError, AttributeError, OSError):
+            pass  # an event that is not one, an inbox that rejects the record or is not configured
+        self.output.write(json.dumps(decision) + "\n")
+        self.output.flush()
+
+
 SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
@@ -795,7 +932,12 @@ if __name__ == "__main__":
         for number in SIGNALS:
             signal.signal(number, stop)
         DialogHook(os.environ.get("FLAKELAB_QUESTIONS_AGENT", "claude"), signals=SIGNALS).run()
+    elif sys.argv[1:] == ["--agy-tool"]:
+        # agy stops a hook whose turn was cancelled: leave through the clean-up, which takes the push down.
+        for number in SIGNALS:
+            signal.signal(number, stop)
+        ToolHook(os.environ.get("FLAKELAB_QUESTIONS_AGENT", "agy"), signals=SIGNALS).run()
     elif sys.argv[1:]:
-        sys.exit("usage: flakelab-questions [--ask | --hook]")
+        sys.exit("usage: flakelab-questions [--ask | --hook | --agy-tool]")
     else:
         Server(os.environ.get("FLAKELAB_QUESTIONS_AGENT", "agent")).run()

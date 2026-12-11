@@ -1172,5 +1172,156 @@ class DialogHookTests(unittest.TestCase):
         self.assertIn("second line the recommendation", questions.INSTRUCTIONS)
 
 
+class ToolHookTests(unittest.TestCase):
+    """agy's PreToolUse hook: an MCP call agy would prompt for is decided from the inbox; every other end
+    answers allow, which leaves the call to agy."""
+
+    ARGS = {"project_id": "group/repo", "body": "Fixed in 1a2b3c — see the \"notes\"."}
+    QUESTION = 'agy repo: allow hub/save_note?\n' + json.dumps(ARGS, ensure_ascii=False)
+
+    def setUp(self):
+        self.inbox, self.output = InboxFake(), io.StringIO()
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.settings = Path(self.dir.name) / "settings.json"
+        self.rules("mcp(hub/list_notes)", "command(git status)")
+        self.argv = ["agy", "--model", "some-model", "-i", "use -p for nothing"]
+
+    def rules(self, *allow, **more):
+        self.settings.write_text(json.dumps({"permissions": {"allow": list(allow)}, **more}))
+
+    def event(self, tool="save_note", server="hub", **extra):
+        return {"hookEventName": "PreToolUse", "conversationId": "0f1a7316-b4c8-4ae4-a724-884beade03d4",
+                "cwd": "/work/repo", "stepIdx": 7, "toolCall": {"id": "t1", "name": "call_mcp_tool", "args": {
+                    "ServerName": server, "ToolName": tool, "Arguments": self.ARGS}}, **extra}
+
+    def hook(self, **options):
+        return questions.ToolHook("agy", self.output, lambda: self.inbox, interval=0.001, settings=self.settings,
+                                  argv=lambda: self.argv, **{"timeout": 1, **options})
+
+    def decision(self, event=None, **options):
+        self.output.seek(0)
+        self.output.truncate()
+        self.hook(**options).run(io.StringIO(json.dumps(self.event() if event is None else event)))
+        return json.loads(self.output.getvalue())
+
+    def test_an_allowed_answer_approves_the_call_and_the_record_carries_it_whole(self):
+        self.inbox.answers = {self.QUESTION: "Allow once"}
+        self.assertEqual(self.decision()["decision"], "auto_approve")
+        create, = self.inbox.ops("create")
+        self.assertEqual((create["question"], create["options"]), (self.QUESTION, ["Allow once", "Deny"]))
+        self.assertEqual((create["agent"], create["project"]), ("agy", "/work/repo"))
+        self.assertEqual(create["context"], "flakelab sessions --attach 0f1a7316-b4c8-4ae4-a724-884beade03d4")
+        self.assertEqual((self.inbox.statuses(), self.inbox.ops("cancel")), (["delivered"], []))
+
+    def test_a_typed_yes_approves_and_any_other_reply_denies_with_its_words(self):
+        for reply in ("Yes", "Yes\n", "Allow ", "allow once"):
+            self.inbox.answers = {self.QUESTION: reply}
+            self.assertEqual(self.decision()["decision"], "auto_approve", reply)
+        self.inbox.answers = {self.QUESTION: "Deny"}
+        self.assertEqual(self.decision(), {"decision": "deny", "reason": "Denied from the question inbox."})
+        self.inbox.answers = {self.QUESTION: "use the other project"}
+        denied = self.decision()
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn("use the other project", denied["reason"])
+
+    def test_a_call_agy_does_not_prompt_for_never_reaches_the_inbox(self):
+        allow = {"decision": "allow"}
+        self.assertEqual(self.decision(self.event("list_notes")), allow)
+        self.assertEqual(self.decision({**self.event(), "toolCall": {"name": "run_command", "args": {
+            "CommandLine": "git push"}}}), allow)
+        self.rules("mcp(hub/*)")
+        self.assertEqual(self.decision(), allow)
+        self.rules("mcp(*)")
+        self.assertEqual(self.decision(self.event(server="other")), allow)
+        self.settings.write_text(json.dumps({"permissions": {"allow": [], "deny": ["mcp(hub/save_note)"]}}))
+        self.assertEqual(self.decision(), allow)
+        self.rules(toolPermission="always-proceed")
+        self.assertEqual(self.decision(), allow)
+        self.rules()
+        for argv in (["agy", "-p=review this"], ["agy", "--print", "x"], ["agy", "--prompt=x"],
+                     ["agy", "--dangerously-skip-permissions"], ["agy", "--settings={}"], ["sh", "-c", "hook"], []):
+            self.argv = argv
+            self.assertEqual(self.decision(), allow, argv)
+        self.assertEqual(self.inbox.calls, [])
+
+    def test_unreadable_settings_leave_the_call_to_agy(self):
+        for text in ("not json", "{}", '{"permissions": {"allow": "mcp(*)"}}'):
+            self.settings.write_text(text)
+            self.assertEqual(self.decision(), {"decision": "allow"}, text)
+        self.settings.unlink()
+        self.assertEqual(self.decision(), {"decision": "allow"})
+        self.assertEqual(self.inbox.calls, [])
+
+    def test_an_eager_tool_is_matched_by_its_rule_and_asked_by_its_name(self):
+        eager = {**self.event(), "toolCall": {"name": "mcp_plug_in_ask_question", "args": {"question": "?"}}}
+        self.rules("mcp(plug_in/ask_question)")
+        self.assertEqual(self.decision(eager), {"decision": "allow"})
+        self.rules("mcp(plug_in/*)")
+        self.assertEqual(self.decision(eager), {"decision": "allow"})
+        self.assertEqual(self.inbox.calls, [])
+        self.rules("mcp(plug/in_ask)")
+        self.assertEqual(self.decision(eager, timeout=0.01), {"decision": "allow"})
+        self.assertTrue(self.inbox.ops("create")[0]["question"].startswith(
+            "agy repo: allow mcp_plug_in_ask_question?\n"))
+
+    def test_expiry_an_ended_record_and_a_gone_agy_hand_the_call_to_agys_prompt(self):
+        self.assertEqual(self.decision(timeout=0.01), {"decision": "allow"})
+        self.assertEqual(self.inbox.statuses(), ["cancelled"])
+        self.inbox.LEASE, polls = 0, len(self.inbox.ops("poll"))  # the inbox ends the record at once
+        self.assertEqual(self.decision(timeout=5), {"decision": "allow"})
+        self.assertEqual((len(self.inbox.ops("create")), len(self.inbox.ops("poll")) - polls), (2, 1))
+        with patch.object(questions.os, "getppid", side_effect=[41, 42, 42]):
+            self.assertEqual(self.decision(timeout=5), {"decision": "allow"})
+        self.assertEqual(len(self.inbox.ops("create")), 2)
+
+    def test_an_unreachable_or_rejecting_inbox_hands_the_call_to_agys_prompt(self):
+        self.inbox.down = True
+        self.assertEqual(self.decision(timeout=5), {"decision": "allow"})
+        # One create, no wait for the inbox to come back; the cancel covers a create whose reply was lost.
+        self.assertEqual([call["op"] for call in self.inbox.calls], ["create", "cancel"])
+        self.inbox.down, self.inbox.reject = False, True
+        self.assertEqual(self.decision(timeout=5), {"decision": "allow"})
+        with patch.object(questions, "endpoint", side_effect=ValueError("Question inbox is not configured")):
+            self.output = io.StringIO()
+            questions.ToolHook("agy", self.output, settings=self.settings, argv=lambda: self.argv).run(
+                io.StringIO(json.dumps(self.event())))
+            self.assertEqual(json.loads(self.output.getvalue()), {"decision": "allow"})
+
+    def test_an_outage_while_waiting_is_ridden_out_up_to_its_limit(self):
+        original, ops = self.inbox.post, []
+
+        def post(body, timeout=10):
+            ops.append(body["op"])
+            if len(ops) in (3, 4):
+                raise ConnectionError("down")
+            if len(ops) == 6:
+                self.inbox.answers = {self.QUESTION: "Allow once"}
+            return original(body, timeout)
+        self.inbox.post = post
+        self.assertEqual(self.decision(timeout=5)["decision"], "auto_approve")
+        self.assertEqual(ops[:6], ["create"] + ["poll"] * 5)
+        self.inbox.post, self.inbox.answers = original, {}
+        self.inbox.on_poll = lambda: setattr(self.inbox, "down", True)
+        started = time.monotonic()
+        self.assertEqual(self.decision(timeout=30, outage=0.01), {"decision": "allow"})
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_call_too_long_for_a_record_and_malformed_input_are_left_to_agy(self):
+        long = self.event()
+        long["toolCall"]["args"]["Arguments"] = {"text": "x" * 12000}
+        self.assertEqual(self.decision(long), {"decision": "allow"})
+        for event in ("no event", {"toolCall": "call_mcp_tool"}, {"toolCall": {"name": "call_mcp_tool"}},
+                      {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "hub"}}}):
+            self.assertEqual(self.decision(event), {"decision": "allow"}, event)
+        self.assertEqual(self.inbox.calls, [])
+
+    def test_a_stop_from_agy_takes_the_push_down_without_a_decision(self):
+        self.inbox.on_poll = lambda: (_ for _ in ()).throw(SystemExit(0))
+        with self.assertRaises(SystemExit):
+            self.hook(timeout=5).run(io.StringIO(json.dumps(self.event())))
+        self.assertEqual((self.output.getvalue(), self.inbox.statuses()), ("", ["cancelled"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

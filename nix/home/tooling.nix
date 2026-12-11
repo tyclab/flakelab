@@ -90,6 +90,12 @@ in
       {
         source = flakelab.agentInstructions.agy;
       };
+  assertions = [
+    {
+      assertion = !cfg.agy.approvals || cfg.questions.enable;
+      message = "flakelab.agy.approvals needs flakelab.questions.enable = true: its hook asks through the question inbox.";
+    }
+  ];
   # The turn state `flakelab sessions` reads for an agy lane, per agy process and conversation, and the push
   # (notify.enable) once a turn has fully ended. agy runs the Stop handlers in turn and ends the
   # turn after the last; each fails open, so neither can hold or break agy's turn.
@@ -101,6 +107,20 @@ in
             type = "command";
             command = "${scripts.agy-hook}/bin/agy-hook";
             timeout = 5;
+          }
+        ];
+        # agy.approvals: an MCP call agy would prompt for is decided from the question inbox (questions.py,
+        # ToolHook). The timeout outlasts the inbox lifetime of 25 minutes, as the MCP tool's does.
+        ${if cfg.agy.approvals then "PreToolUse" else null} = [
+          {
+            matcher = "call_mcp_tool|mcp_.*";
+            hooks = [
+              {
+                type = "command";
+                command = "${questionServer.command} --agy-tool";
+                timeout = 1560;
+              }
+            ];
           }
         ];
         Stop = [
