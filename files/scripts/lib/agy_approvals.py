@@ -66,9 +66,12 @@ MCP = Layout("MCP", "Allow calling this tool?",
               r"No, and always deny tool '{tool}' in this conversation",
               r"No, and always deny tool '{tool}'" + ALWAYS],
              "↑/↓ Navigate · tab Amend", {ALLOW: "1", DENY: "4"})
-# By agy version, then by the kind its status names ("Approve Bash: …", "Approve McpTool: …").
-LAYOUTS = {version: {"Bash": SHELL, "McpTool": MCP} for version in ("1.5.28", "1.5.29")}
-DECISION = {"Bash": "allow this command?", "McpTool": "allow this MCP tool?"}
+# By agy version, then by the kind its status names ("Approve Bash: …", "Approve McpTool: …", …).
+LAYOUTS = {
+    "1.5.28": {"Bash": SHELL, "McpTool": MCP},
+    "1.5.29": {"Bash": SHELL, "McpTool": MCP, "RunWorkflow": SHELL},
+}
+DECISION = {"Bash": "allow this command?", "McpTool": "allow this MCP tool?", "RunWorkflow": "allow this workflow?"}
 
 OPTION = re.compile(r"([> ]) (\d)\. (.+)")
 RULE = re.compile(r"─+")
