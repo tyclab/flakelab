@@ -68,8 +68,10 @@ done
 
 typeset -A LISTED=()
 listed_ok=true
+rows=""
 SUMMARIES="${AGY_HOME}/conversation_summaries.db"
-if [[ -L "${SUMMARIES}" ]] || { [[ -e "${SUMMARIES}" ]] && ! rows="$(sqlite3 -readonly -cmd '.timeout 5000' \
+if [[ -L "${SUMMARIES}" || -L "${SUMMARIES}-wal" || -L "${SUMMARIES}-shm" ]] \
+  || { [[ -e "${SUMMARIES}" ]] && ! rows="$(sqlite3 -readonly -cmd '.timeout 5000' \
   "${SUMMARIES}" 'SELECT conversation_id FROM conversation_summaries' 2> /dev/null)" }; then
   listed_ok=false
 elif [[ -e "${SUMMARIES}" ]]; then
@@ -77,10 +79,10 @@ elif [[ -e "${SUMMARIES}" ]]; then
     [[ "${f}" =~ ${SIDE_UUID_RE} ]] && LISTED[${f}]=1
   done
 fi
-# meta_placed <id>: its metadata is a plain, non-empty file beside its copy.
+# meta_placed <id>: its metadata beside its copy is a plain file of flakelab's shape.
 meta_placed() {
   local m="${TX_STATE}/$1.meta.json"
-  [[ -f "${m}" && ! -L "${m}" && -s "${m}" ]]
+  [[ -f "${m}" && ! -L "${m}" ]] && { agy_meta_valid < "${m}" } 2> /dev/null
 }
 
 # held_open <file>...: whether a process holds one of them open, read afresh.

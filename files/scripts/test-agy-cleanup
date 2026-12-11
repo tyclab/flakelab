@@ -398,6 +398,20 @@ run
 present "nor is a link"                         "${AG}/conversations/${ID1}.db"
 check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
 rm -f -- "${ST}/${ID1}.meta.json"
+for bad in '{bad' 'null' '{}' '{"workspaces":"corrupt","parent":null}' '{"workspaces":["/work"],"parent":123}' \
+  '{"workspaces":["relative"],"parent":null}' '{"workspaces":[]}' unreadable; do
+  if [[ "${bad}" == unreadable ]]; then
+    print -r -- '{"workspaces":["/work/project"],"parent":null}' > "${ST}/${ID1}.meta.json"
+    chmod 000 "${ST}/${ID1}.meta.json"
+  else
+    print -r -- "${bad}" > "${ST}/${ID1}.meta.json"
+  fi
+  run
+  chmod 600 "${ST}/${ID1}.meta.json"
+  present "metadata ${bad} is none either"      "${AG}/conversations/${ID1}.db"
+  check   "and agy is not called"               "${CALLS}" ""
+done
+rm -f -- "${ST}/${ID1}.meta.json"
 synced "${ID1}"
 run
 absent  "with it, the conversation goes"        "${AG}/brain/${ID1}"

@@ -1325,14 +1325,24 @@ backup_transcript_copies() {
 # Grow-only and written in one rename when it changes: a known list or parent
 # is never emptied, and a file that cannot be read is reported, never replaced.
 # A row that cannot be read fails its own conversation's file only.
+# AGY_META_SHAPE (jq -s, $re SIDE_UUID_RE) is the one shape a metadata file
+# passes, here, in agy-cleanup and in tycmcp's agy.meta.
+AGY_META_SHAPE='length == 1 and (.[0] | type == "object" and has("workspaces") and has("parent")
+  and (.workspaces | type == "array" and all(.[]; type == "string" and startswith("/")))
+  and (.parent == null or (.parent | type == "string" and length == 36 and test($re))))'
+agy_meta_valid() { jq -e -s --arg re "${SIDE_UUID_RE}" "${AGY_META_SHAPE}" > /dev/null 2>&1 }
 write_agy_meta() {
   (( ${#TX_COPIED} )) || return 0
   local db="${TX_HOME:h}/conversation_summaries.db"
-  if [[ -L "${db}" ]]; then
+  if [[ -L "${db}" || -L "${db}-wal" || -L "${db}-shm" ]]; then
     record_failure "agy's conversation list is a link, not read; no conversation metadata written this run"
     return 0
   fi
-  [[ -f "${db}" ]] || return 0
+  [[ -e "${db}" ]] || return 0
+  if [[ ! -f "${db}" ]]; then
+    record_failure "agy's conversation list is not a file, not read; no conversation metadata written this run"
+    return 0
+  fi
   if (( ! ${+commands[sqlite3]} || ! ${+commands[jq]} )); then
     record_failure "agy conversation metadata: sqlite3 or jq is not on PATH; none written this run"
     return 0
@@ -1341,12 +1351,13 @@ write_agy_meta() {
   if ! rows="$(sqlite3 -readonly -json -cmd '.timeout 5000' "${db}" \
     'SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries' 2> /dev/null)" \
     || ! lines="$(print -r -- "${rows:-[]}" | jq -r --arg re "${SIDE_UUID_RE}" '
-      .[] | (.conversation_id | strings | select(test($re))) as $id
+      .[] | (.conversation_id | strings | select(length == 36 and test($re))) as $id
       | "\($id) \(try ({
           workspaces: ((.workspace_uris // "") | if . == "" then [] else fromjson end
             | if type == "array" then . else error("not a list") end
             | [.[] | strings | select(startswith("file:///")) | ltrimstr("file://") | @urid]),
-          parent: ((.parent_conversation_id // "") | if . == "" then null elif test($re) then . else error end)
+          parent: ((.parent_conversation_id // "") | if . == "" then null elif length == 36 and test($re) then .
+            else error end)
         } | tojson) catch "!")"' 2> /dev/null)"; then
     record_failure "Could not read agy's conversation list; no conversation metadata written this run"
     return 0
@@ -1377,7 +1388,7 @@ write_agy_meta() {
         continue
       fi
       [[ "${json}" == "${old}" ]] && continue
-      if ! json="$(jq -cn --argjson new "${json}" --argjson old "${old}" '{
+      if ! agy_meta_valid <<< "${old}" || ! json="$(jq -cn --argjson new "${json}" --argjson old "${old}" '{
         workspaces: (if ($new.workspaces | length) > 0 then $new.workspaces else ($old.workspaces // []) end),
         parent: ($new.parent // $old.parent)
       }' 2> /dev/null)"; then

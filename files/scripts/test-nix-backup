@@ -4576,35 +4576,40 @@ run_backup --state-only --force
 check    "without a list at all the run exits clean" "${RC}" "0"
 absent   "and writes no metadata"                "${AGS}/${AGY_ID1}.meta.json"
 
-print -r -- "agy metadata that cannot be read is reported and never replaced"
-for broken in unreadable garbage link; do
-  state_fixture "agy-meta-${broken}"
+print -r -- "agy metadata that cannot be read or is not flakelab's shape is reported and never replaced"
+typeset -i n=0
+for broken in unreadable '{"workspaces":' link null '{}' '{"workspaces":"corrupt","parent":null}' \
+  '{"workspaces":"corrupt","parent":123}'; do
+  n+=1
+  state_fixture "agy-meta-broken-${n}"
   TRANSCRIPTS=1
   agy_home
   AGS="${FIX_STATE}/agy/conversations"
-  agy_summaries "${AGY_ID1}" '' ''
+  agy_summaries "${AGY_ID1}" '["file:///work/a"]' ''
   mkdir -p "${AGS}"
+  why="is not flakelab's JSON"
   case "${broken}" in
     unreadable)
-      print -r -- '{"workspaces":["/work/a"],"parent":null}' > "${AGS}/${AGY_ID1}.meta.json"
+      print -r -- '{"workspaces":["/work/b"],"parent":null}' > "${AGS}/${AGY_ID1}.meta.json"
       chmod 000 "${AGS}/${AGY_ID1}.meta.json"
       why="cannot be read" ;;
-    garbage)
-      print -r -- '{"workspaces":' > "${AGS}/${AGY_ID1}.meta.json"
-      why="is not flakelab's JSON" ;;
     link)
-      print -r -- '{"workspaces":["/work/a"],"parent":null}' > "${BASE}/agy-meta-link/elsewhere.json"
-      ln -s -- "${BASE}/agy-meta-link/elsewhere.json" "${AGS}/${AGY_ID1}.meta.json"
+      print -r -- '{"workspaces":["/work/b"],"parent":null}' > "${BASE}/agy-meta-broken-${n}/elsewhere.json"
+      ln -s -- "${BASE}/agy-meta-broken-${n}/elsewhere.json" "${AGS}/${AGY_ID1}.meta.json"
       why="is a link" ;;
+    *) print -r -- "${broken}" > "${AGS}/${AGY_ID1}.meta.json" ;;
   esac
+  chmod u+r "${AGS}/${AGY_ID1}.meta.json" 2> /dev/null
+  before="$(cat -- "${AGS}/${AGY_ID1}.meta.json")"
+  [[ "${broken}" == unreadable ]] && chmod 000 "${AGS}/${AGY_ID1}.meta.json"
   run_backup --state-only --force
   chmod 600 "${AGS}/${AGY_ID1}.meta.json" 2> /dev/null
   check    "${broken}: the run fails"             "${RC}" "1"
   contains "and says why"                         "${OUT}" "${why}, left as it is: ${AGS}/${AGY_ID1}.meta.json"
   is_file  "the copy is placed"                   "${AGS}/${AGY_ID1}.jsonl"
-  excludes "the file is not replaced"             "$(cat -- "${AGS}/${AGY_ID1}.meta.json")" '"workspaces":[]'
+  check    "the file is not replaced"             "$(cat -- "${AGS}/${AGY_ID1}.meta.json")" "${before}"
 done
-is_link  "a link stays a link"                    "${AGS}/${AGY_ID1}.meta.json"
+is_link  "a link stays a link"                    "${BASE}/agy-meta-broken-3/state/agy/conversations/${AGY_ID1}.meta.json"
 
 print -r -- "a row of agy's list that cannot be read fails its own conversation's metadata only"
 state_fixture agy-meta-bad-row
@@ -4613,29 +4618,39 @@ agy_home
 AGS="${FIX_STATE}/agy/conversations"
 agy_conversation "${AGY_ID2}" '{"created_at":"2026-09-23T11:00:00Z","step_index":0}'
 agy_conversation "${AGY_ID3}" '{"created_at":"2026-09-23T12:00:00Z","step_index":0}'
+AGY_ID5=55555555-5555-4555-8555-555555555555
+agy_conversation "${AGY_ID5}" '{"created_at":"2026-09-23T13:00:00Z","step_index":0}'
 agy_summaries "${AGY_ID1}" '["file:///work/a/"]' '' "${AGY_ID2}" '["file:///work/100%done"]' '' \
-  "${AGY_ID3}" 'not a list' '' "${AGY_ID4}" '["file:///work/bad%ffutf8"]' ''
+  "${AGY_ID3}" 'not a list' '' "${AGY_ID4}" '["file:///work/bad%ffutf8"]' '' "${AGY_ID5}" '[]' "${AGY_ID1}"$'\n'
 run_backup --state-only --force
 check    "the run fails"                         "${RC}" "1"
 check    "a sound row gets its metadata"         "$(< "${AGS}/${AGY_ID1}.meta.json")" '{"workspaces":["/work/a/"],"parent":null}'
 absent   "a bad URI gets none"                   "${AGS}/${AGY_ID2}.meta.json"
 absent   "nor a list that is not one"            "${AGS}/${AGY_ID3}.meta.json"
+absent   "nor a parent with a line break after its id" "${AGS}/${AGY_ID5}.meta.json"
 contains "each named"                            "${OUT}" "a row that cannot be read; no metadata for ${AGY_ID2}"
 contains "by its conversation"                   "${OUT}" "a row that cannot be read; no metadata for ${AGY_ID3}"
 excludes "a bad row of a conversation not copied here fails nothing" "${OUT}" "no metadata for ${AGY_ID4}"
 
-print -r -- "a linked agy conversation list is not read"
-state_fixture agy-meta-linked-list
-TRANSCRIPTS=1
-agy_home
-AGS="${FIX_STATE}/agy/conversations"
-agy_summaries "${AGY_ID1}" '["file:///work/a"]' ''
-mv -- "${AG}/conversation_summaries.db" "${BASE}/agy-meta-linked-list/list.db"
-ln -s -- "${BASE}/agy-meta-linked-list/list.db" "${AG}/conversation_summaries.db"
-run_backup --state-only --force
-check    "the run fails"                         "${RC}" "1"
-contains "and says so"                           "${OUT}" "agy's conversation list is a link, not read"
-absent   "no metadata is written"                "${AGS}/${AGY_ID1}.meta.json"
+print -r -- "an agy conversation list behind a link, or not a file, is not read"
+for odd in db wal folder; do
+  state_fixture "agy-meta-list-${odd}"
+  TRANSCRIPTS=1
+  agy_home
+  AGS="${FIX_STATE}/agy/conversations"
+  agy_summaries "${AGY_ID1}" '["file:///work/a"]' ''
+  case "${odd}" in
+    db)
+      mv -- "${AG}/conversation_summaries.db" "${BASE}/agy-meta-list-db/list.db"
+      ln -s -- "${BASE}/agy-meta-list-db/list.db" "${AG}/conversation_summaries.db" ;;
+    wal) ln -s -- "${BASE}/agy-meta-list-wal/elsewhere" "${AG}/conversation_summaries.db-wal" ;;
+    folder) rm -f -- "${AG}/conversation_summaries.db" && mkdir "${AG}/conversation_summaries.db" ;;
+  esac
+  run_backup --state-only --force
+  check    "${odd}: the run fails"               "${RC}" "1"
+  contains "and says so"                         "${OUT}" "agy's conversation list is $([[ "${odd}" == folder ]] && print -rn 'not a file' || print -rn 'a link'), not read"
+  absent   "no metadata is written"              "${AGS}/${AGY_ID1}.meta.json"
+done
 
 print -r -- "a dry run names the metadata of a conversation it would copy for the first time"
 state_fixture agy-meta-dry
