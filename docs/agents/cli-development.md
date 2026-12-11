@@ -169,7 +169,9 @@ rules and the measured behaviour the code does not show.
 - Measured on 1.5.28: the msg collapses a command's whitespace and cuts it
   after 74 characters with `…`, and names an MCP tool without its arguments.
   Each command line is indented three spaces, a wrap goes on in column 0. An
-  MCP prompt's call line stands right above it, a blank line between, and is
+  MCP prompt's call line stands in the contiguous block of `●` call lines right
+  above it (single calls and parallel tool-call batches; duplicate or malformed
+  siblings for the same tool fail closed), a blank line between, and is
   cut with `...` when it does not fit. The menu must agree with the msg; the
   call line is part of the prompt, and cut arguments make its record one the
   phone cannot answer. Every prompt reaches `blocked` at a new Herdr turn, also
