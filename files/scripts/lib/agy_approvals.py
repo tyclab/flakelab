@@ -38,6 +38,7 @@ HISTORY = 100     # lines above the screen a long prompt may start in
 SETTLE = 6        # seconds a prompt's menu may take to show before its record goes out without it
 OUTAGE = 60       # seconds without a look at the core before the open records come down
 SUBJECT = 2000    # characters of a command or a tool call in the question
+TRANSCRIPT_TAIL = 4 * 1024 * 1024  # bytes read from the tail of transcript_full.jsonl
 
 
 class Layout:
@@ -50,7 +51,7 @@ class Layout:
 
 
 ALWAYS = r" \(Persist to settings\.json\)"
-# agy 1.5.28, measured 2026-12-11 in a Herdr terminal: a digit chooses its option and submits it.
+# agy 1.5.28 and 1.5.29, measured 2026-12-11: a digit chooses its option and submits it.
 SHELL = Layout("Command", "Run this command?",
                [r"Yes, run command",
                 r"Yes, and always allow in this conversation for commands that start with '.+'",
@@ -66,7 +67,7 @@ MCP = Layout("MCP", "Allow calling this tool?",
               r"No, and always deny tool '{tool}'" + ALWAYS],
              "↑/↓ Navigate · tab Amend", {ALLOW: "1", DENY: "4"})
 # By agy version, then by the kind its status names ("Approve Bash: …", "Approve McpTool: …").
-LAYOUTS = {"1.5.28": {"Bash": SHELL, "McpTool": MCP}}
+LAYOUTS = {version: {"Bash": SHELL, "McpTool": MCP} for version in ("1.5.28", "1.5.29")}
 DECISION = {"Bash": "allow this command?", "McpTool": "allow this MCP tool?"}
 
 OPTION = re.compile(r"([> ]) (\d)\. (.+)")
@@ -198,6 +199,69 @@ def tool(lines, question, named):
     return top, f"{named}({arguments})", None, cut
 
 
+def mcp_call_args(entry, named):
+    """Arguments dict if transcript tool_call entry invokes MCP tool named (server/tool), else None."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("args"), dict):
+        return None
+    args = entry["args"]
+    if entry.get("name") == "call_mcp_tool":
+        server, tool_name, inner = args.get("ServerName"), args.get("ToolName"), args.get("Arguments")
+        if (isinstance(server, str) and isinstance(tool_name, str)
+                and f"{server}/{tool_name}" == named and isinstance(inner, dict)):
+            return inner
+        return None
+    server, sep, tool_name = named.partition("/")
+    return args if sep and entry.get("name") == f"mcp_{server}_{tool_name}" else None
+
+
+def transcript_args(pid, procs, named, prefix):
+    """Full compact JSON arguments for a cut MCP call line from agy's live transcript, else None."""
+    session = session_map.agy_session(procs, pid)
+    if not session or not agy_lane.UUID.fullmatch(session):
+        return None
+    base = agy_lane.cli_dir() / "brain" / session
+    logs = base / ".system_generated" / "logs"
+    path = logs / "transcript_full.jsonl"
+    if any(folder.is_symlink() for folder in (base, base / ".system_generated", logs)):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            offset = max(0, os.fstat(fd).st_size - TRANSCRIPT_TAIL)
+            stream.seek(offset)
+            data = stream.read()
+    except OSError:
+        return None
+    raw_lines = data.splitlines()[1:] if offset > 0 else data.splitlines()
+    for raw_line in reversed(raw_lines):
+        if not raw_line:
+            continue
+        try:
+            step = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(step, dict):
+            continue
+        if step.get("type") == "USER_INPUT":
+            return None
+        if step.get("type") != "PLANNER_RESPONSE":
+            continue
+        calls = step.get("tool_calls")
+        if not isinstance(calls, list):
+            return None
+        matches = []
+        for entry in calls:
+            inner = mcp_call_args(entry, named)
+            if inner is None:
+                continue
+            compact = json.dumps(inner, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            escaped = compact.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+            if compact.startswith(prefix) or escaped.startswith(prefix):
+                matches.append(compact)
+        return matches[0] if len(matches) == 1 else None
+    return None
+
+
 def agy_version(pid):
     """The version of the binary a running agy was started from; None when it cannot be read."""
     try:
@@ -294,12 +358,24 @@ class Watcher:
             self.versions[agy] = self.version(agy[0])
         return self.versions[agy]
 
-    def read(self, core, address, layout, msg):
+    def read(self, core, address, layout, msg, pid=None, procs=None):
         try:
             text = core.call("terminal.read", {"terminal": address, "lines": HISTORY})["text"]
         except RpcError:
             return None  # the terminal went between the list and the read
-        return menu(text, layout, msg)
+        found = menu(text, layout, msg)
+        if found and found["cut"] and layout is MCP and pid is not None and procs is not None:
+            named = msg.partition(": ")[2]
+            if found["subject"].startswith(named + "(") and found["subject"].endswith("...)"):
+                prefix = found["subject"].removeprefix(named + "(").removesuffix("...)")
+                full = transcript_args(pid, procs, named, prefix)
+                if full is not None:
+                    subject = f"{named}({full})"
+                    if len(subject) <= SUBJECT:
+                        found.update(subject=subject, block=found["block"] + "\n" + full, cut=False)
+                    else:
+                        found.update(subject=subject[:SUBJECT], oversize=True)
+        return found
 
     def look(self):
         """{base: prompt} for every approval the core shows now, with its menu read from the screen."""
@@ -314,7 +390,7 @@ class Watcher:
             kind = msg.removeprefix("Approve ").partition(":")[0]
             version = self.version_of(agy, procs)
             layout = LAYOUTS.get(version, {}).get(kind)
-            found = self.read(core, terminal["address"], layout, msg) if layout else None
+            found = self.read(core, terminal["address"], layout, msg, agy[0], procs) if layout else None
             shown[(terminal["address"], *agy, terminal.get("turn"), msg)] = {
                 "terminal": terminal, "kind": kind, "version": version, "layout": layout, "found": found}
         return shown
@@ -373,7 +449,9 @@ class Watcher:
     def open(self, base, now):
         terminal, kind, version, layout, found = now["terminal"], now["kind"], now["version"], now["layout"], now["found"]
         address, msg = base[0], base[4]
-        if found and found["cut"]:
+        if found and found.get("oversize"):
+            why = f"the tool call exceeds {SUBJECT} characters, so the phone does not see all of it"
+        elif found and found["cut"]:
             why = "agy shows the call's arguments cut, so the phone does not see them"
         elif found:
             why = None
@@ -388,8 +466,9 @@ class Watcher:
         place = os.path.basename(folder.rstrip("/")) or folder
         name = terminal.get("name") or f"terminal {address}" + (f" ({place})" if place else "")
         where = f"{name} on {self.box}"
-        lines = [f"{where}: {DECISION.get(kind, 'allow this action?')}",
-                 found["subject"] if found else msg.removeprefix("Approve ")]
+        headline = (f"{where}: approve in terminal (cannot answer from phone)"
+                    if why else f"{where}: {DECISION.get(kind, 'allow this action?')}")
+        lines = [headline, found["subject"] if found else msg.removeprefix("Approve ")]
         if found and found["reason"]:
             lines.append("Reason: " + found["reason"])
         if why:
@@ -410,8 +489,10 @@ class Watcher:
     def follow(self, base):
         """Create the record or poll it; act on a phone answer or on its end in the inbox."""
         record = self.records[base]
+        op = "remind" if record["why"] else "create"
         try:
-            reply = self.post(record, "poll") if record["created"] else self.post(record, "create", **record["create"])
+            reply = (self.post(record, "poll") if record["created"] and not record["why"]
+                     else self.post(record, op, **record["create"]))
         except questions.ProtocolError:
             # The inbox refuses this record (it never saw it, or will not take it): it ends here.
             log(f"agy-approvals: the inbox refused the record for {record['base'][0]}")
@@ -423,8 +504,8 @@ class Watcher:
         status = reply.get("status")
         if status == "answered":
             self.answered(base, str(reply.get("answer", "")))
-        elif status != "pending":
-            self.finish(base)  # expired, cancelled, or delivered: never pushed again
+        elif status not in ("pending", "reminder_pending"):
+            self.finish(base)  # reminded, expired, cancelled, or delivered: never pushed again
 
     def finish(self, base):
         record = self.records.pop(base, None)
@@ -480,7 +561,7 @@ class Watcher:
                 return "the Herdr core is another one"
             if not self.same(record, core.call("terminal.get", {"terminal": address})):
                 return GONE
-            found = menu(core.call("terminal.read", {"terminal": address, "lines": HISTORY})["text"], layout, msg)
+            found = self.read(core, address, layout, msg, record["base"][1], session_map.Procs())
             if not found or found["block"] != record["block"] or found["cut"]:
                 return "the terminal shows another prompt or a changed menu"
             # Last, nearest the key: still the same prompt.

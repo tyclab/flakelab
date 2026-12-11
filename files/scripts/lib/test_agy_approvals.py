@@ -358,15 +358,97 @@ class Watcher(unittest.TestCase):
         self.assertEqual(self.inbox.records[first["id"]]["status"], "cancelled")
         self.assertIn('"destructive"', second["question"])
 
-    def test_cut_arguments_get_a_record_without_buttons_and_no_key(self):
+    def write_transcript(self, sid, lines, symlink_target=None):
+        presence = self.base / ".gemini/antigravity-cli/presence" / f"{sid}.lock"
+        fd_path = self.proc.root / "80/fd/3"
+        if fd_path.is_symlink():
+            fd_path.unlink()
+        os.symlink(str(presence), fd_path)
+        logs = self.base / ".gemini/antigravity-cli/brain" / sid / ".system_generated/logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        path = logs / "transcript_full.jsonl"
+        if path.is_symlink() or path.exists():
+            path.unlink()
+        if symlink_target is not None:
+            os.symlink(str(symlink_target), path)
+            return path
+        path.write_text("".join(json.dumps(row) + "\n" for row in lines))
+        return path
+
+    def test_cut_arguments_get_a_reminder_without_buttons_and_no_key(self):
         self.show(mcp_screen(call=CUT_CALL), MCP_MSG)
         self.watcher.cycle()
-        (create,) = self.inbox.ops("create")
-        self.assertEqual(create["options"], [])
-        self.assertIn("Answer in the terminal: agy shows the call's arguments cut", create["question"])
-        self.inbox.answer("Allow once")  # typed as a reply
         self.watcher.cycle()
-        self.assertEqual((self.core.keys, len(self.inbox.ops("remind"))), ([], 1))
+        self.assertEqual(self.inbox.ops("create"), [])
+        (note,) = self.inbox.ops("remind")
+        self.assertEqual(note["options"], [])
+        self.assertTrue(note["question"].splitlines()[0].endswith(": approve in terminal (cannot answer from phone)"))
+        self.assertIn("Answer in the terminal: agy shows the call's arguments cut", note["question"])
+        self.assertEqual(self.core.keys, [])
+
+    def test_cut_arguments_resolved_from_transcript_are_answerable(self):
+        sid = "0f1a7316-b4c8-4ae4-a724-884beade03d4"
+        full_note = "a long note for the eighty column screen with <tag> & full visibility"
+        server, tool_name = TOOL.split("/", 1)
+        planner = {"type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "call_mcp_tool", "args": {"ServerName": server, "ToolName": tool_name,
+                                               "Arguments": {"note": full_note}}}]}
+        with patch.dict(os.environ, {"HOME": str(self.base)}):
+            tpath = self.write_transcript(sid, [planner])
+            self.show(mcp_screen(call=CUT_CALL), MCP_MSG)
+            self.watcher.cycle()
+            (create,) = self.inbox.ops("create")
+            self.assertEqual(create["options"], [aa.ALLOW, aa.DENY])
+            self.assertIn(full_note, create["question"])
+            # A sibling tool finishing appends GENERIC rows after PLANNER_RESPONSE without breaking typing.
+            with tpath.open("a") as stream:
+                stream.write(json.dumps({"type": "GENERIC", "status": "DONE"}) + "\n")
+            self.inbox.answer(aa.ALLOW)
+            self.watcher.cycle()
+            self.assertEqual(self.core.keys, [("t7", ["1"])])
+            # Eager mcp_<server>_<tool> entries resolve the same way.
+            self.core.terminals["t7"]["turn"] = 4
+            self.write_transcript(sid, [{"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": f"mcp_{server}_{tool_name}", "args": {"note": full_note}}]}])
+            self.watcher.cycle()
+            self.assertEqual(len(self.inbox.ops("create")), 2)
+
+    def test_cut_arguments_ambiguous_stale_oversize_or_symlink_stay_reminders(self):
+        sid = "0f1a7316-b4c8-4ae4-a724-884beade03d4"
+        server, tool_name = TOOL.split("/", 1)
+        prefix = "a long note for the eighty"
+        def call(text):
+            return {"name": "call_mcp_tool", "args": {"ServerName": server, "ToolName": tool_name,
+                                                      "Arguments": {"note": text}}}
+        outside = self.base / "outside.jsonl"
+        outside.write_text(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [call(prefix + " unique")]}) + "\n")
+        cases = [
+            ([{"type": "PLANNER_RESPONSE", "tool_calls": [call(prefix + " one"), call(prefix + " two")]}], None, "cut"),
+            ([{"type": "PLANNER_RESPONSE", "tool_calls": [call(prefix + " stale")]}, {"type": "USER_INPUT"}], None, "cut"),
+            ([{"type": "PLANNER_RESPONSE", "tool_calls": [call(prefix + " " + "z" * aa.SUBJECT)]}], None, "exceeds"),
+            ([], outside, "cut"),
+        ]
+        with patch.dict(os.environ, {"HOME": str(self.base)}):
+            for turn, (rows, target, needle) in enumerate(cases, 10):
+                self.core.terminals["t7"]["turn"] = turn
+                self.write_transcript(sid, rows, symlink_target=target)
+                self.show(mcp_screen(call=CUT_CALL), MCP_MSG)
+                self.watcher.cycle()
+                self.assertIn(needle, self.inbox.ops("remind")[-1]["question"])
+            self.assertEqual(self.inbox.ops("create"), [])
+
+    def test_1_5_29_layouts_are_accepted(self):
+        self.version = "1.5.29"
+        self.watcher.cycle()
+        self.inbox.answer(aa.DENY)
+        self.watcher.cycle()
+        self.assertEqual(self.core.keys, [("t7", ["4"])])
+        self.core.terminals["t7"]["turn"] = 4
+        self.show(mcp_screen(), MCP_MSG)
+        self.watcher.cycle()
+        self.inbox.answer(aa.DENY)
+        self.watcher.cycle()
+        self.assertEqual(self.core.keys, [("t7", ["4"]), ("t7", ["4"])])
 
     def test_a_changed_prompt_gets_no_key_and_a_reminder(self):
         self.watcher.cycle()
@@ -462,36 +544,40 @@ class Watcher(unittest.TestCase):
         self.assertEqual(self.core.keys, [])
         self.assertIn("neither Allow once nor Deny", self.inbox.ops("remind")[0]["question"])
 
-    def test_an_unknown_agy_version_offers_no_buttons_and_types_nothing(self):
-        self.version = "1.5.29"
+    def test_an_unknown_agy_version_sends_a_reminder_and_types_nothing(self):
+        self.version = "1.5.99"
         self.watcher.cycle()
-        (create,) = self.inbox.ops("create")
-        self.assertEqual(create["options"], [])
-        self.assertIn("Answer in the terminal: flakelab knows no prompt layout of agy 1.5.29.", create["question"])
-        self.inbox.answer("Allow once")
         self.watcher.cycle()
-        self.assertEqual((self.core.keys, len(self.inbox.ops("remind"))), ([], 1))
+        self.assertEqual(self.inbox.ops("create"), [])
+        (note,) = self.inbox.ops("remind")
+        self.assertEqual(note["options"], [])
+        self.assertTrue(note["question"].splitlines()[0].endswith(": approve in terminal (cannot answer from phone)"))
+        self.assertIn("Answer in the terminal: flakelab knows no prompt layout of agy 1.5.99.", note["question"])
+        self.assertEqual(self.core.keys, [])
+
+    def test_persisted_unanswerable_record_still_refuses_allow_once(self):
+        self.assertEqual(self.watcher.typed({"why": "unknown layout"}, aa.ALLOW), "unknown layout")
 
     def test_an_unreadable_version_and_an_unknown_kind_say_so(self):
         self.version = None
         self.watcher.cycle()
-        self.assertIn("flakelab cannot read the version of this agy", self.inbox.ops("create")[0]["question"])
-        self.version = "1.5.28"
+        self.assertIn("flakelab cannot read the version of this agy", self.inbox.ops("remind")[0]["question"])
+        self.version = "1.5.29"
         self.status(msg="Approve WriteFile: /work/x")
         self.core.terminals["t7"]["turn"] = 4
         self.watcher = self.start()  # a version is read once per agy process
         self.watcher.cycle()
-        self.assertIn("flakelab knows no WriteFile prompt of agy 1.5.28", self.inbox.ops("create")[1]["question"])
+        self.assertIn("flakelab knows no WriteFile prompt of agy 1.5.29", self.inbox.ops("remind")[1]["question"])
 
-    def test_a_menu_still_drawing_waits_then_goes_out_as_unanswerable(self):
+    def test_a_menu_still_drawing_waits_then_goes_out_as_a_reminder(self):
         self.core.screens["t7"] = "Earlier output\n● Bash(echo hello-trial-one)\n"
         self.watcher.cycle()
-        self.assertEqual(self.inbox.ops("create"), [])
+        self.assertEqual(self.inbox.ops("remind"), [])
         self.now[0] += aa.SETTLE
         self.watcher.cycle()
-        (create,) = self.inbox.ops("create")
-        self.assertIn("flakelab does not recognise the menu on screen", create["question"])
-        self.assertEqual(create["options"], [])
+        (note,) = self.inbox.ops("remind")
+        self.assertIn("flakelab does not recognise the menu on screen", note["question"])
+        self.assertEqual(note["options"], [])
 
     def test_an_expired_record_is_not_pushed_again_even_while_the_screen_flickers(self):
         self.watcher.cycle()
