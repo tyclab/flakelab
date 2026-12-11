@@ -24,8 +24,9 @@ SHELL_IDS = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID", "ag
 # agy's subcommands that are not a conversation (agy --help, 1.5.25).
 AGY_TOOLS = {"acp", "agent", "agents", "changelog", "conversations", "help", "install", "mcp", "mic-serve",
              "models", "plugin", "plugins", "remote-control", "update", "usage"}
-# Claude's registry status, as Herdr names an agent's state.
+# Claude's registry status and agy_lane's Herdr state, as Herdr names an agent's state.
 CLAUDE_STATUS = {"busy": "working", "waiting": "blocked", "idle": "idle", "shell": "idle"}
+AGY_STATUS = {"working": "working", "idle": "idle", "waiting_for_approval": "blocked", "waiting_for_input": "blocked"}
 AGY_HELD = re.compile(r"/antigravity-cli/(?:presence/(?P<presence>" + UUID.pattern + r")\.lock"
                       r"|conversations/(?P<conversations>" + UUID.pattern + r")\.db)$")
 APPS = {"claude-code": "claude", "claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy"}
@@ -238,6 +239,14 @@ def agy_session(procs, pid):
     return next(iter(found)) if len(found) == 1 else None
 
 
+def agy_status(session, pid, procs, term=None):
+    """Turn state of a running agy process via agy_lane, mapped to Herdr's status names (None when unknown)."""
+    import agy_lane
+    observed = agy_lane.turn(session, pid, procs) if session else {"state": "starting"}
+    state = agy_lane.herdr_state(observed, term) if term is not None else observed["state"]
+    return AGY_STATUS.get(state)
+
+
 def agent_processes(procs, home):
     """{tool, pid, session, cwd, start, name, status} of each running conversation's own process."""
     found = []
@@ -274,6 +283,7 @@ def agent_processes(procs, home):
             if session:
                 titles = agy_titles(home) if titles is None else titles
                 name = titles.get(session)
+                status = agy_status(session, pid, procs)
         found.append({"tool": tool, "pid": pid, "session": session, "cwd": procs.link(pid, "cwd"),
                       "start": procs.start(pid), "name": name, "status": status})
     return found
@@ -423,20 +433,23 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
                 spawner = host["terminal"]
             else:
                 ident = other["id"]
+        term = live_terms.get(host["terminal"]) if host and host.get("terminal") and not spawner else None
+        status = (agy_status(found["session"], found["pid"], procs, term)
+                  if found["tool"] == "agy" and term is not None else found["status"])
         if ident:
             node = graph.nodes[ident]
             if not node.get("pid"):  # The first process found is the conversation's own.
                 node.update(pid=found["pid"], start=found["start"])
             for field in ("session", "cwd"):
                 node[field] = node.get(field) or found[field]
-            if node.get("status") in (None, "saved") and found["status"]:
-                node["status"] = found["status"]
+            if (found["tool"] == "agy" and term is not None and status) or (node.get("status") in (None, "saved") and status):
+                node["status"] = status
             node["name"] = node.get("name") or found["name"]
             graph.index(node)
             continue
         graph.add({"id": key or f"pid:{found['pid']}:{found['start']}", "tool": found["tool"],
                    "session": found["session"], "name": found["name"] or f"{found['tool']} {found['pid']}",
-                   "status": found["status"] or "unknown", "running": True,
+                   "status": status or "unknown", "running": True,
                    "host": host or {"kind": "terminal"}, "pid": found["pid"], "start": found["start"],
                    "cwd": found["cwd"], "started": started(found["start"]), "caller": tmux_caller,
                    "parent_terminal": spawner})

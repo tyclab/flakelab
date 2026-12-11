@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import agy_lane
 import session_map as sm
 
 LEAD = "6f1c0d2e-1111-4a2b-8c3d-000000000001"  # a Claude lead in Windows Terminal
@@ -43,6 +44,11 @@ class Caller(unittest.TestCase):
         self.base = Path(tmp.name)
         self.proc = FakeProc(self.base / "proc")
         self.home = self.base / "home"
+        self.runtime = self.base / "run"
+        self.runtime.mkdir()
+        env = patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.runtime)})
+        env.start()
+        self.addCleanup(env.stop)
         (self.home / ".claude/sessions").mkdir(parents=True)
 
     def procs(self):
@@ -105,6 +111,11 @@ class Build(unittest.TestCase):
         self.base = Path(tmp.name)
         self.proc = FakeProc(self.base / "proc")
         self.home = self.base / "home"
+        self.runtime = self.base / "run"
+        self.runtime.mkdir()
+        env = patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.runtime)})
+        env.start()
+        self.addCleanup(env.stop)
         (self.home / ".claude/sessions").mkdir(parents=True)
         # The lead: Claude in a WSL shell that Windows opened (Relay), outside Herdr and tmux.
         self.proc.add(900, "SessionLeader", 1)
@@ -179,8 +190,9 @@ class Build(unittest.TestCase):
         worker = nodes[f"codex:{WORKER}"]
         self.assertEqual((worker["host"]["terminal"], worker["status"], worker["pid"]), ("t79", "error", 601))
         agy = nodes[f"agy:{AGY}"]
-        self.assertEqual((agy["host"], agy["name"]), ({"kind": "tmux", "session": "agents", "window": "agy-lamps"},
-                                                      "Port the lamp test"))
+        self.assertEqual((agy["host"], agy["name"], agy["status"]),
+                         ({"kind": "tmux", "session": "agents", "window": "agy-lamps"},
+                          "Port the lamp test", "unknown"))
         self.assertEqual(nodes["herdr:t80"]["tool"], "claude")
         self.assertEqual((nodes[f"claude:{GONE}"]["status"], nodes[f"claude:{GONE}"]["running"]), ("ended", False))
         self.assertEqual(nodes["claude:6f1c0d2e-4444-4a2b-8c3d-000000000004"]["status"], "saved")
@@ -261,6 +273,45 @@ class Build(unittest.TestCase):
             self.assertEqual(panes, {800: {"session": "agents", "window": "agy-lamps", "mark": "",
                                            "caller": {"tool": "claude", "session": LEAD}}})
             self.assertEqual(sm.tmux_panes(lambda *a, **k: SimpleNamespace(returncode=1, stdout="")), {})
+
+    def test_agy_status_reads_agy_lane_hook_state_for_matching_process(self):
+        agy_lane.record(AGY, 801, 80100, "working", "PreInvocation")
+        found = {item["pid"]: item for item in sm.agent_processes(sm.Procs(self.proc.root), self.home)}
+        self.assertEqual(found[801]["status"], "working")
+        nodes = {node["id"]: node for node in self.build()["nodes"]}
+        self.assertEqual(nodes[f"agy:{AGY}"]["status"], "working")
+
+        agy_lane.record(AGY, 801, 80100, "idle", "Stop", "NO_TOOL_CALL")
+        nodes = {node["id"]: node for node in self.build()["nodes"]}
+        self.assertEqual(nodes[f"agy:{AGY}"]["status"], "idle")
+
+        # Hook state from another process instance does not apply; an unnamed agy without a terminal stays unknown.
+        agy_lane.state_file(AGY, 801, 80100).unlink()
+        agy_lane.record(AGY, 801, 99999, "working", "PreInvocation")
+        self.proc.add(802, "agy", 1, exe="/home/u/.local/bin/agy")
+        nodes = {node["id"]: node for node in self.build()["nodes"]}
+        self.assertEqual(nodes[f"agy:{AGY}"]["status"], "unknown")
+        self.assertEqual(nodes["pid:802:80200"]["status"], "unknown")
+
+    def test_agy_status_in_herdr_uses_herdr_state(self):
+        sid = "0f1a7316-b4c8-4ae4-a724-884beade03d5"
+        self.proc.add(850, "python3.13", 400)
+        self.proc.add(851, "agy", 850, exe="/home/u/.local/bin/agy",
+                      fds=[f"/home/u/.gemini/antigravity-cli/presence/{sid}.lock"])
+        term = {"address": "t85", "state": "live", "pid": 850, "labels": {}, "status": None}
+        self.terminals.append(term)
+        status_of = lambda: {node["id"]: node["status"] for node in self.build()["nodes"]}  # noqa: E731
+
+        self.assertEqual(status_of()[f"agy:{sid}"], "unknown")
+        term["status"] = {"state": "blocked", "kind": "permission"}
+        self.assertEqual(status_of()[f"agy:{sid}"], "blocked")
+        term["status"] = {"state": "blocked"}
+        self.assertEqual(status_of()[f"agy:{sid}"], "blocked")
+        term["status"] = {"app": "antigravity", "state": "idle"}
+        self.assertEqual(status_of()["herdr:t85"], "idle")
+        agy_lane.record(sid, 851, 85100, "working", "PreInvocation")
+        term["status"] = {"app": "antigravity", "state": "done"}
+        self.assertEqual(status_of()["herdr:t85"], "working")
 
 
 if __name__ == "__main__":

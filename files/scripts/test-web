@@ -276,6 +276,60 @@ BODY="$(curl -s -b "flakelab_terminal=${SID}" "${URL}/terminal/ws?x=1")"
 contains "and so does everything under /terminal" "${BODY}" "ttyd GET /terminal/ws?x=1 HTTP/1.1"
 BODY="$(curl -s -o - -w '\n%{http_code}' -b "flakelab_terminal=not-a-session" "${URL}/terminal/")"
 check "a made-up cookie is 401" "${BODY##*$'\n'}" "401"
+ws_upgrade() {
+  local host="$1"
+  shift
+  CODE="$(python3 -I - "${PORT}" "${SID}" "${host}" "$@" <<'PY'
+import socket, sys
+port, sid, host, extra = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
+lines = [
+    "GET /terminal/ws HTTP/1.1",
+    f"Host: {host}",
+    f"Cookie: flakelab_terminal={sid}",
+    *extra,
+    "",
+    "",
+]
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+s.sendall("\r\n".join(lines).encode("latin-1"))
+data = b""
+while b"\r\n" not in data:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+s.close()
+print(data.split(b" ", 2)[1].decode() if data else "none")
+PY
+  )"
+}
+OTHER_PORT=$(( PORT == 65535 ? 65534 : PORT + 1 ))
+ws_upgrade "127.0.0.1:${PORT}" "Connection: keep-alive, Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1:${PORT}"
+check "a terminal upgrade with matching Origin reaches ttyd" "${CODE}" "200"
+ws_upgrade "localhost:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://localhost:${PORT}"
+check "a localhost terminal upgrade with matching Origin reaches ttyd" "${CODE}" "200"
+ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket"
+check "a terminal upgrade without Origin is 403" "${CODE}" "403"
+ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1:${OTHER_PORT}"
+check "a terminal upgrade from another port on the same host is 403" "${CODE}" "403"
+ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1"
+check "a terminal upgrade omitting the listening port is 403" "${CODE}" "403"
+ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://localhost:${PORT}"
+check "a terminal upgrade whose Origin host differs from Host is 403" "${CODE}" "403"
+ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: https://127.0.0.1:${PORT}"
+check "a terminal upgrade with a non-http Origin scheme is 403" "${CODE}" "403"
+ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: null"
+check "a terminal upgrade with null Origin is 403" "${CODE}" "403"
+ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1:${PORT}" "Origin: http://evil.example"
+check "a terminal upgrade with duplicate Origin headers is 403" "${CODE}" "403"
+ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1:${PORT}/"
+check "a terminal upgrade whose Origin carries a path is 403" "${CODE}" "403"
+ws_upgrade "127.0.0.1:${PORT}" "Connection: keep-alive" "Connection: Upgrade" "Upgrade: websocket"
+check "a terminal upgrade split across Connection headers still requires Origin" "${CODE}" "403"
+ws_upgrade "127.0.0.1:${PORT}" "Connection: close" "Upgrade: websocket"
+check "an Upgrade header without Connection upgrade still requires Origin" "${CODE}" "403"
+ws_upgrade "127.0.0.1:${OTHER_PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1:${OTHER_PORT}"
+check "a terminal upgrade naming another port in both Host and Origin is 403" "${CODE}" "403"
 get /api/health
 check "the dashboard still answers" "${CODE}" "200"
 
