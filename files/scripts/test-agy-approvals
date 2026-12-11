@@ -1,0 +1,3 @@
+#!/usr/bin/env zsh
+# lib/agy_approvals.py, agy's tool approvals answered from the question inbox: lib/test_agy_approvals.py.
+exec python3 "${0:A:h}/lib/test_agy_approvals.py" "$@"

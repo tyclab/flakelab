@@ -157,6 +157,41 @@ rules and the measured behaviour the code does not show.
   per call.
 - `NOTIFY_WEBHOOK_URL` is a secret: never on a command line or in output.
 
+## agy approvals
+
+- `lib/agy_approvals.py`, the user service `flakelab-agy-approvals`
+  (`agy.approvals`, Herdr hosts only), lists the core's terminals every 3 s and
+  reads the screen of each agy approval: agy's own status `blocked`/`permission`
+  with msg `Approve <Kind>: …` (`Bash`, `McpTool`), of the agy at or below the
+  terminal's foreground process. No agy hook runs while one is open or after a
+  deny (agy 1.5.28, measured), so `flakelab notify --agy`, a Stop hook, never
+  pushes for one.
+- Measured on 1.5.28: the msg collapses a command's whitespace and cuts it
+  after 74 characters with `…`, and names an MCP tool without its arguments.
+  Each command line is indented three spaces, a wrap goes on in column 0. An
+  MCP prompt's call line stands right above it, a blank line between, and is
+  cut with `...` when it does not fit. The menu must agree with the msg; the
+  call line is part of the prompt, and cut arguments make its record one the
+  phone cannot answer. Every prompt reaches `blocked` at a new Herdr turn, also
+  after a deny.
+- A digit chooses and submits its option wherever the marker stands: `1` allow
+  once, `4` deny, in both menus; neither writes a rule. Before the key: the same
+  core, then `terminal.get` (same agy pid and start, turn and msg), the menu read
+  again and equal to the record's, `terminal.get` once more. `terminal.keys`
+  takes no precondition, so input in that last moment is not excluded.
+  `LAYOUTS` is keyed by agy version: an unmeasured version types nothing. A
+  record the phone cannot answer has no buttons.
+- One record per prompt: terminal, agy pid and start, turn and msg, and the
+  menu on screen. Its end is final while the prompt shows. Records and ended
+  prompts live in `$XDG_RUNTIME_DIR/flakelab-agy-approvals/state.json`, so a
+  restart takes the open ones over; after 60 s without the core they come down.
+  Activation never restarts the unit, and `flakelab doctor` names a previous
+  generation's code.
+- Open: tmux hosts; MCP arguments longer than the call line (agy's transcript
+  holds them in full while the prompt is open, measured, but is not read).
+- Suites `test-agy-approvals`, `test-nix-doctor`; flake check
+  `agy-approvals-unit`.
+
 ## Codex cleanup
 
 - Only the `flakelab-codex-cleanup` timer runs it. It deletes a local rollout

@@ -907,6 +907,32 @@ else
   fi
 fi
 
+# agy approvals — flakelab-agy-approvals, the user unit `flakelab.agy.approvals` declares.
+if [[ "${FLAKELAB_AGY_APPROVALS:-false}" == true ]]; then
+  log_head "agy approvals"
+  if ${NO_USER_MANAGER} || ! command -v systemctl > /dev/null 2>&1; then
+    log_warn "agy.approvals is on, but no user manager runs flakelab-agy-approvals.service"
+  else
+    _apr_show="$(systemctl --user show flakelab-agy-approvals.service -p ActiveState -p MainPID 2> /dev/null)"
+    _apr_pid="${_apr_show##*MainPID=}"; _apr_pid="${_apr_pid%%$'\n'*}"
+    _apr_proc="${FLAKELAB_PROC_ROOT:-/proc}/${_apr_pid}/cmdline"
+    _apr_cmd=""
+    [[ -n "${_apr_pid}" && -r "${_apr_proc}" ]] && _apr_cmd="$(tr '\0' ' ' < "${_apr_proc}")"
+    if [[ "${_apr_show}" != *ActiveState=active* ]]; then
+      log_warn "agy.approvals is on, but flakelab-agy-approvals.service is not running: agy's tool approvals stay in the terminal"
+      log_hint "systemctl --user status flakelab-agy-approvals.service"
+    elif [[ " ${_apr_cmd}" == *" ${0:A:h}/lib/agy_approvals.py "* ]]; then
+      log_ok "flakelab-agy-approvals.service runs this generation's code: agy's tool approvals reach the question inbox"
+    elif [[ -z "${_apr_cmd}" ]]; then
+      log_warn "the process of flakelab-agy-approvals.service (${_apr_pid}) cannot be read"
+    else
+      # Activation never restarts it; a restart takes its open records over.
+      log_warn "flakelab-agy-approvals.service runs a previous generation's code; activation never restarts it"
+      log_hint "systemctl --user restart flakelab-agy-approvals.service"
+    fi
+  fi
+fi
+
 # Which file git actually reads the flake's keys from.
 log_head "Git config"
 GITCONFIG="${HOME}/.gitconfig"

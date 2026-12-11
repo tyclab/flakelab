@@ -170,6 +170,7 @@ in
     ./prune.nix
     ./codex-cleanup.nix
     ./agy-cleanup.nix
+    ./agy-approvals.nix
     ./lane-cleanup.nix
     ./tycswap.nix
     ./web.nix
