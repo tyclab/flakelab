@@ -80,9 +80,11 @@ sessions` or you started that agy. The prompt stays answerable in the terminal;
 the first answer wins, and an answer there takes the push down. A phone answer
 is typed only into the same prompt, still open, of an agy version whose menus
 flakelab knows (1.5.28); otherwise nothing is typed and a reminder says to
-answer in the terminal. The phone has no "always allow", and a prompt is pushed
-once. `flakelab doctor` warns when the option is on and its service is not
-running. tmux hosts are open.
+answer in the terminal. A prompt the phone cannot answer, such as an MCP call
+whose arguments agy cuts on screen, comes without buttons. The phone has no
+"always allow", and a prompt is pushed once. `flakelab doctor` warns when the
+option is on and its service is not running or runs older code. tmux hosts are
+open.
 
 `flakelab notify` sends a plain push to an ntfy topic (`NTFY_URL`, `NTFY_TOKEN`)
 or a JSON webhook when a session waits; `--dry-run` shows the request. A hook

@@ -2,23 +2,28 @@
 """agy's own tool-approval prompts in Herdr terminals, as question-inbox records (agy.approvals).
 
 agy reports an open approval to Herdr as status `blocked`, kind `permission`, msg `Approve <Kind>: …`,
-and runs no hook beside it. Every few seconds this lists the core's terminals: each such prompt of
-an agy process gets one inbox record with the options "Allow once" and "Deny". A prompt that leaves
-the terminal (answered there, or its agy gone) cancels its record, which takes the push down. A
-phone answer is typed, as agy's own key for that choice, only after a fresh look finds the same
-prompt: the same agy process and Herdr turn and status, and on screen the same menu, in a layout
-this file knows for the running agy version. Otherwise nothing is typed, the record is cancelled and
-a reminder says to answer in the terminal. A prompt whose record ended (expired after the inbox's
-25 minutes, cancelled or answered) is not pushed again. Measured: docs/agents/cli-development.md.
+and runs no hook beside it. Every few seconds this lists the core's terminals and reads the screen
+of each such prompt of an agy process: each prompt gets one inbox record with the options "Allow
+once" and "Deny". A prompt that leaves the terminal (answered there, or its agy gone), or that
+another prompt replaces, cancels its record, which takes the push down. A phone answer is typed, as
+agy's own key for that choice, only after a fresh look finds the same prompt: the same core, agy
+process, Herdr turn and status, and on screen the same menu, in a layout this file knows for the
+running agy version. Otherwise nothing is typed, the record is cancelled and a reminder says why. A
+prompt whose record ended (expired after the inbox's 25 minutes, cancelled or answered) is not
+pushed again; the records and the ended prompts outlive a restart of the service, so a restart
+pushes nothing twice. Measured: docs/agents/cli-development.md.
 """
 
+import json
 import os
+from pathlib import Path
 import re
 import secrets
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -31,16 +36,17 @@ ALLOW, DENY = "Allow once", "Deny"
 INTERVAL = 3      # seconds between looks; the inbox expires a record nobody polls for 90 s
 HISTORY = 100     # lines above the screen a long prompt may start in
 SETTLE = 6        # seconds a prompt's menu may take to show before its record goes out without it
+OUTAGE = 60       # seconds without a look at the core before the open records come down
 SUBJECT = 2000    # characters of a command or a tool call in the question
 
 
 class Layout:
     """One approval menu as agy draws it: the header over the prompt, the question, each option's
-    text, the key line under them and the keys that choose "Allow once" and "Deny"."""
+    text ({tool}: the MCP tool its status names), the key line under them and the keys that choose
+    "Allow once" and "Deny"."""
 
     def __init__(self, header, question, options, footer, keys):
-        self.header, self.question, self.footer, self.keys = header, question, footer, keys
-        self.options = [re.compile(option) for option in options]
+        self.header, self.question, self.options, self.footer, self.keys = header, question, options, footer, keys
 
 
 ALWAYS = r" \(Persist to settings\.json\)"
@@ -53,11 +59,11 @@ SHELL = Layout("Command", "Run this command?",
                "↑/↓ Navigate · tab Amend · ctrl+g edit/expand command", {ALLOW: "1", DENY: "4"})
 MCP = Layout("MCP", "Allow calling this tool?",
              [r"Yes, allow tool call",
-              r"Yes, and always allow tool '.+' in this conversation",
-              r"Yes, and always allow tool '.+'" + ALWAYS,
+              r"Yes, and always allow tool '{tool}' in this conversation",
+              r"Yes, and always allow tool '{tool}'" + ALWAYS,
               r"No, deny tool call",
-              r"No, and always deny tool '.+' in this conversation",
-              r"No, and always deny tool '.+'" + ALWAYS],
+              r"No, and always deny tool '{tool}' in this conversation",
+              r"No, and always deny tool '{tool}'" + ALWAYS],
              "↑/↓ Navigate · tab Amend", {ALLOW: "1", DENY: "4"})
 # By agy version, then by the kind its status names ("Approve Bash: …", "Approve McpTool: …").
 LAYOUTS = {"1.5.28": {"Bash": SHELL, "McpTool": MCP}}
@@ -65,20 +71,29 @@ DECISION = {"Bash": "allow this command?", "McpTool": "allow this MCP tool?"}
 
 OPTION = re.compile(r"([> ]) (\d)\. (.+)")
 RULE = re.compile(r"─+")
-CALL = re.compile(r"● (.+?)(?: \(ctrl\+o to expand\))?")
+# agy cuts a call line that does not fit with "..." and never wraps it (measured).
+CALL = re.compile(r"● ([^\s(]+)\((.*)\)")
+EXPAND = " (ctrl+o to expand)"
+GONE = "the prompt is no longer showing"
 
 
 def log(text):
     print(text, file=sys.stderr, flush=True)
 
 
-def menu(text, layout):
-    """The prompt of layout at the foot of a terminal's text: {block, subject, reason}, else None.
+def squash(text):
+    return re.sub(r"\s+", "", text)
 
-    block is the prompt from its header down, with the choice marker and the status bar beside
-    `esc to cancel` taken out: what a fresh look compares. A line agy wrapped at the terminal's
-    width goes on in column 0 (measured), so such a line joins the one before it with a space.
-    Anything else, the amend input under option 4 among it, is not this layout.
+
+def menu(text, layout, msg):
+    """The prompt of layout at the foot of a terminal's text, for the status msg Herdr shows:
+    {block, subject, reason, cut}, else None.
+
+    block is the prompt from its header down (an MCP prompt's from its call line), with the choice
+    marker and the status bar beside `esc to cancel` taken out: what a fresh look compares. agy
+    wraps a long line at the terminal's width and goes on in column 0 (measured); the subject keeps
+    those line breaks, as the terminal shows them. Anything else, the amend input under option 4
+    among it, and a menu that does not match msg, is not this layout.
     """
     lines = [line.rstrip() for line in text.split("\n")]
     while lines and not lines[-1]:
@@ -89,6 +104,8 @@ def menu(text, layout):
     if not asked:
         return None
     question = asked[-1]
+    named = msg.partition(": ")[2]
+    patterns = [re.compile(option.replace("{tool}", re.escape(named))) for option in layout.options]
     options, marked = [], 0
     for line in lines[question + 1:-3]:
         match = OPTION.fullmatch(line)
@@ -99,15 +116,15 @@ def menu(text, layout):
             options[-1][1] += " " + line
         else:
             return None
-    if (marked != 1 or [number for number, _ in options] != list(range(1, len(layout.options) + 1))
-            or not all(pattern.fullmatch(option) for pattern, (_, option) in zip(layout.options, options))):
+    if (marked != 1 or [number for number, _ in options] != list(range(1, len(patterns) + 1))
+            or not all(pattern.fullmatch(option) for pattern, (_, option) in zip(patterns, options))):
         return None
-    found = (shell if layout is SHELL else tool)(lines, question)
+    found = (shell if layout is SHELL else tool)(lines, question, named)
     if not found:
         return None
-    top, subject, reason = found
+    top, subject, reason, cut = found
     block = [re.sub(r"^> (\d)\. ", r"  \1. ", line) for line in lines[top:-1]] + ["esc to cancel"]
-    return {"block": "\n".join(block), "subject": subject[:SUBJECT], "reason": reason}
+    return {"block": "\n".join(block), "subject": subject[:SUBJECT], "reason": reason, "cut": cut}
 
 
 def framed(lines, index, header):
@@ -115,8 +132,13 @@ def framed(lines, index, header):
     return index >= 2 and not lines[index] and RULE.fullmatch(lines[index - 1]) and lines[index - 2] == header
 
 
-def shell(lines, question):
-    """(top, command, reason) of the shell prompt above its question line."""
+def shell(lines, question, named):
+    """(top, command, reason, False) of the shell prompt above its question line.
+
+    Each line of the command is indented three spaces, its own indentation after them; a blank
+    line of it shows blank, and a wrapped line goes on in column 0 (measured). The status msg
+    carries the command with its whitespace collapsed, cut after 74 characters with "…".
+    """
     end = question - 1
     if end < 1 or lines[end]:
         return None
@@ -124,7 +146,12 @@ def shell(lines, question):
     if ask is None:
         return None
     command = lines[ask + 1:end]
-    if not command or not command[0].startswith("   ") or any(not line or line[0].isspace() for line in command[1:]):
+    if (not command or not command[0].startswith("   ") or not command[-1]
+            or any(line and line[0].isspace() and not line.startswith("   ") for line in command)):
+        return None
+    text = "\n".join(line[3:] if line.startswith("   ") else line for line in command)
+    want = named.removesuffix("…")
+    if not (squash(text).startswith(squash(want)) if named.endswith("…") else squash(text) == squash(want)):
         return None
     reason, top = None, ask - 1
     if top >= 0 and lines[top]:
@@ -135,18 +162,31 @@ def shell(lines, question):
         top = start - 1
     if not framed(lines, top, SHELL.header):
         return None
-    return top - 2, " ".join(line.strip() for line in command), reason
+    return top - 2, text, reason, False
 
 
-def tool(lines, question):
-    """(top, server/tool with the arguments agy shows on its call line, None) above the MCP question."""
-    name = lines[question - 2] if question >= 2 else ""
-    if lines[question - 1] or not name or name[0].isspace() or not framed(lines, question - 3, MCP.header):
+def tool(lines, question, named):
+    """(top, server/tool(arguments), None, cut) of the MCP prompt above its question line.
+
+    The tool's call line stands right above the prompt, a blank line between (measured), and is
+    part of the prompt: two calls of one tool differ there. Arguments agy cut with "..." do not
+    show what the call does, so a phone answer to them is not typed (cut).
+    """
+    header = question - 5
+    if lines[question - 1] or lines[question - 2] != named or not framed(lines, question - 3, MCP.header):
         return None
-    top = question - 5
-    calls = (CALL.fullmatch(line) for line in reversed(lines[:top]) if line.startswith(f"● {name}("))
-    call = next((match[1] for match in calls if match), name)
-    return top, call, None
+    call = CALL.fullmatch(lines[header - 2].removesuffix(EXPAND)) if header >= 2 and not lines[header - 1] else None
+    if not call or call[1] != named:
+        return None
+    arguments, cut = call[2], call[2].endswith("...")
+    if not cut and arguments:
+        try:
+            complete = isinstance(json.loads(arguments), dict)
+        except ValueError:
+            complete = False
+        if not complete:
+            return None
+    return header - 2, f"{named}({arguments})", None, cut
 
 
 def agy_version(pid):
@@ -169,23 +209,58 @@ def approval(terminal):
             and status.get("kind") == "permission" and str(status.get("msg", "")).startswith("Approve "))
 
 
-class Watcher:
-    """One look every INTERVAL; records by prompt, keyed (terminal, agy pid, its start, Herdr turn, msg)."""
+def state_path():
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    return runtime / "flakelab-agy-approvals" / "state.json"
 
-    def __init__(self, box, core=None, transport=questions.Transport, version=agy_version, clock=time.monotonic):
+
+class Watcher:
+    """One look every INTERVAL. A prompt's base is (terminal, agy pid, its start, Herdr turn, msg),
+    its identity the base and its menu block; one record per base at a time."""
+
+    def __init__(self, box, core=None, transport=questions.Transport, version=agy_version, clock=time.monotonic,
+                 state=None):
         self.box, self.version, self.clock = box, version, clock
         self.connect = core or (lambda: Core(socket_path()))
         self.inbox = transport()
         self.core = None
+        self.state = Path(state) if state else state_path()
         self.records, self.ended, self.seen, self.versions = {}, set(), {}, {}
-        self.unread = None  # why the last look at the core failed, logged once
+        self.unread, self.unread_since, self.saved = None, None, None
+        self.load()
+
+    # -- state that outlives a restart -------------------------------------------------------------
+
+    def load(self):
+        try:
+            data = json.loads(self.state.read_text())
+            self.records = {tuple(record["base"]): record for record in data["records"]}
+            self.ended = {tuple(identity) for identity in data["ended"]}
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            log(f"agy-approvals: {self.state} not read, starting without it: {error}")
+            self.records, self.ended = {}, set()
+
+    def save(self):
+        text = json.dumps({"records": list(self.records.values()), "ended": sorted(self.ended, key=repr)})
+        if text == self.saved:
+            return
+        try:
+            self.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", dir=self.state.parent, delete=False) as out:
+                out.write(text)
+            os.replace(out.name, self.state)  # NamedTemporaryFile creates it 0600
+            self.saved = text
+        except OSError as error:
+            log(f"agy-approvals: {self.state} not written: {error}")
 
     # -- the core -------------------------------------------------------------------------------
 
-    def terminals(self):
+    def ensure(self):
         if self.core is None:
             self.core = self.connect()
-        return self.core.call("terminal.list", {})["terminals"]
+        return self.core
 
     def drop(self):
         if self.core is not None:
@@ -197,113 +272,155 @@ class Watcher:
 
     @staticmethod
     def agy(terminal, procs):
-        """(pid, start) of the agy conversation process at or below the terminal's process."""
-        root = terminal.get("pid")
+        """(pid, start) of the agy conversation process at or below the terminal's foreground
+        process (a lane's launcher, or a shell's foreground agy); a stopped one shows no prompt."""
+        root = (terminal.get("foreground") or {}).get("pid") or terminal.get("pid")
         pid = agy_lane.process(root, procs) if isinstance(root, int) else None
-        return (pid, procs.start(pid)) if pid else None
+        fields = procs.stat(pid) if pid else None
+        return (pid, procs.start(pid)) if fields and fields[0] not in ("T", "t") else None
 
-    def shown(self):
-        """{key: (terminal, agy)} for every approval the core shows now."""
+    def version_of(self, agy, procs):
+        self.versions = {known: value for known, value in self.versions.items() if procs.start(known[0]) == known[1]}
+        if agy not in self.versions:
+            self.versions[agy] = self.version(agy[0])
+        return self.versions[agy]
+
+    def read(self, core, address, layout, msg):
+        try:
+            text = core.call("terminal.read", {"terminal": address, "lines": HISTORY})["text"]
+        except RpcError:
+            return None  # the terminal went between the list and the read
+        return menu(text, layout, msg)
+
+    def look(self):
+        """{base: prompt} for every approval the core shows now, with its menu read from the screen."""
+        core = self.ensure()
         procs = session_map.Procs()
-        found = {}
-        for terminal in self.terminals():
+        shown = {}
+        for terminal in core.call("terminal.list", {})["terminals"]:
             agy = self.agy(terminal, procs) if approval(terminal) else None
-            if agy and agy[1] is not None:
-                key = (terminal["address"], *agy, terminal.get("turn"), terminal["status"]["msg"])
-                found[key] = terminal, agy
-        return found
+            if not agy or agy[1] is None:
+                continue
+            msg = terminal["status"]["msg"]
+            kind = msg.removeprefix("Approve ").partition(":")[0]
+            version = self.version_of(agy, procs)
+            layout = LAYOUTS.get(version, {}).get(kind)
+            found = self.read(core, terminal["address"], layout, msg) if layout else None
+            shown[(terminal["address"], *agy, terminal.get("turn"), msg)] = {
+                "terminal": terminal, "kind": kind, "version": version, "layout": layout, "found": found}
+        return shown
 
     # -- one look -------------------------------------------------------------------------------
 
     def cycle(self):
         try:
-            shown = self.shown()
+            shown = self.look()
         except (Refusal, OSError, ValueError, KeyError, TypeError) as error:
-            # No look at the terminals: open records stay, and a phone answer finds no prompt to type into.
-            if self.unread is None:
-                log(f"agy-approvals: Herdr core not read: {error}")
-            self.unread = str(error)
-            self.drop()
-            shown = None
-        if shown is not None:
+            self.blind(error)
+        else:
             if self.unread is not None:
                 log("agy-approvals: Herdr core read again")
-                self.unread = None
-            for key in list(self.records):
-                if key not in shown:
-                    self.withdraw(self.records.pop(key))
-            self.ended &= set(shown)
-            self.seen = {key: since for key, since in self.seen.items() if key in shown}
-            self.versions = {agy: known for agy, known in self.versions.items() if any(key[1:3] == agy for key in shown)}
-            for key, (terminal, agy) in shown.items():
-                if key not in self.records and key not in self.ended:
-                    self.open(self.core, key, terminal, agy)
-        for key in list(self.records):
-            self.follow(key)
+            self.unread = self.unread_since = None
+            self.reconcile(shown)
+        for base in list(self.records):
+            self.follow(base)
+        self.save()
 
-    def open(self, core, key, terminal, agy):
-        """The record for a newly shown prompt; none yet while its menu may still be drawing."""
-        address, msg = terminal["address"], terminal["status"]["msg"]
-        kind = msg.removeprefix("Approve ").partition(":")[0]
-        since = self.seen.setdefault(key, self.clock())
-        if agy not in self.versions:
-            self.versions[agy] = self.version(agy[0])
-        version = self.versions[agy]
-        layout = LAYOUTS.get(version, {}).get(kind)
-        found = None
-        if layout:
-            try:
-                found = menu(core.call("terminal.read", {"terminal": address, "lines": HISTORY})["text"], layout)
-            except (Refusal, OSError, ValueError, KeyError, TypeError):
-                found = None
-            if not found and self.clock() - since < SETTLE:
-                return
-        why = (None if found else f"agy {version} has no prompt layout flakelab knows" if not layout
-               else "flakelab does not recognise the menu on screen")
+    def blind(self, error):
+        """No look at the terminals: a phone answer finds no prompt to type into, and after OUTAGE
+        the open records come down, so a gone core's prompts do not stay on the phone."""
+        if self.unread is None:
+            log(f"agy-approvals: Herdr core not read: {error}")
+            self.unread, self.unread_since = str(error), self.clock()
+        self.drop()
+        if self.clock() - self.unread_since >= OUTAGE:
+            for base in list(self.records):
+                self.withdraw(self.records[base])
+                self.finish(base)
+
+    def reconcile(self, shown):
+        for base, record in list(self.records.items()):
+            now = shown.get(base)
+            found = now and now["found"]
+            if now is None or (found and record["block"] is not None and found["block"] != record["block"]):
+                # Answered in the terminal, its agy gone, or another prompt at the same turn and msg.
+                self.withdraw(self.records.pop(base))
+        self.ended = {identity for identity in self.ended if identity[:5] in shown}
+        self.seen = {base: since for base, since in self.seen.items() if base in shown}
+        for base, now in shown.items():
+            if base in self.records:
+                continue
+            found = now["found"]
+            if found:
+                if base + (found["block"],) not in self.ended:
+                    self.open(base, now)
+                continue
+            # No menu read (yet): one that ended may be flickering, a new one may still be drawing.
+            since = self.seen.setdefault(base, self.clock())
+            settled = not now["layout"] or self.clock() - since >= SETTLE
+            if settled and not any(identity[:5] == base for identity in self.ended):
+                self.open(base, now)
+
+    def open(self, base, now):
+        terminal, kind, version, layout, found = now["terminal"], now["kind"], now["version"], now["layout"], now["found"]
+        address, msg = base[0], base[4]
+        if found and found["cut"]:
+            why = "agy shows the call's arguments cut, so the phone does not see them"
+        elif found:
+            why = None
+        elif version is None:
+            why = "flakelab cannot read the version of this agy"
+        elif not layout:
+            why = (f"flakelab knows no {kind} prompt of agy {version}" if version in LAYOUTS
+                   else f"flakelab knows no prompt layout of agy {version}")
+        else:
+            why = "flakelab does not recognise the menu on screen"
         folder = (terminal.get("foreground") or {}).get("cwd") or terminal.get("cwd") or ""
-        name = terminal.get("name") or f"terminal {address}" + (f" ({os.path.basename(folder)})" if folder else "")
+        place = os.path.basename(folder.rstrip("/")) or folder
+        name = terminal.get("name") or f"terminal {address}" + (f" ({place})" if place else "")
         where = f"{name} on {self.box}"
         lines = [f"{where}: {DECISION.get(kind, 'allow this action?')}",
                  found["subject"] if found else msg.removeprefix("Approve ")]
         if found and found["reason"]:
             lines.append("Reason: " + found["reason"])
         if why:
-            lines.append(f"A phone answer cannot be typed ({why}): answer in the terminal.")
-        self.records[key] = {
-            "id": str(uuid.uuid4()), "token": secrets.token_hex(32), "created": False, "terminal": address,
-            "agy": agy, "turn": key[3], "msg": msg, "layout": layout if found else None,
+            lines.append(f"Answer in the terminal: {why}.")
+        self.records[base] = {
+            "id": str(uuid.uuid4()), "token": secrets.token_hex(32), "created": False, "base": list(base),
+            "core": self.core.id if self.core else None, "kind": kind, "version": version,
             "block": found["block"] if found else None, "why": why, "where": where,
-            "create": {"question": "\n".join(lines)[:12000], "options": [ALLOW, DENY], "agent": "agy",
+            "create": {"question": "\n".join(lines)[:12000], "options": [] if why else [ALLOW, DENY], "agent": "agy",
                        "context": f"Herdr terminal {address}, folder {folder}, agy {version or 'of unknown version'}.",
                        "project": folder[:1000], "host": self.box[:200]}}
-        log(f"agy-approvals: {address} {kind} prompt at turn {key[3]}"
+        log(f"agy-approvals: {address} {kind} prompt at turn {base[3]}"
             + (f"; not answerable from the phone: {why}" if why else ""))
 
     def post(self, record, op, **extra):
         return self.inbox.post({"id": record["id"], "token": record["token"], "op": op, **extra})
 
-    def follow(self, key):
+    def follow(self, base):
         """Create the record or poll it; act on a phone answer or on its end in the inbox."""
-        record = self.records[key]
+        record = self.records[base]
         try:
             reply = self.post(record, "poll") if record["created"] else self.post(record, "create", **record["create"])
         except questions.ProtocolError:
             # The inbox refuses this record (it never saw it, or will not take it): it ends here.
-            log(f"agy-approvals: the inbox refused the record for {record['terminal']}")
-            self.finish(key)
+            log(f"agy-approvals: the inbox refused the record for {record['base'][0]}")
+            self.finish(base)
             return
         except ConnectionError:
             return  # created or not, the same id and body go again at the next look
         record["created"] = True
         status = reply.get("status")
         if status == "answered":
-            self.answered(key, str(reply.get("answer", "")))
+            self.answered(base, str(reply.get("answer", "")))
         elif status != "pending":
-            self.finish(key)  # expired, cancelled, or delivered: never pushed again
+            self.finish(base)  # expired, cancelled, or delivered: never pushed again
 
-    def finish(self, key):
-        self.records.pop(key, None)
-        self.ended.add(key)
+    def finish(self, base):
+        record = self.records.pop(base, None)
+        if record is not None:
+            self.ended.add(base + (record["block"],))
 
     def withdraw(self, record):
         """The prompt left the terminal: take its record and push down."""
@@ -311,24 +428,24 @@ class Watcher:
             self.post(record, "cancel")  # also when a create's reply was lost
         except (ConnectionError, ValueError):
             pass  # never created, or unpolled: the inbox expires it within 90 s
-        log(f"agy-approvals: {record['terminal']} prompt at turn {record['turn']} left the terminal")
+        log(f"agy-approvals: {record['base'][0]} prompt at turn {record['base'][3]} came down")
 
-    def answered(self, key, answer):
-        record = self.records[key]
+    def answered(self, base, answer):
+        record = self.records[base]
         why = self.typed(record, answer)
         try:
             self.post(record, "cancel" if why else "delivered")
         except (ConnectionError, ValueError):
             pass
-        self.finish(key)
+        self.finish(base)
         if why is None:
-            log(f"agy-approvals: typed {answer} into {record['terminal']}")
+            log(f"agy-approvals: typed {answer} into {record['base'][0]}")
             return
-        log(f"agy-approvals: {answer[:40]!r} not typed into {record['terminal']}: {why}")
+        log(f"agy-approvals: {answer[:40]!r} not typed into {record['base'][0]}: {why}")
+        verb = "may not have reached" if record.get("unsure") else "was not typed into"
         note = {"id": str(uuid.uuid4()), "token": secrets.token_hex(32), "op": "remind",
-                "question": f"{record['where']}: “{answer[:200]}” "
-                            f"{'may not have reached' if record.get('unsure') else 'was not typed into'} agy: {why}. "
-                            "Answer in the terminal.",
+                "question": f"{record['where']}: “{answer[:200]}” {verb} agy: {why}."
+                            + ("" if why == GONE else " Answer in the terminal."),
                 "options": [], **{name: record["create"][name] for name in ("context", "agent", "project", "host")}}
         try:
             self.inbox.post(note)
@@ -336,10 +453,9 @@ class Watcher:
             log("agy-approvals: the reminder could not reach the inbox")
 
     def same(self, record, terminal):
-        procs = session_map.Procs()
-        return (approval(terminal) and terminal.get("address") == record["terminal"]
-                and terminal.get("turn") == record["turn"] and terminal["status"]["msg"] == record["msg"]
-                and self.agy(terminal, procs) == record["agy"])
+        address, pid, start, turn, msg = record["base"]
+        return (approval(terminal) and terminal.get("address") == address and terminal.get("turn") == turn
+                and terminal["status"]["msg"] == msg and self.agy(terminal, session_map.Procs()) == (pid, start))
 
     def typed(self, record, answer):
         """Type the answer's key into the record's prompt: None, else why nothing was typed."""
@@ -347,42 +463,42 @@ class Watcher:
             return "the reply was neither Allow once nor Deny"
         if record["why"]:
             return record["why"]
-        address = record["terminal"]
+        address, msg = record["base"][0], record["base"][4]
+        layout = LAYOUTS[record["version"]][record["kind"]]
         try:
-            core = self.core or self.connect()
-            self.core = core
+            core = self.ensure()
+            if core.id != record["core"]:
+                return "the Herdr core is another one"
             if not self.same(record, core.call("terminal.get", {"terminal": address})):
-                return "the prompt is no longer showing"
-            found = menu(core.call("terminal.read", {"terminal": address, "lines": HISTORY})["text"], record["layout"])
-            if not found or found["block"] != record["block"]:
+                return GONE
+            found = menu(core.call("terminal.read", {"terminal": address, "lines": HISTORY})["text"], layout, msg)
+            if not found or found["block"] != record["block"] or found["cut"]:
                 return "the terminal shows another prompt or a changed menu"
             # Last, nearest the key: still the same prompt.
             if not self.same(record, core.call("terminal.get", {"terminal": address})):
-                return "the prompt is no longer showing"
+                return GONE
         except RpcError as error:
             return f"Herdr refused: {error}"
         except (Refusal, OSError, ValueError, KeyError, TypeError) as error:
             self.drop()
             return f"Herdr could not be read: {error}"
         try:
-            pressed = core.call("terminal.keys", {"terminal": address, "keys": [record["layout"].keys[answer]]})
+            pressed = core.call("terminal.keys", {"terminal": address, "keys": [layout.keys[answer]]})
+        except RpcError as error:
+            return f"Herdr refused the key: {error}"
         except (Refusal, OSError, ValueError, KeyError, TypeError) as error:
             self.drop()
             record["unsure"] = True
             return f"Herdr did not confirm the key ({error})"
-        if pressed.get("turn") != record["turn"]:
-            log(f"agy-approvals: {address} was at turn {pressed.get('turn')} when the key went in, not {record['turn']}")
+        if pressed.get("turn") != record["base"][3]:
+            log(f"agy-approvals: {address} was at turn {pressed.get('turn')} when the key went in, "
+                f"not {record['base'][3]}")
         return None
 
     def close(self):
-        """On stop: every record this run made comes down; the prompts stay in their terminals."""
-        for record in self.records.values():
-            if record["created"]:
-                try:
-                    self.post(record, "cancel")
-                except (ConnectionError, ValueError):
-                    pass
-        self.records.clear()
+        """On stop the records stay in the inbox and in the state file: a restart within the inbox's
+        90 s lease takes them over, and without one the inbox expires them and clears their push."""
+        self.save()
         self.drop()
 
     def run(self):
@@ -401,7 +517,7 @@ def main():
         watcher = Watcher(box)
     except ValueError as error:  # no NOTIFY_WEBHOOK_URL: the message names the variable, never a value
         log(f"agy-approvals: {error}")
-        return 2  # RestartPreventExitStatus: a restart would find none either
+        return 2  # the unit starts it again: the secrets may not be readable yet at boot
     for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(number, stop)
     log(f"agy-approvals: watching the Herdr core at {socket_path()} for agy approvals on {box}")

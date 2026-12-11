@@ -2953,6 +2953,37 @@ in
       touch $out
     '';
 
+  # The agy approvals service exists only with agy.approvals, needs a Herdr host, and is
+  # started again after any failure: at boot the secrets may not be readable yet.
+  agy-approvals-unit =
+    let
+      inherit (nixpkgs) lib;
+      base = self.nixosConfigurations.default;
+      ext = attrs: base.extendModules { modules = [ { flakelab = attrs; } ]; };
+      hmOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
+      on = ext {
+        sessionsBackend = "herdr";
+        installHerdrCore = true;
+        agy.approvals = true;
+        boxName = "box1";
+      };
+      tmux = ext {
+        sessionsBackend = "tmux";
+        agy.approvals = true;
+      };
+      service = (hmOf on).systemd.user.services.flakelab-agy-approvals;
+    in
+    assert !((hmOf base).systemd.user.services ? flakelab-agy-approvals);
+    assert lib.hasSuffix "/lib/agy_approvals.py" (builtins.head service.Service.ExecStart);
+    assert service.Service.Environment == [ "FLAKELAB_BOX_NAME=box1" ];
+    assert service.Service.Restart == "on-failure";
+    assert !(service.Service ? RestartPreventExitStatus);
+    assert service.Service."X-RestartIfChanged" == false;
+    assert service.Install.WantedBy == [ "default.target" ];
+    assert lib.any (a: !a.assertion && lib.hasInfix "agy.approvals" a.message) (hmOf tmux).assertions;
+    assert lib.all (a: a.assertion || !lib.hasInfix "agy.approvals" a.message) (hmOf on).assertions;
+    pkgs.runCommandLocal "flakelab-check-agy-approvals-unit" { } "touch $out";
+
   # The agy cleanup timer exists only with agy.enable and agy.cleanupPeriodDays, which
   # needs the transcripts in a state root to measure against; its service hands the
   # script the window and the root, with jq and gawk on the pinned PATH and agy's own

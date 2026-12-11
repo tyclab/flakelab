@@ -27,10 +27,10 @@ in
       Service = {
         ExecStart = "${pkgs.python3}/bin/python3 ${../../files/scripts}/lib/agy_approvals.py";
         Environment = lib.optional (cfg.boxName != null) "FLAKELAB_BOX_NAME=${cfg.boxName}";
+        # Also exit 2, no NOTIFY_WEBHOOK_URL: at boot the secrets may not be readable yet. Its
+        # records and ended prompts are kept in $XDG_RUNTIME_DIR, so a restart pushes nothing twice.
         Restart = "on-failure";
-        RestartSec = "5s";
-        # No NOTIFY_WEBHOOK_URL: stays failed, which flakelab doctor reports.
-        RestartPreventExitStatus = 2;
+        RestartSec = "30s";
       };
       Install.WantedBy = [ "default.target" ];
     };
