@@ -984,6 +984,11 @@ in
       };
       bare = withAgy { enable = true; };
       asking = later.extendModules { modules = [ { flakelab.questions.enable = true; } ]; };
+      auto = later.extendModules { modules = [ { flakelab.agy.agentDefaults = true; } ]; };
+      offAuto = withAgy {
+        enable = false;
+        agentDefaults = true;
+      };
       entry =
         name: sys:
         pkgs.writeText name
@@ -993,6 +998,8 @@ in
       entryEarlier = entry "agy-settings-earlier-activation" earlier;
       entryLater = entry "agy-settings-later-activation" later;
       entryAsking = entry "agy-settings-asking-activation" asking;
+      entryAuto = entry "agy-settings-auto-activation" auto;
+      entryOffAuto = entry "agy-settings-off-auto-activation" offAuto;
     in
     pkgs.runCommandLocal "flakelab-check-agy-settings"
       {
@@ -1094,6 +1101,37 @@ in
         jq -e '.permissions.allow == ["command(git status)","command(make test)",'"$nix"'] and .trustedWorkspaces == ["/work/a","/work/b"]' "$settings" > /dev/null
         bash -euo pipefail ${entryBare}
         jq -e '. == {"permissions":{"allow":['"$nix"']}}' "$settings" > /dev/null
+
+        echo "agy.agentDefaults sets auto mode over the user's, as claudeAgentDefaults does; off, agentMode is left alone"
+        fresh auto
+        mkdir -p "$dir"
+        echo '{"agentMode":"plan","colorScheme":"tokyo night"}' > "$settings"
+        bash -euo pipefail ${entryLater}
+        jq -e '.agentMode == "plan"' "$settings" > /dev/null
+        bash -euo pipefail ${entryAuto}
+        jq -e '.agentMode == "auto" and .colorScheme == "tokyo night"' "$settings" > /dev/null
+        bash -euo pipefail ${entryLater}
+        jq -e '.agentMode == "auto"' "$settings" > /dev/null
+        for other in '""' null false; do
+          echo "{\"agentMode\":$other}" > "$settings"
+          bash -euo pipefail ${entryAuto}
+          jq -e '.agentMode == "auto"' "$settings" > /dev/null
+        done
+
+        echo "unset is auto to agy, which drops an explicit auto at its start: the file as agy saves it is not rewritten"
+        fresh auto-unset
+        bash -euo pipefail ${entryAuto}
+        jq -e 'has("agentMode") | not' "$settings" > /dev/null
+        cp "$settings" before.json
+        inode="$(stat -c %i "$settings")"
+        bash -euo pipefail ${entryAuto}
+        cmp before.json "$settings"
+        test "$(stat -c %i "$settings")" = "$inode"
+
+        echo "agy.agentDefaults without agy.enable does nothing"
+        fresh off-auto
+        bash -euo pipefail ${entryOffAuto}
+        test ! -e "$HOME/.gemini"
 
         echo "null counts as none"
         fresh null
