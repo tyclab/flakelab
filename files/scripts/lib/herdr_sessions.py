@@ -528,7 +528,9 @@ def create(args, store, here=False, prompt=None):
                 command.append("--trust")
             result = subprocess.run(command, input=prompt, text=True, capture_output=True)
             if result.returncode:
-                store.update(key, phase="uncertain", error=result.stderr.strip())
+                # No terminal exists yet and codex_threads prints no session id on failure, so
+                # recovery could never adopt this record; keep it closed for its error trail.
+                store.update(key, open=False, phase="uncertain", error=result.stderr.strip())
                 raise Refusal(result.stderr.strip())
             row.update(json.loads(result.stdout))
             row["phase"] = "created"
@@ -602,7 +604,7 @@ def native_argv(row, prompt=None, new=False):
     if row.get("effort"):
         args += ["--effort", row["effort"]]
     if prompt:
-        args.append(prompt)
+        args += ["--", prompt]
     return args
 
 
@@ -1040,6 +1042,22 @@ def close(row, core, store):
 
     unchanged(row, requested)
     no_workers(store.read()["sessions"])
+    if not row.get("terminal"):
+        with recovery.creation_lock(store):
+            current = store.find(row["key"])
+            unchanged(current)
+            no_workers(store.read()["sessions"])
+            if (core is not None and not current.get("binding_key")
+                    and current.get("phase") not in ("creating", "uncertain")):
+                existing = recovery._owned(core, current)
+                if existing and existing.get("state") == "live":
+                    raise Refusal(f"Terminal {existing['address']} is live for this saved conversation; "
+                                  "run flakelab sessions --open first")
+            with store.edit() as rows:
+                unchanged(rows[row["key"]])
+                no_workers(rows)
+                rows[row["key"]].update(open=False, phase="closed")
+        return {"session": row["session"], "state": "closed"}
     state = inspect(row, core)
     if finished(state):
         intent("closed")
@@ -1372,25 +1390,28 @@ def main(argv=None):
     elif target := next((getattr(args, name) for name in ("state", "read", "send", "steer", "compact", "close", "wait")
                          if getattr(args, name)), None):
         row = store.find(target)
-        with for_record(row) as core:
-            if args.read:
-                inspect(row, core)
-                result = core.call("terminal.read", {"terminal": row["terminal"], "lines": args.lines})
-            elif args.send or args.steer:
-                text = prompt_of(args)
-                if not text.strip():
-                    raise Refusal("A message needs --prompt or --prompt-file")
-                result = message(row, core, text, bool(args.steer))
-                sent(store, row["key"], bool(args.steer))
-            elif args.compact:
-                result = compact(row, core)
-            elif args.close:
-                result = close(row, core, store)
-            else:
-                if args.wait:
-                    result = wait(row, core, store, args.timeout)
+        if args.close and not row.get("terminal") and (not row["open"] or row.get("phase") in ("creating", "uncertain")):
+            result = close(row, None, store)
+        else:
+            with for_record(row) as core:
+                if args.read:
+                    inspect(row, core)
+                    result = core.call("terminal.read", {"terminal": row["terminal"], "lines": args.lines})
+                elif args.send or args.steer:
+                    text = prompt_of(args)
+                    if not text.strip():
+                        raise Refusal("A message needs --prompt or --prompt-file")
+                    result = message(row, core, text, bool(args.steer))
+                    sent(store, row["key"], bool(args.steer))
+                elif args.compact:
+                    result = compact(row, core)
+                elif args.close:
+                    result = close(row, core, store)
                 else:
-                    result = inspect(row, core, store)
+                    if args.wait:
+                        result = wait(row, core, store, args.timeout)
+                    else:
+                        result = inspect(row, core, store)
     else:
         result = snapshot(store, args.open)
     print(json.dumps(result))

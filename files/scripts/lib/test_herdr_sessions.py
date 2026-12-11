@@ -197,6 +197,22 @@ class Sessions(unittest.TestCase):
             with self.assertRaises(hs.Refusal):
                 hs.native_argv({**self.row, "session": sid})
 
+    def test_claude_initial_prompt_is_separated_with_double_dash(self):
+        row = {"tool": "claude", "session": SID, "model": "opus", "effort": "high"}
+        self.assertEqual(
+            hs.native_argv(row, prompt="--flag-like", new=True),
+            ["claude", "--session-id", SID, "--model", "opus", "--effort", "high", "--", "--flag-like"],
+        )
+        self.assertEqual(hs.native_argv({"tool": "claude", "session": SID}, prompt="", new=True),
+                         ["claude", "--session-id", SID])
+        self.assertEqual(hs.native_argv({"tool": "claude", "session": SID}),
+                         ["claude", "--resume", SID])
+        codex_argv = hs.native_argv({"tool": "codex", "session": None}, prompt="--flag-like", new=True)
+        self.assertNotIn("--", codex_argv)
+        self.assertNotIn("--flag-like", codex_argv)
+        agy_argv = hs.native_argv({"tool": "agy", "session": None}, prompt="--flag-like", new=True)
+        self.assertEqual(agy_argv, ["agy", "-i", "--flag-like"])
+
     def test_claude_recovery_never_uses_last_reply_as_missing_current_settings(self):
         self.store.update(self.row["key"], tool="claude", model=None, effort=None)
         historical = {"transcript": "/fixture/native.jsonl", "selection_state": "unobserved",
@@ -1849,6 +1865,60 @@ class Sessions(unittest.TestCase):
                 patch.object(hs.subprocess, "Popen", return_value=SimpleNamespace(wait=lambda: 1)):
             self.assertEqual(hs.launch(self.store, self.row["key"]), 1)
         self.assert_failed_save_kept()
+
+    def test_close_marks_record_without_live_terminal_closed(self):
+        stuck = {**self.row, "key": "stuck-key", "session": None, "terminal": None,
+                 "name": "curtain-stuck", "open": True, "phase": "uncertain"}
+        self.store.put(stuck)
+        with patch.object(hs, "Store", return_value=self.store), \
+                patch.object(hs, "for_record", side_effect=AssertionError("must not open core")), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(hs.dispatch(["--close", "curtain-stuck"]), 0)
+            self.assertEqual(json.loads(output.getvalue()), {"session": None, "state": "closed"})
+        saved = self.store.find("stuck-key")
+        self.assertEqual((saved["open"], saved["phase"]), (False, "closed"))
+        with patch.object(hs, "Store", return_value=self.store), \
+                patch.object(hs, "for_record", side_effect=AssertionError("must not open core")), \
+                patch.object(hs, "tmux_lane", return_value=False), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(hs.dispatch(["--close", "curtain-stuck"]), 0)
+            self.assertEqual(json.loads(output.getvalue()), {"session": None, "state": "closed"})
+
+        created = {**self.row, "key": "unborn-key", "terminal": None, "name": "unborn", "open": True, "phase": "created"}
+        self.store.put(created)
+        self.assertEqual(hs.close(created, self.core, self.store), {"session": SID, "state": "closed"})
+        self.assertFalse(self.store.find("unborn-key")["open"])
+
+        adopted = {**self.row, "key": "adopted-key", "terminal": None, "name": "adopted", "open": True, "phase": "created"}
+        self.store.put(adopted)
+        self.core.others["t9"] = {"address": "t9", "state": "live", "labels": {"flakelab.record": "adopted-key"}}
+        with self.assertRaisesRegex(hs.Refusal, "Terminal t9 is live"):
+            hs.close(adopted, self.core, self.store)
+        self.assertTrue(self.store.find("adopted-key")["open"])
+
+        parent = {**stuck, "key": "parent-stuck", "name": "parent-stuck"}
+        child = {**self.row, "key": "child-open", "session": "01a224d6-a9a0-71b1-a215-e16d13a11d4c",
+                 "name": "child-open", "parent_key": "parent-stuck"}
+        self.store.put(parent)
+        self.store.put(child)
+        with self.assertRaisesRegex(hs.Refusal, "Close the saved workers first"):
+            hs.close(parent, None, self.store)
+        self.assertTrue(self.store.find("parent-stuck")["open"])
+
+    def test_failed_codex_start_records_closed_uncertain_row(self):
+        args = SimpleNamespace(tool="codex", directory=str(self.base), prompt="hello", prompt_file=None,
+                               model=None, effort=None, name="failed-codex", parent=None, trust=False)
+        failed = SimpleNamespace(returncode=1, stdout="", stderr="Error: no trust decision\n")
+        with patch.object(hs, "Core", return_value=self.core), \
+                patch.object(hs, "ensure_codex"), \
+                patch.object(hs, "parent_record", return_value=None), \
+                patch.object(hs.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(hs.Refusal, "no trust decision"):
+                hs.create(args, self.store)
+        saved = self.store.find("failed-codex")
+        self.assertEqual((saved["open"], saved["phase"], saved["terminal"], saved["session"], saved["error"]),
+                         (False, "uncertain", None, None, "Error: no trust decision"))
+        self.assertNotIn("terminal.run", [method for method, _ in self.core.calls])
 
 
 if __name__ == "__main__":
