@@ -181,16 +181,22 @@ rules and the measured behaviour the code does not show.
   core, then `terminal.get` (same agy pid and start, turn and msg), the menu read
   again and equal to the record's, `terminal.get` once more. `terminal.keys`
   takes no precondition, so input in that last moment is not excluded.
-  `LAYOUTS` is keyed by agy version: an unmeasured version types nothing. A
-  record the phone cannot answer has no buttons.
+  `LAYOUTS` is keyed by agy version (`1.5.28`, `1.5.29`, measured under standard
+  settings): an unmeasured version types nothing. When an MCP call line is cut
+  with `...`, `transcript_args()` reads the tail (4 MiB, no symlinks) of the
+  session's `transcript_full.jsonl` back to its latest `PLANNER_RESPONSE` (before
+  any newer `USER_INPUT`) and promotes the prompt back to answerable only when a
+  single matching call fits within 2,000 characters (pinning the full JSON inside
+  `block`). Prompts the phone still cannot answer go out with `op: "remind"` and
+  an explicit `approve in terminal (cannot answer from phone)` headline so
+  `flakelab_questions` renders no reply input.
 - One record per prompt: terminal, agy pid and start, turn and msg, and the
   menu on screen. Its end is final while the prompt shows. Records and ended
   prompts live in `$XDG_RUNTIME_DIR/flakelab-agy-approvals/state.json`, so a
   restart takes the open ones over; after 60 s without the core they come down.
   Activation never restarts the unit, and `flakelab doctor` names a previous
   generation's code.
-- Open: tmux hosts; MCP arguments longer than the call line (agy's transcript
-  holds them in full while the prompt is open, measured, but is not read).
+- Open: tmux hosts; MCP tool calls whose full JSON exceeds 2,000 characters.
 - Suites `test-agy-approvals`, `test-nix-doctor`; flake check
   `agy-approvals-unit`.
 
