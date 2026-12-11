@@ -159,46 +159,28 @@ rules and the measured behaviour the code does not show.
 
 ## agy approvals
 
-- `lib/agy_approvals.py`, the user service `flakelab-agy-approvals`
-  (`agy.approvals`, Herdr hosts only), lists the core's terminals every 3 s and
-  reads the screen of each agy approval: agy's own status `blocked`/`permission`
-  with msg `Approve <Kind>: …` (`Bash`, `McpTool`), of the agy at or below the
-  terminal's foreground process. No agy hook runs while one is open or after a
-  deny (agy 1.5.28, measured), so `flakelab notify --agy`, a Stop hook, never
-  pushes for one.
-- Measured on 1.5.28: the msg collapses a command's whitespace and cuts it
-  after 74 characters with `…`, and names an MCP tool without its arguments.
-  Each command line is indented three spaces, a wrap goes on in column 0. An
-  MCP prompt's call line stands in the contiguous block of `●` call lines right
-  above it (single calls and parallel tool-call batches; duplicate or malformed
-  siblings for the same tool fail closed), a blank line between, and is
-  cut with `...` when it does not fit. The menu must agree with the msg; the
-  call line is part of the prompt, and cut arguments make its record one the
-  phone cannot answer. Every prompt reaches `blocked` at a new Herdr turn, also
-  after a deny.
-- A digit chooses and submits its option wherever the marker stands: `1` allow
-  once, `4` deny, in both menus; neither writes a rule. Before the key: the same
-  core, then `terminal.get` (same agy pid and start, turn and msg), the menu read
-  again and equal to the record's, `terminal.get` once more. `terminal.keys`
-  takes no precondition, so input in that last moment is not excluded.
-  `LAYOUTS` is keyed by agy version (`1.5.28`, `1.5.29`, measured under standard
-  settings): an unmeasured version types nothing. When an MCP call line is cut
-  with `...`, `transcript_args()` reads the tail (4 MiB, no symlinks) of the
-  session's `transcript_full.jsonl` back to its latest `PLANNER_RESPONSE` (before
-  any newer `USER_INPUT`) and promotes the prompt back to answerable only when a
-  single matching call fits within 2,000 characters (pinning the full JSON inside
-  `block`). Prompts the phone still cannot answer go out with `op: "remind"` and
-  an explicit `approve in terminal (cannot answer from phone)` headline so
-  `flakelab_questions` renders no reply input.
-- One record per prompt: terminal, agy pid and start, turn and msg, and the
-  menu on screen. Its end is final while the prompt shows. Records and ended
-  prompts live in `$XDG_RUNTIME_DIR/flakelab-agy-approvals/state.json`, so a
-  restart takes the open ones over; after 60 s without the core they come down.
-  Activation never restarts the unit, and `flakelab doctor` names a previous
-  generation's code.
-- Open: tmux hosts; MCP tool calls whose full JSON exceeds 2,000 characters.
-- Suites `test-agy-approvals`, `test-nix-doctor`; flake check
-  `agy-approvals-unit`.
+- `agy.approvals` (needs `questions.enable`) adds a `PreToolUse` hook on MCP
+  tool calls (`call_mcp_tool|mcp_.*`) to agy's flakelab plugin:
+  `flakelab-questions --agy-tool` (`lib/questions.py`, `ToolHook`). agy hands
+  it the call as JSON: `toolCall.name` and `toolCall.args` (`ServerName`,
+  `ToolName`, `Arguments`); an eager tool is named `mcp_<server>_<tool>`.
+- A call agy would prompt for becomes one inbox record with the whole
+  arguments and **Allow once**/**Deny**. The answer is the decision:
+  `auto_approve`, or `deny` with any other reply as its reason. Every other
+  end answers `allow`, which leaves the call to agy's own rules and terminal
+  prompt: a rule of `~/.gemini/antigravity-cli/settings.json` decides the
+  call; the hook's parent agy runs in print mode, with
+  `--dangerously-skip-permissions` or with `--settings`; the settings cannot be
+  read; the call does not fit a record; the inbox is unreachable for 60 s or
+  ended the record; 25 minutes passed.
+- Measured on agy 1.5.29: `auto_approve` runs an MCP call that would prompt
+  and honours configured rules. No decision and no `permissionOverrides`
+  approves a shell command agy would ask for, so commands are for allow rules
+  (`agy.permissions.allow`). A handler past its `timeout` falls back to agy's
+  own policy; the hook's parent process is the agy that runs the call.
+- Open: a grant given in agy's terminal for a conversation is not known to the
+  hook, which asks again; agy shows no prompt while the hook waits.
+- Suite `test-questions`; flake check `agy-approvals-hook`.
 
 ## Codex cleanup
 

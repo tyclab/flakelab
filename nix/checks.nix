@@ -197,7 +197,6 @@ in
     pkgs.tmux
   ] "herdr-sessions";
   agy-lane = suiteCheckWith [ pkgs.python3 ] "agy-lane";
-  agy-approvals = suiteCheckWith [ pkgs.python3 ] "agy-approvals";
   herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";
   notify = suiteCheck "notify";
   questions = suiteCheckWith [ pkgs.python3 ] "questions";
@@ -2953,36 +2952,46 @@ in
       touch $out
     '';
 
-  # The agy approvals service exists only with agy.approvals, needs a Herdr host, and is
-  # started again after any failure: at boot the secrets may not be readable yet.
-  agy-approvals-unit =
+  # agy.approvals adds the PreToolUse hook on MCP tool calls to agy's flakelab plugin, only then,
+  # and needs the question inbox.
+  agy-approvals-hook =
     let
       inherit (nixpkgs) lib;
       base = self.nixosConfigurations.default;
-      ext = attrs: base.extendModules { modules = [ { flakelab = attrs; } ]; };
-      hmOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
-      on = ext {
-        sessionsBackend = "herdr";
-        installHerdrCore = true;
+      hmOf =
+        attrs:
+        let
+          sys = base.extendModules { modules = [ { flakelab = attrs; } ]; };
+        in
+        sys.config.home-manager.users.${sys.config.flakelab.username};
+      # The text names store paths; only its shape is read here.
+      hooksOf =
+        attrs:
+        (builtins.fromJSON (
+          builtins.unsafeDiscardStringContext
+            (hmOf attrs).home.file.".gemini/config/plugins/flakelab/hooks.json".text
+        )).flakelab;
+      on = hooksOf {
+        questions.enable = true;
         agy.approvals = true;
-        boxName = "box1";
       };
-      tmux = ext {
-        sessionsBackend = "tmux";
-        agy.approvals = true;
-      };
-      service = (hmOf on).systemd.user.services.flakelab-agy-approvals;
+      entry = builtins.head on.PreToolUse;
+      handler = builtins.head entry.hooks;
+      named =
+        attrs: lib.any (a: !a.assertion && lib.hasInfix "agy.approvals" a.message) (hmOf attrs).assertions;
     in
-    assert !((hmOf base).systemd.user.services ? flakelab-agy-approvals);
-    assert lib.hasSuffix "/lib/agy_approvals.py" (builtins.head service.Service.ExecStart);
-    assert service.Service.Environment == [ "FLAKELAB_BOX_NAME=box1" ];
-    assert service.Service.Restart == "on-failure";
-    assert !(service.Service ? RestartPreventExitStatus);
-    assert service.Service."X-RestartIfChanged" == false;
-    assert service.Install.WantedBy == [ "default.target" ];
-    assert lib.any (a: !a.assertion && lib.hasInfix "agy.approvals" a.message) (hmOf tmux).assertions;
-    assert lib.all (a: a.assertion || !lib.hasInfix "agy.approvals" a.message) (hmOf on).assertions;
-    pkgs.runCommandLocal "flakelab-check-agy-approvals-unit" { } "touch $out";
+    assert !((hooksOf { questions.enable = true; }) ? PreToolUse);
+    assert builtins.length on.PreToolUse == 1 && builtins.length entry.hooks == 1;
+    assert entry.matcher == "call_mcp_tool|mcp_.*";
+    assert lib.hasSuffix "/bin/flakelab-questions --agy-tool" handler.command;
+    assert handler.type == "command" && handler.timeout == 1560;
+    assert named { agy.approvals = true; };
+    assert
+      !named {
+        questions.enable = true;
+        agy.approvals = true;
+      };
+    pkgs.runCommandLocal "flakelab-check-agy-approvals-hook" { } "touch $out";
 
   # The agy cleanup timer exists only with agy.enable and agy.cleanupPeriodDays, which
   # needs the transcripts in a state root to measure against; its service hands the

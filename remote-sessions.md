@@ -62,7 +62,7 @@ and the watch. The first answer wins. How it is asked depends on the client:
   (`claude -p`); its dialog there shows three lines of a question.
 
 - An answer is not an approval grant; tool permissions keep their own dialogs,
-  agy's with `agy.approvals` aside (below).
+  agy's for MCP tools with `agy.approvals` aside (below).
 - A push expires after 25 minutes without an answer. An expired or cancelled
   `ask_question` call returns no answer; Claude Code's own dialog stays open in
   the terminal.
@@ -73,18 +73,15 @@ and the watch. The first answer wins. How it is asked depends on the client:
 - A running client keeps the server it started with: start a new client to load
   a newly deployed one.
 
-`flakelab.agy.approvals = true;` (Herdr hosts) does the same for agy's own tool
-approvals: each shell command or MCP tool an agy terminal of the Herdr core asks
-to run becomes a push with **Allow once** and **Deny**, whether `flakelab
-sessions` or you started that agy. The prompt stays answerable in the terminal;
-the first answer wins, and an answer there takes the push down. A phone answer
-is typed only into the same prompt, still open, of an agy version whose menus
-flakelab knows (1.5.28); otherwise nothing is typed and a reminder says to
-answer in the terminal. A prompt the phone cannot answer, such as an MCP call
-whose arguments agy cuts on screen, comes without buttons. The phone has no
-"always allow", and a prompt is pushed once. `flakelab doctor` warns when the
-option is on and its service is not running or runs older code. tmux hosts are
-open.
+`flakelab.agy.approvals = true;` (with `questions.enable`) does the same for an
+MCP tool agy would ask about in its terminal: before agy prompts, the call
+becomes a push with its arguments and **Allow once** and **Deny**. Allow once
+runs it, Deny refuses it, and any other reply refuses it and is handed to the
+agent. agy shows no prompt while the push is open; after 25 minutes without an
+answer, or without a reachable inbox, it asks in the terminal as before. A tool
+an allow rule covers never asks, and shell commands keep agy's own prompt:
+allow the routine ones with `agy.permissions.allow`. A running agy keeps the
+hooks it started with.
 
 `flakelab notify` sends a plain push to an ntfy topic (`NTFY_URL`, `NTFY_TOKEN`)
 or a JSON webhook when a session waits; `--dry-run` shows the request. A hook
