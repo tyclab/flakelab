@@ -448,7 +448,12 @@ class Watcher(unittest.TestCase):
         self.watcher.cycle()
         self.inbox.answer(aa.DENY)
         self.watcher.cycle()
-        self.assertEqual(self.core.keys, [("t7", ["4"]), ("t7", ["4"])])
+        self.core.terminals["t7"]["turn"] = 5
+        self.show(shell_screen("print(1)", "print(1)"), "Approve RunWorkflow: print(1)")
+        self.watcher.cycle()
+        self.inbox.answer(aa.DENY)
+        self.watcher.cycle()
+        self.assertEqual(self.core.keys, [("t7", ["4"]), ("t7", ["4"]), ("t7", ["4"])])
 
     def test_a_changed_prompt_gets_no_key_and_a_reminder(self):
         self.watcher.cycle()
