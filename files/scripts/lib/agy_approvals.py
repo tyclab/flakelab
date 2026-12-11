@@ -168,16 +168,25 @@ def shell(lines, question, named):
 def tool(lines, question, named):
     """(top, server/tool(arguments), None, cut) of the MCP prompt above its question line.
 
-    The tool's call line stands right above the prompt, a blank line between (measured), and is
-    part of the prompt: two calls of one tool differ there. Arguments agy cut with "..." do not
-    show what the call does, so a phone answer to them is not typed (cut).
+    The tool's call line stands in the contiguous block of `● ` call lines right above the prompt,
+    a blank line between (measured for single calls and parallel tool-call batches), and is part
+    of the prompt: two calls of one tool differ there. Zero matches or more than one call line for
+    named in that block (ambiguous arguments) return None. Arguments agy cut with "..." do not show
+    what the call does, so a phone answer to them is not typed (cut).
     """
     header = question - 5
-    if lines[question - 1] or lines[question - 2] != named or not framed(lines, question - 3, MCP.header):
+    if (header < 2 or lines[question - 1] or lines[question - 2] != named
+            or not framed(lines, question - 3, MCP.header) or lines[header - 1]):
         return None
-    call = CALL.fullmatch(lines[header - 2].removesuffix(EXPAND)) if header >= 2 and not lines[header - 1] else None
-    if not call or call[1] != named:
+    prefix = f"● {named}("
+    matches, index = [], header - 2
+    while index >= 0 and lines[index].startswith("● "):
+        if lines[index].startswith(prefix):
+            matches.append((index, CALL.fullmatch(lines[index].removesuffix(EXPAND))))
+        index -= 1
+    if len(matches) != 1 or matches[0][1] is None:
         return None
+    top, call = matches[0]
     arguments, cut = call[2], call[2].endswith("...")
     if not cut and arguments:
         try:
@@ -186,7 +195,7 @@ def tool(lines, question, named):
             complete = False
         if not complete:
             return None
-    return header - 2, f"{named}({arguments})", None, cut
+    return top, f"{named}({arguments})", None, cut
 
 
 def agy_version(pid):

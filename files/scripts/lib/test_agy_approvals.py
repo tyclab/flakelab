@@ -134,6 +134,26 @@ class Menu(unittest.TestCase):
         self.assertIsNone(aa.menu(mcp_screen(call='● trialmcp/other({"note":"x"})'), aa.MCP, MCP_MSG))
         self.assertIsNone(aa.menu(mcp_screen(call=f'● {TOOL}({{"note":"part1,'), aa.MCP, MCP_MSG))
         self.assertIsNone(aa.menu(mcp_screen(call=f'● {TOOL}({{"note":"part1,"}}'), aa.MCP, MCP_MSG))
+        # An earlier match separated from the batch above MCP by output or a blank line is ignored.
+        self.assertIsNone(aa.menu(mcp_screen(call='● Read(/work/file) (ctrl+o to expand)', above=earlier),
+                                  aa.MCP, MCP_MSG))
+
+    def test_mcp_prompt_in_parallel_tool_batch_matches_unique_call(self):
+        batch = (
+            "Earlier summary line.",
+            "",
+            "● Edit(/work/status.md)",
+            "● Agent(research: Reviewer)(Read brief.md)",
+            f'● {TOOL}({{"note":"from batch"}})',
+            f'● {TOOL}_extra({{"note":"different tool sharing prefix"}})',
+        )
+        found = aa.menu(mcp_screen(call="● Read(/work/schema.json) (ctrl+o to expand)", above=batch), aa.MCP, MCP_MSG)
+        self.assertEqual((found["subject"], found["cut"]), (TOOL + '({"note":"from batch"})', False))
+        # Two calls of the same tool in one batch (or one malformed sibling) are ambiguous and stay None.
+        duplicate = (f'● {TOOL}({{"note":"first"}})', f'● {TOOL}({{"note":"second"}})')
+        self.assertIsNone(aa.menu(mcp_screen(call="● Read(/work/schema.json)", above=duplicate), aa.MCP, MCP_MSG))
+        malformed = (f'● {TOOL}({{"note":"unclosed', f'● {TOOL}({{"note":"second"}})')
+        self.assertIsNone(aa.menu(mcp_screen(call="● Read(/work/schema.json)", above=malformed), aa.MCP, MCP_MSG))
 
     def test_the_marker_and_the_status_bar_are_not_part_of_the_prompt(self):
         msg = bash_msg("echo hello-trial-one")
