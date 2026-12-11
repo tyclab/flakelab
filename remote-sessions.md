@@ -61,7 +61,8 @@ and the watch. The first answer wins. How it is asked depends on the client:
   Claude Code has the tool too, for a session without a terminal dialog
   (`claude -p`); its dialog there shows three lines of a question.
 
-- An answer is not an approval grant; tool permissions keep their own dialogs.
+- An answer is not an approval grant; tool permissions keep their own dialogs,
+  agy's with `agy.approvals` aside (below).
 - A push expires after 25 minutes without an answer. An expired or cancelled
   `ask_question` call returns no answer; Claude Code's own dialog stays open in
   the terminal.
@@ -71,6 +72,17 @@ and the watch. The first answer wins. How it is asked depends on the client:
   environment.
 - A running client keeps the server it started with: start a new client to load
   a newly deployed one.
+
+`flakelab.agy.approvals = true;` (Herdr hosts) does the same for agy's own tool
+approvals: each shell command or MCP tool an agy terminal of the Herdr core asks
+to run becomes a push with **Allow once** and **Deny**, whether `flakelab
+sessions` or you started that agy. The prompt stays answerable in the terminal;
+the first answer wins, and an answer there takes the push down. A phone answer
+is typed only into the same prompt, still open, of an agy version whose menus
+flakelab knows (1.5.28); otherwise nothing is typed and a reminder says to
+answer in the terminal. The phone has no "always allow", and a prompt is pushed
+once. `flakelab doctor` warns when the option is on and its service is not
+running. tmux hosts are open.
 
 `flakelab notify` sends a plain push to an ntfy topic (`NTFY_URL`, `NTFY_TOKEN`)
 or a JSON webhook when a session waits; `--dry-run` shows the request. A hook

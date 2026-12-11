@@ -898,6 +898,20 @@ contains "explains the active-terminal impact" "${out}" "disconnects browser ter
 print -r -- "dashboard: a process that cannot be read"
 contains "warns, naming the pid" "$(dashboard_section $'LoadState=loaded\nActiveState=active\nMainPID=4242')" "[WARN] the dashboard's process (4242) cannot be read"
 
+# approvals_section <ActiveState> [VAR=value...]: the doctor's "agy approvals" section
+# under a systemctl whose `show flakelab-agy-approvals.service` prints that state.
+approvals_section() {
+  print -rl -- '#!/bin/sh' "case \"\$*\" in *\"show flakelab-agy-approvals.service\"*) echo ActiveState=$1 ;; esac" 'exit 0' > "${UMT}/systemctl"
+  chmod +x "${UMT}/systemctl"
+  section 'agy approvals' PATH="${UMT}" HOME="${BASE}/home" FLAKELAB_TARGET=other FLAKELAB_AGY_APPROVALS=true "${@:2}"
+}
+print -r -- "agy approvals: enabled and running, enabled and down, off"
+contains "running passes" "$(approvals_section active)" "[ OK ] flakelab-agy-approvals.service runs"
+out="$(approvals_section failed)"
+contains "down warns"              "${out}" "[WARN] agy.approvals is on, but flakelab-agy-approvals.service is not running"
+contains "names the status line"   "${out}" "systemctl --user status flakelab-agy-approvals.service"
+lacks    "off has no section" "$(doctor_run PATH="${UMT}" HOME="${BASE}/home" FLAKELAB_TARGET=other)" "==> agy approvals"
+
 print -r -- "dashboard: no user manager"
 stub systemctl 1
 contains "is a note" "$(section Dashboard PATH="${UMT}" HOME="${BASE}/home" FLAKELAB_TARGET=other)" "[ OK ] note: no user manager, so no dashboard unit to check"

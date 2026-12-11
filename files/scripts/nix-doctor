@@ -907,6 +907,19 @@ else
   fi
 fi
 
+# agy approvals — flakelab-agy-approvals, the user unit `flakelab.agy.approvals` declares.
+if [[ "${FLAKELAB_AGY_APPROVALS:-false}" == true ]]; then
+  log_head "agy approvals"
+  if ${NO_USER_MANAGER} || ! command -v systemctl > /dev/null 2>&1; then
+    log_warn "agy.approvals is on, but no user manager runs flakelab-agy-approvals.service"
+  elif [[ "$(systemctl --user show flakelab-agy-approvals.service -p ActiveState 2> /dev/null)" == ActiveState=active ]]; then
+    log_ok "flakelab-agy-approvals.service runs: agy's tool approvals reach the question inbox"
+  else
+    log_warn "agy.approvals is on, but flakelab-agy-approvals.service is not running: agy's tool approvals stay in the terminal"
+    log_hint "systemctl --user status flakelab-agy-approvals.service"
+  fi
+fi
+
 # Which file git actually reads the flake's keys from.
 log_head "Git config"
 GITCONFIG="${HOME}/.gitconfig"

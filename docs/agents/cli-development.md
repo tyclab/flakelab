@@ -157,6 +157,29 @@ rules and the measured behaviour the code does not show.
   per call.
 - `NOTIFY_WEBHOOK_URL` is a secret: never on a command line or in output.
 
+## agy approvals
+
+- `lib/agy_approvals.py`, the user service `flakelab-agy-approvals`
+  (`agy.approvals`, Herdr hosts only), lists the core's terminals every 3 s. An
+  approval is agy's own status report `blocked`/`permission` with msg
+  `Approve <Kind>: …` (`Bash`, `McpTool`). No agy hook runs while one is open
+  or after a deny (agy 1.5.28, measured), so `flakelab notify --agy`, a Stop
+  hook, never pushes for one. The msg cuts a command and names an MCP tool
+  without its arguments: the question text is read from the screen.
+- A digit chooses and submits its option wherever the marker stands: `1` allow
+  once, `4` deny, in both menus; neither writes a rule. Before the key, a fresh
+  `terminal.get` (same agy pid and start, Herdr turn and msg), the menu read
+  again and equal to the record's, then `terminal.get` once more. `LAYOUTS` is
+  keyed by agy version: an unmeasured version types nothing. agy's amend state
+  (tab) is no known layout.
+- A prompt is keyed by terminal, agy pid and start, turn and msg; its record's
+  end (expired, cancelled, delivered, refused) is final while it shows. The
+  service cancels its open records when it stops; activation never restarts it
+  (`neverRestartedByActivation`), so new code runs after a restart of the unit.
+- Open: tmux hosts; a restarted service pushes a prompt that is still open
+  again.
+- Suite `test-agy-approvals`.
+
 ## Codex cleanup
 
 - Only the `flakelab-codex-cleanup` timer runs it. It deletes a local rollout

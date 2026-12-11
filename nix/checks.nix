@@ -197,6 +197,7 @@ in
     pkgs.tmux
   ] "herdr-sessions";
   agy-lane = suiteCheckWith [ pkgs.python3 ] "agy-lane";
+  agy-approvals = suiteCheckWith [ pkgs.python3 ] "agy-approvals";
   herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";
   notify = suiteCheck "notify";
   questions = suiteCheckWith [ pkgs.python3 ] "questions";
