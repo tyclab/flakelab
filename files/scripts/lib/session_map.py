@@ -27,8 +27,7 @@ AGY_TOOLS = {"acp", "agent", "agents", "changelog", "conversations", "help", "in
 # Claude's registry status and agy_lane's Herdr state, as Herdr names an agent's state.
 CLAUDE_STATUS = {"busy": "working", "waiting": "blocked", "idle": "idle", "shell": "idle"}
 AGY_STATUS = {"working": "working", "idle": "idle", "waiting_for_approval": "blocked", "waiting_for_input": "blocked"}
-AGY_HELD = re.compile(r"/antigravity-cli/(?:presence/(?P<presence>" + UUID.pattern + r")\.lock"
-                      r"|conversations/(?P<conversations>" + UUID.pattern + r")\.db)$")
+AGY_HELD = re.compile(r"/antigravity-cli/presence/(" + UUID.pattern + r")\.lock$")
 APPS = {"claude-code": "claude", "claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy"}
 TMUX_FIELDS = "#{pane_pid}\x1f#{session_name}\x1f#{window_name}\x1f#{@flakelab_session}\x1f#{@flakelab_caller}"
 
@@ -223,20 +222,16 @@ def agy_titles(home):
 
 
 def agy_session(procs, pid):
-    """The conversation a running agy holds: its presence lock, else its open database.
+    """The conversation a running agy holds: its presence lock.
 
-    Measured on agy 1.5.28. Not its argv: `--conversation` with an id agy lacks starts a fresh
-    conversation, and a new one gets its id at its first message. Its crash log names another uuid.
+    Not an open database: a starting agy reads up to ten other conversations' databases before
+    it holds its own lock (agy 1.5.30: 0.65 to 0.9 s after its start, its lock at 3.1 s). Not its
+    argv: `--conversation` with an id agy lacks starts a fresh conversation, and a new one gets
+    its id at its first message. Its crash log names another uuid.
     """
-    held = {"presence": set(), "conversations": set()}
-    for target in procs.fds(pid):
-        match = AGY_HELD.search(target)
-        if match:
-            kind = "presence" if match["presence"] else "conversations"
-            held[kind].add(match[kind])
-    # Two presence locks name no one conversation; a database decides only without any.
-    found = held["presence"] or held["conversations"]
-    return next(iter(found)) if len(found) == 1 else None
+    held = {match[1] for target in procs.fds(pid) if (match := AGY_HELD.search(target))}
+    # Two presence locks name no one conversation.
+    return next(iter(held)) if len(held) == 1 else None
 
 
 def agy_status(session, pid, procs, term=None):

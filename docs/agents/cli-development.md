@@ -97,7 +97,9 @@ rules and the measured behaviour the code does not show.
   used: Herdr's send waited 2.6 s at a lane's start and then refused a lane
   whose first step was a dialog, and a blind tmux `Enter` would answer one.
 - An agy lane's conversation is the `presence/<id>.lock` its process holds
-  open, else its open `conversations/<id>.db`; never its argv, nor its crash
+  open; never an open `conversations/<id>.db` (a starting agy reads up to ten
+  other conversations' databases before it holds its own lock: 0.65 to 0.9 s
+  after its start on 1.5.30, its lock at 3.1 s), its argv, nor its crash
   log, which names another uuid. A new conversation gets its id at its first
   message; two presence locks name none. Its turn state comes from the
   flakelab plugin's hooks (`nix/home/tooling.nix`): PreInvocation writes
