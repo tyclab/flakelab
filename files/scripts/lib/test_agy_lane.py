@@ -229,13 +229,19 @@ class Identity(Base):
             self.assertFalse(agy_lane.remote_control(), text)
         option.write_text('{"remoteControl": true}')
         self.assertTrue(agy_lane.remote_control())
-        self.assertEqual(agy_lane.argv(conversation=SID), ["agy", "--remote-control", "--conversation", SID])
-        self.assertEqual(agy_lane.argv("m"), ["agy", "--remote-control", "--model", "m"])
-        # agy 1.5.30 drops -i's prompt beside the flag: there the lane's starter types it on.
-        self.assertEqual(agy_lane.argv("m", None, "go"), ["agy", "--model", "m", "-i", "go"])
+        # argv() names the conversation and its first prompt; remote() decides on the whole command line.
+        self.assertEqual(agy_lane.argv(conversation=SID), ["agy", "--conversation", SID])
+        self.assertEqual(agy_lane.remote(agy_lane.argv(conversation=SID)), ["agy", "--remote-control", "--conversation", SID])
+        self.assertEqual(agy_lane.remote(agy_lane.argv("m")), ["agy", "--remote-control", "--model", "m"])
+        # agy 1.5.30 drops a first prompt beside the flag: there the prompt wins, wherever it stands.
         for words, started in ((["agy", "--conversation", SID], ["agy", "--remote-control", "--conversation", SID]),
                                (["agy", "--model", "m", "-i", "go"], ["agy", "--model", "m", "-i", "go"]),
-                               (["agy", "--prompt-interactive", "go"], ["agy", "--prompt-interactive", "go"])):
+                               (["agy", "--prompt-interactive", "go"], ["agy", "--prompt-interactive", "go"]),
+                               (["agy", "--add-dir", "x", "--prompt-interactive=go"],
+                                ["agy", "--add-dir", "x", "--prompt-interactive=go"]),
+                               (["agy", "--remote-control", "--model", "m"], ["agy", "--remote-control", "--model", "m"]),
+                               (["echo", "agy"], ["echo", "agy"])):
+            self.assertEqual(agy_lane.remote(words) if words[0] == "agy" else words, started)
             with self.subTest(words=words), patch.object(agy_lane.os, "execvpe") as execute:
                 agy_lane.main(["exec", "--", *words])
                 self.assertEqual(execute.call_args.args[1], started)

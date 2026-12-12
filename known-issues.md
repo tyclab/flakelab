@@ -538,8 +538,9 @@ Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).
   sandbox does not mount. `--start agy` adds `write_file(<git common dir>)` to
   `permissions.allow` in settings.json: under `read_file` the store is mounted
   read-only and `git add` or `git commit` fails with `index.lock: Read-only
-file system` (measured on 1.5.30; with both rules present the store is
-  writable). `--settings` cannot do it: its
+file system` (measured on 1.5.30; with `write_file` alone, and with an
+  earlier `read_file` rule left beside it, the store is writable).
+  `--settings` cannot do it: its
   `permissions` replace the user's for that session instead of adding to them
   (agy logs `CLI settings initialized: permissions=...`).
 
@@ -554,11 +555,17 @@ google-antigravity/antigravity-cli, read 2026-12-12 on agy 1.5.30:
 - **#2001, #2464** (open; #2464 accepted as a feature request): no hook runs
   while an approval prompt or a question waits. `agy.remoteControl` turns on
   Remote Control in every lane (`lib/agy_lane.py`).
-- **No issue yet**: `agy --remote-control -i PROMPT` turns Remote Control on
-  and drops the prompt. On Herdr a lane starts with the flag and gets its
-  brief as its first message (`lib/herdr_sessions.py` `agy_brief`); on tmux a
-  lane with a first prompt keeps it and starts without Remote Control
-  (`lib/agy_lane.py` `REMOTE_FLAG`).
+- **#2337** (open): `agy --remote-control -i PROMPT` turns Remote Control on
+  and drops the prompt; on 1.5.30 in every order of the two flags. On Herdr
+  a lane starts with the flag and gets its brief as its first message
+  (`lib/herdr_sessions.py` `agy_brief`). Where no brief can be sent (tmux,
+  `--here`, a brief that starts with `/`, a prompt among the words after
+  `--`) the prompt wins, the lane starts without Remote Control and the start
+  says so (`lib/agy_lane.py` `REMOTE_FLAG`).
+- **#1792** (open, reported for 1.5.15 to 1.5.20, not checked here): on the
+  Remote Control page, a conversation opened from the sidebar of another
+  lane's instance is loaded into that lane's process, with its folder,
+  sandbox and MCP servers. Answer a lane through its own instance.
 - **#1753** (open): the terminal sandbox does not mount its own loader on
   NixOS. `read_file(/nix)` and `read_file(/run/current-system)` stand in
   (`nix/home/tooling.nix`).

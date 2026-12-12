@@ -75,17 +75,18 @@ in
     node = system
   '';
 
+  # flakelab.agy.remoteControl as a file: lib/agy_lane.py reads it where a lane starts. Herdr runs a
+  # lane's launcher in its server's environment, which no wrapper of flakelab sets, so an exported
+  # variable would not arrive.
+  home.file.".config/flakelab/agy-lane.json" = lib.mkIf cfg.agy.remoteControl {
+    text = builtins.toJSON { remoteControl = true; };
+  };
+
   # agy keeps hand-added servers in its own
   # ~/.gemini/config/mcp_config.json; a plugin in its global plugins folder adds ours
   # beside them, named `<plugin>_<server>`: flakelab_questions. agy stops a tool call
   # after 180 s unless timeoutSeconds says otherwise, and loads tools lazily unless
   # eager is set. The plugin's rules/AGENTS.md is always on without frontmatter.
-  # lib/agy_lane.py reads it where a lane starts: Herdr runs a lane's launcher in its server's
-  # environment, which no wrapper of flakelab sets, so an exported variable would not arrive.
-  home.file.".config/flakelab/agy-lane.json" = lib.mkIf cfg.agy.remoteControl {
-    text = builtins.toJSON { remoteControl = true; };
-  };
-
   home.file.".gemini/config/plugins/flakelab/plugin.json" = lib.mkIf agyPlugin {
     text = builtins.toJSON {
       name = "flakelab";

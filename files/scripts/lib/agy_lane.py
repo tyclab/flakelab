@@ -130,12 +130,12 @@ def saved(conversation, home=None):
 # Control can answer one; flakelab.agy.remoteControl turns Remote Control on in every lane. Change back
 # when agy has such a hook: answer prompts from the question inbox, and Remote Control is a choice again.
 REMOTE_FLAG = "--remote-control"
-# agy-workaround (agy 1.5.30, no upstream issue yet): agy runs the flag as its first input, so
-# `agy --remote-control -i PROMPT` turns Remote Control on and drops the prompt, in either order. The
-# flag therefore never goes beside a first prompt: on Herdr `flakelab sessions --start` sends the brief
-# as the lane's first message (herdr_sessions.agy_brief); on tmux, which has no send into an agy lane,
-# the prompt wins and the lane starts without Remote Control. Change back when the flag keeps -i's
-# prompt: the flag on every start, and the brief with -i again.
+# agy-workaround https://github.com/google-antigravity/antigravity-cli/issues/2337: agy runs the flag as
+# its first input and drops a first prompt given beside it (the issue: flag before -i, 1.5.25; measured
+# on 1.5.30: in every order). So the flag never goes beside a first prompt. On Herdr `flakelab sessions
+# --start` sends the brief as the lane's first message (herdr_sessions.agy_brief); where no brief can be
+# sent (tmux, --here, a prompt among the words after --) the prompt wins and the lane starts without
+# Remote Control. Change back when the flag keeps -i's prompt: the flag on every start, the brief with -i.
 PROMPT_FLAGS = ("-i", "--prompt-interactive")
 
 
@@ -152,9 +152,14 @@ def remote_control(home=None):
     return isinstance(option, dict) and option.get("remoteControl") is True
 
 
+def prompted(words):
+    """Whether these words of an agy command line carry a first prompt."""
+    return any(word.split("=", 1)[0] in PROMPT_FLAGS for word in words)
+
+
 def remote(command):
-    """command, an agy command line, with Remote Control on at its start where agy takes the flag."""
-    if not remote_control() or any(word.split("=", 1)[0] in PROMPT_FLAGS for word in command[1:]):
+    """command, a whole agy command line, with Remote Control on at its start where agy takes the flag."""
+    if not remote_control() or REMOTE_FLAG in command[1:] or prompted(command[1:]):
         return command
     return [command[0], REMOTE_FLAG, *command[1:]]
 
@@ -174,7 +179,7 @@ def argv(model=None, effort=None, prompt=None, conversation=None):
             command += [flag, value]
     if prompt:
         command += ["-i", prompt]
-    return remote(command)
+    return command
 
 
 def clean_env(cwd, keep_tmux=False):
@@ -620,7 +625,7 @@ def main(argv_=None):
         return tmux_wait(rest[1], float(rest[2]) if len(rest) == 3 else float("inf"))
     if command == "tmux" and rest[:1] == ["has"] and len(rest) == 2:
         return 0 if tmux_lane(rest[1]) else 1
-    if command == "remote-control" and not rest:  # for the tmux start: whether a lane without a prompt gets it
+    if command == "remote-control" and not rest:  # for the tmux start's note: whether the option is on
         return 0 if remote_control() else 1
     if command == "exec" and rest[:1] == ["--"] and len(rest) > 1:
         words = remote(rest[1:]) if rest[1] == "agy" else rest[1:]

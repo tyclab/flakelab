@@ -1630,7 +1630,7 @@ case "$1 $2" in
   "capture-pane -p") cat "${AGY_CAPTURE}" ;;
   "send-keys -t")
     [[ "$*" == *" -l /exit" && -n "${AGY_CAPTURE_TYPED:-}" ]] && { cp "${AGY_CAPTURE_TYPED}" "${AGY_CAPTURE}"; print -r -- "1 7 2" > "${AGY_CURSOR}" }
-    [[ "$*" == *" Enter" ]] && grep -q -- ' -l /exit$' "${AGY_TMUX_LOG}" && rm -f "${FLAKELAB_PROC_ROOT}/8800/stat" ;;
+    [[ "$*" == *" Enter" ]] && rm -f "${FLAKELAB_PROC_ROOT}/8800/stat" ;;
   "select-window "*|"switch-client "*|"set-hook "*) ;;
   *) print -r -- "$*" >> "${AGY_UNKNOWN}"; exit 1 ;;
 esac
@@ -1678,6 +1678,13 @@ contains "its window command keeps the prompt and carries no flag" "$(<"${AGY_CR
 check "nothing is typed into the lane" "$(grep -c 'send-keys' "${AGY_TMUX_LOG}")" "0"
 check "the start says the lane has no Remote Control" "${ERR}" \
   "note: window agy-lane (@20) started with a first prompt, so without Remote Control; type /remote-control in it"
+: > "${AGY_CREATED}"
+run_agy --start agy "${WORK}" --detach -- --add-dir /x -i "go on"
+contains "a first prompt among the words after -- gets the note too" "${ERR}" \
+  "(@20) started with a first prompt, so without Remote Control; type /remote-control in it"
+: > "${AGY_CREATED}"
+run_agy --start agy "${WORK}" --name agy-lane --detach
+check "without a first prompt the start has no note: the lane helper adds the flag" "${ERR}" ""
 rm -f "${HOME}/.config/flakelab/agy-lane.json"
 : > "${AGY_CREATED}"; : > "${AGY_TMUX_LOG}"
 print -r -- '{"trustedWorkspaces":' > "${AGYCLI}/settings.json"

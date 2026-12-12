@@ -61,9 +61,10 @@ and the watch. The first answer wins. How it is asked depends on the client:
 - **agy** asks with its own `ask_question` dialog, which shows a question whole
   in the terminal. It does not reach the inbox, the phone push or the watch:
   agy has no hook beside an open dialog. With `flakelab.agy.remoteControl = true;`
-  every agy lane of `flakelab sessions` has agy's Remote Control on, and a
-  question or an approval prompt is answered at antigravity.google.com on
-  another device, or in the terminal, whichever comes first. The
+  an agy lane of `flakelab sessions` has agy's Remote Control on (on tmux only
+  a lane started without a first prompt), and a question or an approval prompt
+  is answered at antigravity.google.com on another device, or in the terminal,
+  whichever comes first. The
   `flakelab-questions` tool stays in agy's plugin (`ask_question` marked eager,
   registered as `mcp_flakelab_questions_ask_question`) for `agy -p`; agy shows no
   terminal dialog for it (`known-issues.md`).
