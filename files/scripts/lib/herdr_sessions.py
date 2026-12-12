@@ -445,13 +445,17 @@ def start(args, store, here=False):
     # Read once: a --prompt-file may be a stream, and the launcher may consume the record's brief
     # before create() returns.
     prompt = prompt_of(args)
+    # agy takes no first prompt beside --remote-control (agy_lane.REMOTE_FLAG): the lane gets its brief
+    # as its first message. Not --here, which becomes agy and cannot type: there the prompt wins.
+    brief = prompt if args.tool == "agy" and not here and prompt.strip() and agy_lane.remote_control() else ""
     with recovery.creation_lock(store):
-        row = create(args, store, here, prompt)
+        row = create(args, store, here, "" if brief else prompt)
     if here:
         return supervised_launch(store, row["key"], initial=True)
     if args.tool == "agy":
         # Outside the creation lock: other starts need not wait for this one's first turn.
-        return agy_identity(store, row, bool(prompt.strip()), args.timeout)
+        row = agy_identity(store, row, bool(prompt.strip()), args.timeout)
+        return agy_brief(store, row, brief, args.timeout) if brief else row
     return row
 
 
@@ -586,6 +590,23 @@ def agy_identity(store, row, prompted, seconds):
     why = (f"agy named no conversation within {seconds:g} s" if prompted
            else "agy names its conversation at its first message")
     return {**row, "notice": f"{why}; the lane runs: flakelab sessions --state {row['name']}"}
+
+
+def agy_brief(store, row, text, seconds):
+    """Send a lane that started with Remote Control its brief, once its agy waits for input."""
+    deadline = time.monotonic() + seconds
+    try:
+        with for_record(row) as core:
+            # agy holds its conversation and turns Remote Control on before it takes input.
+            while (not row.get("session") or inspect(row, core, store)["state"] == "starting") \
+                    and time.monotonic() < deadline:
+                time.sleep(0.25)
+                row = store.find(row["key"])
+            message(row, core, text)
+    except (Refusal, RpcError, OSError) as error:
+        raise Refusal(f"agy lane {row['name']} runs with Remote Control on, but its brief was not sent ({error}); "
+                      f"flakelab sessions --send {row['name']} sends it, --close {row['name']} ends the lane")
+    return store.find(row["key"])
 
 
 def native_argv(row, prompt=None, new=False):

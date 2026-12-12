@@ -406,11 +406,16 @@ Measured 2026-12-10 with a test server, Claude Code 2.1.341 and agy 1.5.28.
   Claude sessions ask with Claude Code's own dialog, which flakelab's hook
   carries to the phone (`remote-sessions.md`).
 - **agy** declares the dialog capability and answers every dialog request of a
-  stdio server with `cancel` in the same second, without showing one. An
-  `ask_question` from agy therefore reaches the phone and the inbox only; at
-  the keyboard, Esc and a typed answer. agy's own question tool shows a
-  decision whole but nothing can answer it from the inbox: agy's hooks run
-  before or after a tool, not beside an open dialog.
+  stdio server with `cancel` in the same second, without showing one
+  (google-antigravity/antigravity-cli #2191, since 1.5.23; measured again on
+  1.5.30). An `ask_question` from agy therefore reaches the phone and the inbox
+  only. So an interactive agy asks with its own question tool, which shows a
+  decision whole in the terminal (answered there on 1.5.30, also with Remote
+  Control on). Nothing can answer that dialog from the inbox: agy's hooks run
+  before or after a tool, not beside an open dialog (#2001, #2464); from
+  another device it is answered through agy's Remote Control
+  (`agy.remoteControl`). When #2191 is fixed, agy goes back to `ask_question`:
+  `grep -rn agy-workaround` names the lines.
 - **The phone push** carries the first 1,000 bytes of a question (hatyc,
   `flakelab_questions`); the inbox record shows all of it.
 
@@ -530,10 +535,38 @@ Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).
 - **Linked git worktrees.** In agy's terminal sandbox every `git` command in a
   linked worktree fails with `fatal: not a git repository: (null)`: the
   worktree's `.git` file points into the main clone's git directory, which the
-  sandbox does not mount. `--start agy` adds `read_file(<git common dir>)` to
-  `permissions.allow` in settings.json. `--settings` cannot do it: its
+  sandbox does not mount. `--start agy` adds `write_file(<git common dir>)` to
+  `permissions.allow` in settings.json: under `read_file` the store is mounted
+  read-only and `git add` or `git commit` fails with `index.lock: Read-only
+file system` (measured on 1.5.30; with both rules present the store is
+  writable). `--settings` cannot do it: its
   `permissions` replace the user's for that session instead of adding to them
   (agy logs `CLI settings initialized: permissions=...`).
+
+## agy: upstream issues flakelab works around
+
+Each workaround carries a comment `agy-workaround <issue>` at the line that
+implements it, with what to restore: `grep -rn agy-workaround`. Issues of
+google-antigravity/antigravity-cli, read 2026-12-12 on agy 1.5.30:
+
+- **#2191** (open): an MCP server's dialog request is cancelled at once. agy
+  asks with its own dialog (`nix/home/default.nix`, `lib/questions.py`).
+- **#2001, #2464** (open; #2464 accepted as a feature request): no hook runs
+  while an approval prompt or a question waits. `agy.remoteControl` turns on
+  Remote Control in every lane (`lib/agy_lane.py`).
+- **No issue yet**: `agy --remote-control -i PROMPT` turns Remote Control on
+  and drops the prompt. On Herdr a lane starts with the flag and gets its
+  brief as its first message (`lib/herdr_sessions.py` `agy_brief`); on tmux a
+  lane with a first prompt keeps it and starts without Remote Control
+  (`lib/agy_lane.py` `REMOTE_FLAG`).
+- **#1753** (open): the terminal sandbox does not mount its own loader on
+  NixOS. `read_file(/nix)` and `read_file(/run/current-system)` stand in
+  (`nix/home/tooling.nix`).
+- **#2488** (open): the terminal question dialog is reported to hang with
+  Remote Control on. Not reproduced on 1.5.30 with no device connected.
+- **#2395** (open): agy's own question dialog hangs under
+  `toolPermission = always-proceed`, and through `agy acp` on 1.5.30.
+  flakelab sets neither.
 
 ## Known limitations
 

@@ -149,7 +149,7 @@ class Trust(Base):
                             "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
                             "GIT_COMMITTER_EMAIL": "t@example.invalid"})
 
-    def test_a_linked_worktree_gets_its_git_store_readable_once_and_a_plain_clone_does_not(self):
+    def test_a_linked_worktree_gets_its_git_store_writable_once_and_a_plain_clone_does_not(self):
         main, linked = self.base / "main", self.base / "linked"
         main.mkdir()
         self.git("init", "-q", cwd=main)
@@ -158,7 +158,8 @@ class Trust(Base):
         (linked / "sub").mkdir()
         (self.cli / "settings.json").write_text(json.dumps({"permissions": {"allow": ["read_file(/nix)"],
                                                                             "ask": ["command(git push)"]}}))
-        rule = f"read_file({(main / '.git').resolve()})"
+        # write_file: a commit writes the index and the objects there, and read_file mounts read-only.
+        rule = f"write_file({(main / '.git').resolve()})"
         self.assertEqual(agy_lane.git_store(str(linked / "sub")), rule)
         self.assertTrue(agy_lane.trust(str(linked)))
         self.assertEqual(self.settings(), {"permissions": {"allow": ["read_file(/nix)", rule],
@@ -215,6 +216,29 @@ class Identity(Base):
         (self.cli / "conversations").mkdir()
         (self.cli / f"conversations/{SID}.db").write_text("")
         self.assertEqual(agy_lane.argv("m", None, None, SID), ["agy", "--conversation", SID, "--model", "m"])
+
+    def test_remote_control_is_a_flag_without_a_first_prompt_and_never_beside_one(self):
+        (self.cli / "conversations").mkdir()
+        (self.cli / f"conversations/{SID}.db").write_text("")
+        self.assertFalse(agy_lane.remote_control())
+        self.assertEqual(agy_lane.argv(conversation=SID), ["agy", "--conversation", SID])
+        option = self.home / ".config/flakelab/agy-lane.json"
+        option.parent.mkdir(parents=True)
+        for text in ('{"remoteControl": false}', "[true]", "{"):
+            option.write_text(text)
+            self.assertFalse(agy_lane.remote_control(), text)
+        option.write_text('{"remoteControl": true}')
+        self.assertTrue(agy_lane.remote_control())
+        self.assertEqual(agy_lane.argv(conversation=SID), ["agy", "--remote-control", "--conversation", SID])
+        self.assertEqual(agy_lane.argv("m"), ["agy", "--remote-control", "--model", "m"])
+        # agy 1.5.30 drops -i's prompt beside the flag: there the lane's starter types it on.
+        self.assertEqual(agy_lane.argv("m", None, "go"), ["agy", "--model", "m", "-i", "go"])
+        for words, started in ((["agy", "--conversation", SID], ["agy", "--remote-control", "--conversation", SID]),
+                               (["agy", "--model", "m", "-i", "go"], ["agy", "--model", "m", "-i", "go"]),
+                               (["agy", "--prompt-interactive", "go"], ["agy", "--prompt-interactive", "go"])):
+            with self.subTest(words=words), patch.object(agy_lane.os, "execvpe") as execute:
+                agy_lane.main(["exec", "--", *words])
+                self.assertEqual(execute.call_args.args[1], started)
 
     def test_follow_reports_a_new_conversation_and_ends_with_agy(self):
         class Stop:
@@ -395,6 +419,13 @@ class Tmux(Base):
             current[0] = shown.pop(0) if len(shown) > 1 else shown[0]
             return current[0].replace(CURSOR, "")
         return patch.object(agy_lane, "tmux", side_effect=answer)
+
+    def test_the_tmux_start_asks_whether_remote_control_is_on(self):
+        self.assertEqual(agy_lane.main(["remote-control"]), 1)
+        option = self.home / ".config/flakelab/agy-lane.json"
+        option.parent.mkdir(parents=True)
+        option.write_text('{"remoteControl": true}')
+        self.assertEqual(agy_lane.main(["remote-control"]), 0)
 
     def test_a_lane_is_found_by_window_or_conversation_and_only_where_flakelab_started_agy(self):
         self.agy(80)

@@ -29,6 +29,8 @@ let
 
   # agy's sandbox re-executes agy, whose loader (nix-ld) is in /nix/store and whose
   # NIX_LD points into /run/current-system. agy names the plugin's server flakelab_questions.
+  # agy-workaround https://github.com/google-antigravity/antigravity-cli/issues/1753: the sandbox does
+  # not mount its own loader on NixOS, so both read_file rules stand in. Change back when it does: drop both.
   agyAllow = lib.unique (
     cfg.agy.permissions.allow
     ++ [
@@ -78,6 +80,12 @@ in
   # beside them, named `<plugin>_<server>`: flakelab_questions. agy stops a tool call
   # after 180 s unless timeoutSeconds says otherwise, and loads tools lazily unless
   # eager is set. The plugin's rules/AGENTS.md is always on without frontmatter.
+  # lib/agy_lane.py reads it where a lane starts: Herdr runs a lane's launcher in its server's
+  # environment, which no wrapper of flakelab sets, so an exported variable would not arrive.
+  home.file.".config/flakelab/agy-lane.json" = lib.mkIf cfg.agy.remoteControl {
+    text = builtins.toJSON { remoteControl = true; };
+  };
+
   home.file.".gemini/config/plugins/flakelab/plugin.json" = lib.mkIf agyPlugin {
     text = builtins.toJSON {
       name = "flakelab";
