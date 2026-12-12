@@ -523,7 +523,17 @@ in
         "mcp(server/tool)"
         "read_file(/path)"
       ];
-      description = "Rules in agy's action(target) form, appended in this order to permissions.allow where missing, in agy's settings.json when agy.enable is on. agy ignores a rule it cannot parse. agy 1.5.28 does not save an \"always allow\" answer to settings.json, so a rule meant to last belongs here. No ask or deny lists are managed.";
+      description = "Rules in agy's action(target) form, appended in this order to permissions.allow where missing, in agy's settings.json when agy.enable is on. agy ignores a rule it cannot parse. agy 1.5.28 does not save an \"always allow\" answer to settings.json, so a rule meant to last belongs here. No deny list is managed.";
+    };
+
+    agy.permissions.ask = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [
+        "command(git push --force)"
+        "command(regex:git push .* --force.*)"
+      ];
+      description = "Rules in agy's action(target) form, merged into permissions.ask in agy's settings.json when agy.enable is on, as agy.permissions.allow is. agy asks before an action an ask rule matches, also when an allow rule covers it: an allowed command prefix covers every flag after it and skips agy's automatic check, so the forms that must still ask belong here. A `regex:` command rule is matched token by token, each pattern token against the command's token at that position (measured on agy 1.5.30).";
     };
 
     agy.trustedWorkspaces = mkOption {

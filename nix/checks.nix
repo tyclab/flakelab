@@ -978,6 +978,10 @@ in
           "command(git status)"
           "mcp(fixture/old_tool)"
         ];
+        permissions.ask = [
+          "command(git push --force)"
+          "command(fixture old ask)"
+        ];
         trustedWorkspaces = [
           "/work/a"
           "/work/retired"
@@ -990,6 +994,7 @@ in
           "command(make test)"
           "command(git status)"
         ];
+        permissions.ask = [ "command(git push --force)" ];
         trustedWorkspaces = [
           "/work/a"
           "/work/b"
@@ -1085,14 +1090,16 @@ in
         bash -euo pipefail ${entryEarlier}
         test "$(stat -c %i "$settings")" = "$inode"
         jq -e '.permissions.allow == ["command(ls)","command(git status)","mcp(fixture/old_tool)",'"$nix"']' "$settings" > /dev/null
+        jq -e '.permissions.ask == ["command(rm)","command(git push --force)","command(fixture old ask)"]' "$settings" > /dev/null
         jq -e '.trustedWorkspaces == ["/home/user/mine","/work/a","/work/retired"]' "$settings" > /dev/null
         test "$(stat -c %a "$settings")" = 600
         jq -e '. == ["command(git status)","mcp(fixture/old_tool)",'"$nix"']' "$rendered/agy-permissions-allow.json" > /dev/null
+        jq -e '. == ["command(git push --force)","command(fixture old ask)"]' "$rendered/agy-permissions-ask.json" > /dev/null
         jq -e '. == ["/work/a","/work/retired"]' "$rendered/agy-trusted-workspaces.json" > /dev/null
 
         echo "a rule and a folder the earlier generation declared and the later one does not are removed; the user's stay"
         bash -euo pipefail ${entryLater}
-        echo "{$user"',"permissions":{"allow":["command(ls)","command(git status)",'"$nix"',"command(make test)"],"ask":["command(rm)"],"deny":["read_file(/etc/shadow)"]},"trustedWorkspaces":["/home/user/mine","/work/a","/work/b"]}' | jq -S . > want.json
+        echo "{$user"',"permissions":{"allow":["command(ls)","command(git status)",'"$nix"',"command(make test)"],"ask":["command(rm)","command(git push --force)"],"deny":["read_file(/etc/shadow)"]},"trustedWorkspaces":["/home/user/mine","/work/a","/work/b"]}' | jq -S . > want.json
         jq -S . "$settings" > got.json
         diff -u want.json got.json
         cmp token.before "$dir/antigravity-oauth-token"
@@ -1156,7 +1163,7 @@ in
         echo "a file that is not one JSON object with list values is left byte-identical, with a warning, and the records kept"
         fresh invalid
         bash -euo pipefail ${entryEarlier}
-        for bad in 'not-json' '[1,2]' '{} {}' '{"permissions":{"allow":"command(ls)"}}' '{"trustedWorkspaces":{"a":1}}' \
+        for bad in 'not-json' '[1,2]' '{} {}' '{"permissions":{"allow":"command(ls)"}}' '{"permissions":{"ask":"command(rm)"}}' '{"trustedWorkspaces":{"a":1}}' \
           '{"permissions":{"allow":false}}' '{"trustedWorkspaces":false}' '{"permissions":false}' '{"permissions":[]}'; do
           printf '%s' "$bad" > "$settings"
           cp "$settings" before.json
@@ -1166,6 +1173,7 @@ in
           grep -q 'could not be read as one JSON object' "$warnLog"
         done
         jq -e '. == ["command(git status)","mcp(fixture/old_tool)",'"$nix"']' "$rendered/agy-permissions-allow.json" > /dev/null
+        jq -e '. == ["command(git push --force)","command(fixture old ask)"]' "$rendered/agy-permissions-ask.json" > /dev/null
         jq -e '. == ["/work/a","/work/retired"]' "$rendered/agy-trusted-workspaces.json" > /dev/null
         test "$(ls -A "$dir")" = settings.json
 
