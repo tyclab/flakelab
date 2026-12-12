@@ -1487,7 +1487,8 @@ class Sessions(unittest.TestCase):
             # agy 1.5.30 drops -i's prompt beside --remote-control: the brief is the lane's first message,
             # sent once agy neither starts nor works.
             self.assertEqual(message.call_args.args[2], "the brief")
-            self.assertEqual((inspect.call_count, nap.call_count), (3, 2))
+            # Its own two waits only: subprocess's wait polls time.sleep too, as often as its child takes.
+            self.assertEqual((inspect.call_count, nap.call_args_list.count(unittest.mock.call(0.25))), (3, 2))
             self.assertEqual(row["session"], AGY)
             self.assertEqual(self.store.find(row["key"]).get("initial_prompt"), "")
             # One bound for both waits: past it nothing more is waited for.
