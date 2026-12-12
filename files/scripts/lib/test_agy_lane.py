@@ -715,6 +715,17 @@ class Cli(Base):
             self.assertEqual(agy_lane.clean_env("/work")["PATH"], "/usr/bin:/tools/bin", "a path that is no list")
             self.assertTrue(agy_lane.remote_control())
 
+    def test_a_lane_whose_caller_has_no_path_keeps_the_default_search_path(self):
+        option = self.home / ".config/flakelab/agy-lane.json"
+        option.parent.mkdir(parents=True, exist_ok=True)
+        without = {key: value for key, value in os.environ.items() if key != "PATH"}
+        with patch.dict(os.environ, without, clear=True):
+            # PATH="" would make the lane's folder the only place agy is looked up in.
+            # Asserted on the value alone: a failure message must never print the environment.
+            self.assertIsNone(agy_lane.clean_env("/work").get("PATH"))
+            option.write_text('{"path": ["/plugin/bin"]}')
+            self.assertEqual(agy_lane.clean_env("/work")["PATH"], os.defpath + os.pathsep + "/plugin/bin")
+
 
 if __name__ == "__main__":
     unittest.main()

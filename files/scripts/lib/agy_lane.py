@@ -158,14 +158,21 @@ def remote_control(home=None):
 
 
 def lane_path(path, home=None):
-    """PATH with flakelab.agy.lanePath's folders after it, none twice.
+    """PATH with flakelab.agy.lanePath's folders after it, none twice; None for no PATH and no folder.
 
     After it, as Claude Code adds its plugins' bin folders: a lane's own commands come first.
     """
     folders = lane_options(home).get("path")
+    folders = [folder for folder in folders if isinstance(folder, str) and folder] if isinstance(folders, list) else []
+    if path is None:
+        # A caller without PATH: unset stays unset, and with folders the default search path comes
+        # first. PATH="" would make the lane's folder the only place agy is looked up in.
+        if not folders:
+            return None
+        path = os.defpath
     have = path.split(os.pathsep) if path else []
-    for folder in folders if isinstance(folders, list) else []:
-        if isinstance(folder, str) and folder and folder not in have:
+    for folder in folders:
+        if folder not in have:
             have.append(folder)
     return os.pathsep.join(have)
 
@@ -212,7 +219,9 @@ def clean_env(cwd, keep_tmux=False):
         # In a tmux pane these name the pane agy really runs in.
         env.update({key: os.environ[key] for key in ("TMUX", "TMUX_PANE") if key in os.environ})
     env["PWD"] = cwd
-    env["PATH"] = lane_path(env.get("PATH", ""))
+    path = lane_path(env.get("PATH"))
+    if path is not None:
+        env["PATH"] = path
     return env
 
 
