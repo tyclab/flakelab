@@ -751,8 +751,8 @@ def launch(store, key, initial=False, leased=False):
                 args = agy_lane.remote(args)  # on the whole command line: the words after -- may hold a prompt
             if row.get("restore_hold"):
                 admission.report()
-            # agy may take its workspace from PWD: the folder trust() listed.
-            env = {**clean_agent_env(), "PWD": row["cwd"]} if row["tool"] == "agy" else clean_agent_env()
+            # agy's lane environment: its workspace from PWD, the folder trust() listed, and agy.lanePath.
+            env = agy_lane.clean_env(row["cwd"]) if row["tool"] == "agy" else clean_agent_env()
             child = subprocess.Popen(args, cwd=row["cwd"], env=env)
             with store.edit() as rows:
                 rows[key].pop("restore_hold", None)

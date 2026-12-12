@@ -139,17 +139,35 @@ REMOTE_FLAG = "--remote-control"
 PROMPT_FLAGS = ("-i", "--prompt-interactive")
 
 
-def remote_control(home=None):
-    """flakelab.agy.remoteControl, as nix/home/tooling.nix writes it.
+def lane_options(home=None):
+    """flakelab.agy's options for a lane, as nix/home/tooling.nix writes them.
 
-    A file, not an exported variable: Herdr starts a lane's launcher in its server's environment,
+    A file, not exported variables: Herdr starts a lane's launcher in its server's environment,
     which no wrapper of flakelab sets.
     """
     try:
-        option = json.loads(((home or session_map.home_dir()) / ".config/flakelab/agy-lane.json").read_text())
+        options = json.loads(((home or session_map.home_dir()) / ".config/flakelab/agy-lane.json").read_text())
     except (OSError, ValueError):
-        return False
-    return isinstance(option, dict) and option.get("remoteControl") is True
+        return {}
+    return options if isinstance(options, dict) else {}
+
+
+def remote_control(home=None):
+    """flakelab.agy.remoteControl."""
+    return lane_options(home).get("remoteControl") is True
+
+
+def lane_path(path, home=None):
+    """PATH with flakelab.agy.lanePath's folders after it, none twice.
+
+    After it, as Claude Code adds its plugins' bin folders: a lane's own commands come first.
+    """
+    folders = lane_options(home).get("path")
+    have = path.split(os.pathsep) if path else []
+    for folder in folders if isinstance(folders, list) else []:
+        if isinstance(folder, str) and folder and folder not in have:
+            have.append(folder)
+    return os.pathsep.join(have)
 
 
 def prompted(words):
@@ -185,7 +203,8 @@ def argv(model=None, effort=None, prompt=None, conversation=None):
 def clean_env(cwd, keep_tmux=False):
     """The caller's environment without its agent identity, as Herdr's launcher passes it on.
 
-    PWD is the resolved folder that trust() listed: agy may take its workspace from PWD.
+    PWD is the resolved folder that trust() listed: agy may take its workspace from PWD. PATH ends
+    with flakelab.agy.lanePath's folders.
     """
     from herdr_sessions import clean_agent_env
     env = clean_agent_env()
@@ -193,6 +212,7 @@ def clean_env(cwd, keep_tmux=False):
         # In a tmux pane these name the pane agy really runs in.
         env.update({key: os.environ[key] for key in ("TMUX", "TMUX_PANE") if key in os.environ})
     env["PWD"] = cwd
+    env["PATH"] = lane_path(env.get("PATH", ""))
     return env
 
 

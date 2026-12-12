@@ -376,6 +376,7 @@ in
             {
               flakelab.agy.enable = true;
               flakelab.agy.remoteControl = true;
+              flakelab.agy.lanePath = [ "/fixture/plugin/bin" ];
               flakelab.questions.enable = false;
             }
           ];
@@ -470,8 +471,9 @@ in
           else
             "0"
         }" = "0"
-        # agy.remoteControl: the file lib/agy_lane.py reads where a lane starts, and none without the option.
-        jq -e '. == {"remoteControl": true}' ${
+        # agy.remoteControl and agy.lanePath: the file lib/agy_lane.py reads where a lane starts, and none
+        # without either option.
+        jq -e '. == {"remoteControl": true, "path": ["/fixture/plugin/bin"]}' ${
           agyEnableHm.home.file.".config/flakelab/agy-lane.json".source
         }
         test "${

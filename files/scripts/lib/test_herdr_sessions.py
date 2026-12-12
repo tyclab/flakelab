@@ -1450,6 +1450,9 @@ class Sessions(unittest.TestCase):
         self.assertIn("agy named no conversation within 0 s; the lane runs", row["notice"])
         self.assertEqual(self.run_labels()[-1]["flakelab.tool"], "agy")
         child = SimpleNamespace(pid=4321, wait=lambda: -9)
+        option = self.base / "home/.config/flakelab/agy-lane.json"
+        option.parent.mkdir(parents=True)
+        option.write_text('{"path": ["/plugin/bin"]}')
         with patch.dict(os.environ, {"HC_TERMINAL_ID": row["terminal"], "ANTIGRAVITY_CONVERSATION_ID": AGY}), \
                 patch.object(hs, "for_record", return_value=self.core), \
                 patch.object(hs.agy_lane, "follow", return_value=SimpleNamespace(join=lambda **_: None)) as follow, \
@@ -1465,6 +1468,8 @@ class Sessions(unittest.TestCase):
             again = popen.call_args.args[0]
         self.assertEqual(first, ["agy", "--model", "gemini-4-neon", "--effort", "high", "-i", "the brief"])
         self.assertEqual((options["cwd"], options["env"]["PWD"]), (folder, folder))
+        # flakelab.agy.lanePath reaches a Herdr lane too: its launcher's environment is agy_lane's.
+        self.assertTrue(options["env"]["PATH"].endswith(os.pathsep + "/plugin/bin"), options["env"]["PATH"])
         self.assertNotIn("ANTIGRAVITY_CONVERSATION_ID", options["env"])
         self.assertEqual(again, ["agy", "--conversation", AGY, "--model", "gemini-4-neon", "--effort", "high"])
 
