@@ -116,9 +116,12 @@ let
       agy = pkgs.writeText "agy-agents-md-managed.md" (
         lib.concatStringsSep "\n" (
           lib.optional cfg.agy.instructions (read "agent-instructions.md" + "\n" + target + extra)
-          ++ lib.optional cfg.questions.enable (
-            read "question-instructions.md" + read "agy-question-instructions.md"
-          )
+          # agy-workaround https://github.com/google-antigravity/antigravity-cli/issues/2191: agy answers an
+          # MCP server's dialog request with cancel at once (since 1.5.23), so flakelab's ask_question shows
+          # nothing in agy's terminal and an interactive agy asks with its own dialog. Change back when agy
+          # shows an MCP dialog again: read "question-instructions.md" with a line naming the tool as
+          # `mcp_flakelab_questions_ask_question`, for the terminal, the phone and the watch at once.
+          ++ lib.optional cfg.questions.enable (read "agy-question-instructions.md")
         )
       );
     };

@@ -30,10 +30,11 @@ def cli_dir(home=None):
 
 
 def git_store(folder):
-    """read_file(<git common dir>) for a linked git worktree, else None.
+    """write_file(<git common dir>) for a linked git worktree, else None.
 
     The worktree's .git file points into the main clone's git directory, which agy's terminal
-    sandbox does not mount: every sandboxed git command fails until a read_file rule names it.
+    sandbox does not mount: every sandboxed git command fails until a rule names it. write_file
+    mounts it read-write; under read_file a commit fails on index.lock with a read-only file system.
     """
     try:
         found = subprocess.run(["git", "-C", folder, "rev-parse", "--path-format=absolute", "--git-dir",
@@ -43,7 +44,7 @@ def git_store(folder):
     lines = found.stdout.splitlines()
     if found.returncode != 0 or len(lines) != 2 or lines[0] == lines[1]:
         return None
-    return f"read_file({lines[1]})"
+    return f"write_file({lines[1]})"
 
 
 def identity(path):
@@ -122,6 +123,45 @@ def trust(folder, home=None):
 
 def saved(conversation, home=None):
     return (cli_dir(home) / "conversations" / f"{conversation}.db").is_file()
+
+
+# agy-workaround https://github.com/google-antigravity/antigravity-cli/issues/2001 and .../issues/2464:
+# agy has no hook for a waiting approval prompt or question, so nothing but its terminal and its Remote
+# Control can answer one; flakelab.agy.remoteControl turns Remote Control on in every lane. Change back
+# when agy has such a hook: answer prompts from the question inbox, and Remote Control is a choice again.
+REMOTE_FLAG = "--remote-control"
+# agy-workaround https://github.com/google-antigravity/antigravity-cli/issues/2337: agy runs the flag as
+# its first input and drops a first prompt given beside it (the issue: flag before -i, 1.5.25; measured
+# on 1.5.30: in every order). So the flag never goes beside a first prompt. On Herdr `flakelab sessions
+# --start` sends the brief as the lane's first message (herdr_sessions.agy_brief); where no brief can be
+# sent (tmux, --here, a prompt among the words after --) the prompt wins and the lane starts without
+# Remote Control. Change back when the flag keeps -i's prompt: the flag on every start, the brief with -i.
+PROMPT_FLAGS = ("-i", "--prompt-interactive")
+
+
+def remote_control(home=None):
+    """flakelab.agy.remoteControl, as nix/home/tooling.nix writes it.
+
+    A file, not an exported variable: Herdr starts a lane's launcher in its server's environment,
+    which no wrapper of flakelab sets.
+    """
+    try:
+        option = json.loads(((home or session_map.home_dir()) / ".config/flakelab/agy-lane.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(option, dict) and option.get("remoteControl") is True
+
+
+def prompted(words):
+    """Whether these words of an agy command line carry a first prompt."""
+    return any(word.split("=", 1)[0] in PROMPT_FLAGS for word in words)
+
+
+def remote(command):
+    """command, a whole agy command line, with Remote Control on at its start where agy takes the flag."""
+    if not remote_control() or REMOTE_FLAG in command[1:] or prompted(command[1:]):
+        return command
+    return [command[0], REMOTE_FLAG, *command[1:]]
 
 
 def argv(model=None, effort=None, prompt=None, conversation=None):
@@ -585,10 +625,14 @@ def main(argv_=None):
         return tmux_wait(rest[1], float(rest[2]) if len(rest) == 3 else float("inf"))
     if command == "tmux" and rest[:1] == ["has"] and len(rest) == 2:
         return 0 if tmux_lane(rest[1]) else 1
+    if command == "remote-control" and not rest:  # for the tmux start's note: whether the option is on
+        return 0 if remote_control() else 1
     if command == "exec" and rest[:1] == ["--"] and len(rest) > 1:
-        return os.execvpe(rest[1], rest[1:], clean_env(os.getcwd(), keep_tmux=True))
+        words = remote(rest[1:]) if rest[1] == "agy" else rest[1:]
+        return os.execvpe(words[0], words, clean_env(os.getcwd(), keep_tmux=True))
     print("usage: agy_lane.py hook | trust DIR | sessions PID... | state PID:ID... | wait PID SECONDS"
-          " | tmux has|read|close TARGET | tmux wait TARGET [SECONDS] | exec -- agy ARGS...", file=sys.stderr)
+          " | tmux has|read|close TARGET | tmux wait TARGET [SECONDS] | remote-control | exec -- agy ARGS...",
+          file=sys.stderr)
     return 2
 
 

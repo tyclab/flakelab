@@ -375,6 +375,7 @@ in
           modules = [
             {
               flakelab.agy.enable = true;
+              flakelab.agy.remoteControl = true;
               flakelab.questions.enable = false;
             }
           ];
@@ -418,8 +419,8 @@ in
         jq -e '.mcpServers.questions | .env.FLAKELAB_QUESTIONS_AGENT == "agy" and .timeoutSeconds == 1560 and .tools.ask_question.eager == true and (.command | endswith("/bin/flakelab-questions"))' ${
           hm.home.file.".gemini/config/plugins/flakelab/mcp_config.json".source
         }
-        # agy cancels the tool's dialog and its own question has no phone: the plugin's always-on rule says so.
-        grep -q '^Use flakelab-questions `ask_question` for decisions' ${
+        # agy cancels the tool's dialog, so an interactive agy asks with its own: the plugin's always-on rule says so.
+        grep -q '^Ask decisions with your built-in `ask_question` dialog' ${
           hm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
         }
         grep -q '`mcp_flakelab_questions_ask_question` on the MCP server `flakelab_questions`' ${
@@ -434,7 +435,7 @@ in
         grep -q 'FIXTURE_AGY_EXTRA_RULE' ${
           agyBothHm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
         }
-        grep -q '^Use flakelab-questions `ask_question` for decisions' ${
+        grep -q '^Ask decisions with your built-in `ask_question` dialog' ${
           agyBothHm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
         }
         grep -q 'ANTIGRAVITY_CONVERSATION_ID' ${
@@ -468,6 +469,13 @@ in
             "1"
           else
             "0"
+        }" = "0"
+        # agy.remoteControl: the file lib/agy_lane.py reads where a lane starts, and none without the option.
+        jq -e '. == {"remoteControl": true}' ${
+          agyEnableHm.home.file.".config/flakelab/agy-lane.json".source
+        }
+        test "${
+          if (agyOnlyHm.home.file.".config/flakelab/agy-lane.json".enable or false) then "1" else "0"
         }" = "0"
         agyHook="$(jq -r '.flakelab.Stop[0].command' "$hooks")"
         mkdir -p "$TMPDIR/run"

@@ -42,13 +42,16 @@ INSTRUCTIONS = (
 )
 # What a client does with the tool's dialog, said first: Claude Code has a dialog of its own that shows a whole
 # decision and that the hook below carries to the phone; agy answers the dialog request with a cancel at once.
+# agy-workaround https://github.com/google-antigravity/antigravity-cli/issues/2191: that cancel (since agy
+# 1.5.23) leaves this tool without a terminal dialog in agy, so an interactive agy is sent to its own. Change
+# back when agy shows an MCP dialog again: drop the agy entry, and agy asks here for terminal, phone and watch.
 BY_AGENT = {
     "claude": "In an interactive Claude Code session ask with the native AskUserQuestion dialog, not with this "
               "tool: it shows every decision whole, up to four as tabs, and flakelab sends it to the phone and "
               "watch as well. ask_question is for a session without a terminal dialog, such as claude -p. ",
-    "agy": "agy shows no terminal dialog for this tool, so before the call write the decision, the recommendation "
-           "and each option's pros and cons in your message, as a table for several decisions. Your built-in "
-           "ask_question does not reach the phone. ",
+    "agy": "In an interactive agy session ask with your built-in ask_question dialog, not with this tool: agy "
+           "shows no terminal dialog for this tool, so its question would reach the phone only. This tool is "
+           "for a session without a terminal dialog, such as agy -p. ",
 }
 
 

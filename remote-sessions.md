@@ -54,12 +54,20 @@ and the watch. The first answer wins. How it is asked depends on the client:
   open. Answers to all of them on the phone answer the dialog; an answer in the
   terminal takes the pushes down. A phone answer to only some of them does not
   count. `flakelab notify` sends no second push for such a dialog.
-- **Codex and agy** ask with the `ask_question` tool of the `flakelab-questions`
-  server (agy: the plugin `flakelab`, with `ask_question` marked eager so it
-  registers as `mcp_flakelab_questions_ask_question` and a rule that names it). Codex
-  shows it as a terminal dialog as well; agy shows none (`known-issues.md`).
-  Claude Code has the tool too, for a session without a terminal dialog
-  (`claude -p`); its dialog there shows three lines of a question.
+- **Codex** asks with the `ask_question` tool of the `flakelab-questions`
+  server and shows it as a terminal dialog as well. Claude Code has the tool
+  too, for a session without a terminal dialog (`claude -p`); its dialog there
+  shows three lines of a question.
+- **agy** asks with its own `ask_question` dialog, which shows a question whole
+  in the terminal. It does not reach the inbox, the phone push or the watch:
+  agy has no hook beside an open dialog. With `flakelab.agy.remoteControl = true;`
+  an agy lane of `flakelab sessions` has agy's Remote Control on (on tmux only
+  a lane started without a first prompt), and a question or an approval prompt
+  is answered at antigravity.google.com on another device, or in the terminal,
+  whichever comes first. The
+  `flakelab-questions` tool stays in agy's plugin (`ask_question` marked eager,
+  registered as `mcp_flakelab_questions_ask_question`) for `agy -p`; agy shows no
+  terminal dialog for it (`known-issues.md`).
 
 - An answer is not an approval grant; tool permissions keep their own dialogs,
   agy's for MCP tools with `agy.approvals` aside (below).

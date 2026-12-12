@@ -1467,6 +1467,95 @@ class Sessions(unittest.TestCase):
         self.assertNotIn("ANTIGRAVITY_CONVERSATION_ID", options["env"])
         self.assertEqual(again, ["agy", "--conversation", AGY, "--model", "gemini-4-neon", "--effort", "high"])
 
+    def remote_control_on(self):
+        option = self.base / "home/.config/flakelab/agy-lane.json"
+        option.parent.mkdir(parents=True)
+        option.write_text('{"remoteControl": true}')
+
+    def test_agy_remote_control_lane_starts_with_the_flag_and_takes_its_brief_as_its_first_message(self):
+        cli = self.agy_home("{}")
+        self.remote_control_on()
+        states = iter(["starting", "working", "idle"])
+        named = lambda store, row, prompted, seconds: store.update(row["key"], session=AGY, open=True, phase="running")
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs, "parent_record", return_value=None), \
+                patch.object(hs, "for_record", return_value=self.core), patch.object(hs.time, "sleep") as nap, \
+                patch.object(hs, "agy_identity", side_effect=named) as identity, \
+                patch.object(hs, "inspect", side_effect=lambda *_: {"state": next(states)}) as inspect, \
+                patch.object(hs, "message", return_value={"submitted": True}) as message:
+            row = hs.start(self.agy_args(timeout=5), self.store)
+            # agy 1.5.30 drops -i's prompt beside --remote-control: the brief is the lane's first message,
+            # sent once agy neither starts nor works.
+            self.assertEqual(message.call_args.args[2], "the brief")
+            self.assertEqual((inspect.call_count, nap.call_count), (3, 2))
+            self.assertEqual(row["session"], AGY)
+            self.assertEqual(self.store.find(row["key"]).get("initial_prompt"), "")
+            # One bound for both waits: past it nothing more is waited for.
+            inspect.reset_mock()
+            hs.start(self.agy_args(timeout=0, name="unwaited"), self.store)
+            inspect.assert_not_called()
+            # With the flag agy holds a conversation from its start: the start waits for it without a brief too.
+            hs.start(self.agy_args(prompt=None, name="unbriefed"), self.store)
+            self.assertIs(identity.call_args.args[2], True)
+            # A brief that is not confirmed sent is the starter's to check: the lane runs with Remote Control on.
+            states = iter(["idle"])
+            message.side_effect = hs.Refusal("Herdr terminal.send: timed out; outcome unknown, not retried")
+            with self.assertRaisesRegex(hs.Refusal, "started with Remote Control, but its brief is not confirmed sent "
+                                                    r"\(Herdr terminal.send: timed out; outcome unknown, not retried\)"
+                                                    ".*--read second .*--send second"):
+                hs.start(self.agy_args(timeout=5, name="second"), self.store)
+        child = SimpleNamespace(pid=4321, wait=lambda: -9)
+        self.store.update(row["key"], session=None, phase="created")
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": row["terminal"]}), \
+                patch.object(hs, "for_record", return_value=self.core), \
+                patch.object(hs.agy_lane, "follow", return_value=SimpleNamespace(join=lambda **_: None)), \
+                patch.object(hs.subprocess, "Popen", return_value=child) as popen:
+            hs.launch(self.store, row["key"], initial=True)
+            self.assertEqual(popen.call_args.args[0],
+                             ["agy", "--remote-control", "--model", "gemini-4-neon", "--effort", "high"])
+            # A first prompt among the words after -- wins over the flag as well.
+            self.store.update(row["key"], session=None, phase="created", initial_args=["--add-dir", "x", "-i", "go"])
+            hs.launch(self.store, row["key"], initial=True)
+            self.assertEqual(popen.call_args.args[0],
+                             ["agy", "--model", "gemini-4-neon", "--effort", "high", "--add-dir", "x", "-i", "go"])
+            self.store.update(row["key"], session=AGY, open=True, phase="running")
+            (cli / f"conversations/{AGY}.db").write_text("")
+            hs.launch(self.store, row["key"], initial=False)
+            self.assertEqual(popen.call_args.args[0], ["agy", "--remote-control", "--conversation", AGY,
+                                                       "--model", "gemini-4-neon", "--effort", "high"])
+
+    def test_agy_first_prompt_wins_over_remote_control_where_the_brief_cannot_be_sent(self):
+        self.agy_home("{}")
+        self.remote_control_on()
+        note = "starts with its first prompt on the command line, so without Remote Control"
+        cases = (({"prompt": "/home/me/plan.md is the plan"}, False, "/home/me/plan.md is the plan"),
+                 ({}, True, "the brief"),
+                 ({"prompt": None, "extra": ["-i", "go"]}, False, ""))
+        self.core.info.update(parent=None, labels={"herdr.space": "private"})  # --here: this terminal holds no lane
+        for values, here, kept in cases:
+            with self.subTest(values=values, here=here), \
+                    patch.object(hs, "Core", return_value=self.core), patch.object(hs, "parent_record", return_value=None), \
+                    patch.object(hs.session_map, "caller", return_value=lead_caller("t2")), \
+                    patch.object(hs, "supervised_launch", return_value={}), patch.object(hs, "agy_identity", side_effect=lambda s, r, *_: r), \
+                    patch.object(hs, "message") as message, patch("sys.stderr", new_callable=io.StringIO) as said:
+                hs.start(self.agy_args(**values), self.store, here=here)
+                message.assert_not_called()
+                self.assertIn(note, said.getvalue())
+                self.assertEqual([r for r in self.store.read()["sessions"].values() if r["tool"] == "agy"][-1]["initial_prompt"], kept)
+        # A blank prompt is none: the lane starts with the flag and says nothing.
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs, "parent_record", return_value=None), \
+                patch.object(hs, "agy_identity", side_effect=lambda s, r, *_: r), \
+                patch("sys.stderr", new_callable=io.StringIO) as said:
+            row = hs.start(self.agy_args(prompt=" \n"), self.store)
+        self.assertEqual((said.getvalue(), self.store.find(row["key"])["initial_prompt"]), ("", ""))
+
+    def test_agy_start_keeps_the_brief_on_the_command_line_while_remote_control_is_off(self):
+        self.agy_home("{}")
+        with patch.object(hs, "Core", return_value=self.core), patch.object(hs, "parent_record", return_value=None), \
+                patch.object(hs, "message") as message, patch("sys.stderr", new_callable=io.StringIO) as said:
+            row = hs.start(self.agy_args(), self.store)
+        message.assert_not_called()
+        self.assertEqual((said.getvalue(), self.store.find(row["key"])["initial_prompt"]), ("", "the brief"))
+
     def test_agy_start_refuses_an_unreadable_settings_file_before_anything_is_saved(self):
         self.agy_home('{"trustedWorkspaces": [')
         before = self.store.read()["sessions"]

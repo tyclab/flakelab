@@ -1165,9 +1165,10 @@ class DialogHookTests(unittest.TestCase):
         self.assertEqual(self.inbox.statuses(), ["delivered", "delivered"])
         self.assertIn('"behavior": "allow"', self.output.getvalue())
 
-    def test_claude_is_told_to_use_its_own_dialog_and_agy_that_it_has_none(self):
+    def test_claude_and_agy_are_each_told_to_use_their_own_dialog(self):
         self.assertIn("AskUserQuestion", questions.instructions("claude"))
-        self.assertIn("no terminal dialog", questions.instructions("agy"))
+        self.assertIn("ask with your built-in ask_question dialog, not with this tool", questions.instructions("agy"))
+        self.assertIn("such as agy -p", questions.instructions("agy"))
         self.assertEqual(questions.instructions("codex"), questions.INSTRUCTIONS)
         self.assertIn("second line the recommendation", questions.INSTRUCTIONS)
 

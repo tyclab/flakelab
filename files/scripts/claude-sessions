@@ -1293,6 +1293,12 @@ start_agy_lane() {
   elif [[ -n "$LANE_PROMPT$LANE_PROMPT_FILE" ]]; then
     print -ru2 -- "note: agy named no conversation within ${WAIT_SECONDS:-30} s; its window ${name} (${wid}) runs on"
   fi
+  # agy-workaround, see lib/agy_lane.py REMOTE_FLAG: agy takes no first prompt beside --remote-control, and
+  # tmux has no send into an agy lane, so a first prompt wins, also one among the words after --.
+  if [[ -n "$LANE_PROMPT$LANE_PROMPT_FILE" ]] || (( ${START_ARGS[(I)(-i|--prompt-interactive)(|=*)]} )); then
+    ! agy_lane remote-control ||
+      print -ru2 -- "note: window ${name} (${wid}) started with a first prompt, so without Remote Control; type /remote-control in it"
+  fi
   jq -nc --arg window "$wid" --arg session "$sid" '{window:$window,session:(if $session == "" then null else $session end)}'
   $START_DETACH || [[ ! -t 0 || ! -t 1 ]] || attach_window "$wid"
 }

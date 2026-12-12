@@ -445,13 +445,27 @@ def start(args, store, here=False):
     # Read once: a --prompt-file may be a stream, and the launcher may consume the record's brief
     # before create() returns.
     prompt = prompt_of(args)
+    remote = args.tool == "agy" and agy_lane.remote_control()
+    # agy-workaround, see agy_lane.REMOTE_FLAG: agy takes no first prompt beside --remote-control, so the
+    # lane starts with the flag and gets its brief as its first message. Where that cannot be, the prompt
+    # wins and the lane starts without Remote Control: --here becomes agy and types nothing, agy takes a
+    # typed "/..." as a command, and the words after -- are agy's own.
+    brief = prompt if remote and not here and prompt.strip() and not prompt.lstrip().startswith("/") else ""
+    unremote = remote and not brief and (prompt.strip() or agy_lane.prompted(getattr(args, "extra", None) or []))
+    if unremote:
+        print("note: this agy lane starts with its first prompt on the command line, so without Remote Control; "
+              "type /remote-control in it", file=sys.stderr)
+    deadline = time.monotonic() + args.timeout if args.tool == "agy" and not here else None
     with recovery.creation_lock(store):
-        row = create(args, store, here, prompt)
+        # Under Remote Control a blank prompt is none: it would only keep the flag off.
+        row = create(args, store, here, "" if brief or remote and not prompt.strip() else prompt)
     if here:
         return supervised_launch(store, row["key"], initial=True)
     if args.tool == "agy":
         # Outside the creation lock: other starts need not wait for this one's first turn.
-        return agy_identity(store, row, bool(prompt.strip()), args.timeout)
+        # With the flag agy holds a conversation from its start, with or without a brief.
+        row = agy_identity(store, row, bool(prompt.strip()) or remote and not unremote, args.timeout)
+        return agy_brief(store, row, brief, deadline) if brief else row
     return row
 
 
@@ -588,6 +602,24 @@ def agy_identity(store, row, prompted, seconds):
     return {**row, "notice": f"{why}; the lane runs: flakelab sessions --state {row['name']}"}
 
 
+def agy_brief(store, row, text, deadline):
+    """Send a lane that started with Remote Control its brief, once its agy waits for input or deadline passed."""
+    try:
+        with for_record(row) as core:
+            # agy holds its conversation and turns Remote Control on before it takes input.
+            while time.monotonic() < deadline and row["open"] and (
+                    not row.get("session") or inspect(row, core, store)["state"] in ("starting", "working")):
+                time.sleep(0.25)
+                row = store.find(row["key"])
+            message(row, core, text)
+    except (Refusal, RpcError, OSError) as error:
+        # Not "not sent": Herdr may have typed it and lost the answer.
+        raise Refusal(f"agy lane {row['name']} started with Remote Control, but its brief is not confirmed sent "
+                      f"({error}); flakelab sessions --read {row['name']} shows whether it arrived, "
+                      f"--send {row['name']} sends it")
+    return store.find(row["key"])
+
+
 def native_argv(row, prompt=None, new=False):
     if row["tool"] == "agy":
         return agy_lane.argv(row.get("model"), row.get("effort"), prompt, None if new else row.get("session"))
@@ -715,6 +747,8 @@ def launch(store, key, initial=False, leased=False):
                     rows[key]["wake_allowed"] = True
             # A consumed first brief is never repeated, even if exec fails.
             args = native_argv(row, prompt, new=initial and row["phase"] == "created") + extra
+            if row["tool"] == "agy":
+                args = agy_lane.remote(args)  # on the whole command line: the words after -- may hold a prompt
             if row.get("restore_hold"):
                 admission.report()
             # agy may take its workspace from PWD: the folder trust() listed.
@@ -1208,7 +1242,8 @@ FORWARDED = """\
                         --name or --trust)
 --start agy [dir]       agy in a new lead tab, after its folder is added to
                         agy's trustedWorkspaces; --timeout bounds the wait for
-                        its conversation id. Its hooks (the flakelab plugin)
+                        its conversation id and, with agy.remoteControl, for
+                        sending its brief. Its hooks (the flakelab plugin)
                         tell idle from working: --send, --compact and --close
                         type only while it is idle, and --steer is refused
 

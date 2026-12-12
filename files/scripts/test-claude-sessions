@@ -1667,7 +1667,26 @@ contains "the window runs agy through the lane helper, the prompt one word" "$(<
   "lib/agy_lane.py exec -- agy --model gemini-4-hydrogen-low --effort low -i go\\ on"
 check "the window is marked at once, then with the conversation agy holds" "$(grep '@flakelab_session' "${AGY_MARKS}" | cut -d"$US" -f3 | paste -sd' ')" "agy: agy:${SID_G}"
 check "stdout names window and conversation" "${OUT}" "{\"window\":\"@20\",\"session\":\"${SID_G}\"}"
+check "with agy.remoteControl off the start has no note" "${ERR}" ""
+# agy.remoteControl: agy 1.5.30 drops -i's prompt beside --remote-control, and tmux has no send into an
+# agy lane: a lane with a first prompt keeps it and starts without Remote Control, said in a note.
+mkdir -p "${HOME}/.config/flakelab"; print -r -- '{"remoteControl":true}' > "${HOME}/.config/flakelab/agy-lane.json"
+: > "${AGY_CREATED}"; : > "${AGY_TMUX_LOG}"
+run_agy --start agy "${WORK}" --prompt "go on" --name agy-lane --detach
+check "--start agy with Remote Control and a prompt exits 0" "${RC}" "0"
+contains "its window command keeps the prompt and carries no flag" "$(<"${AGY_CREATED}")" "lib/agy_lane.py exec -- agy -i go\\ on"
+check "nothing is typed into the lane" "$(grep -c 'send-keys' "${AGY_TMUX_LOG}")" "0"
+check "the start says the lane has no Remote Control" "${ERR}" \
+  "note: window agy-lane (@20) started with a first prompt, so without Remote Control; type /remote-control in it"
 : > "${AGY_CREATED}"
+run_agy --start agy "${WORK}" --detach -- --add-dir /x -i "go on"
+contains "a first prompt among the words after -- gets the note too" "${ERR}" \
+  "(@20) started with a first prompt, so without Remote Control; type /remote-control in it"
+: > "${AGY_CREATED}"
+run_agy --start agy "${WORK}" --name agy-lane --detach
+check "without a first prompt the start has no note: the lane helper adds the flag" "${ERR}" ""
+rm -f "${HOME}/.config/flakelab/agy-lane.json"
+: > "${AGY_CREATED}"; : > "${AGY_TMUX_LOG}"
 print -r -- '{"trustedWorkspaces":' > "${AGYCLI}/settings.json"
 run_agy --start agy "${WORK}" --detach
 check "an unreadable settings.json refuses the start" "${RC}" "1"

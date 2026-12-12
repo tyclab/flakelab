@@ -75,10 +75,27 @@ rules and the measured behaviour the code does not show.
 - agy (`--start agy`, both hosts, `lib/agy_lane.py`): before the terminal
   starts, the resolved folder joins `trustedWorkspaces` in
   `~/.gemini/antigravity-cli/settings.json`, and for a linked git worktree
-  `read_file(<git common dir>)` joins `permissions.allow`; one locked,
+  `write_file(<git common dir>)` joins `permissions.allow` (`read_file`
+  mounts it read-only and a commit fails on `index.lock`); one locked,
   atomic 0600 write that keeps every other key, never through `--settings`
   (its permissions replace the user's for the session). An unreadable file
   starts nothing.
+- agy Remote Control (`agy.remoteControl`, `lib/agy_lane.py`): the option is
+  the file `~/.config/flakelab/agy-lane.json`, read where a lane starts,
+  because Herdr runs a lane's launcher in its server's environment. The flag
+  never goes beside a first prompt: agy drops the prompt (upstream #2337;
+  agy 1.5.30: in every order, 7 of 7 runs; agy runs the flag as its first
+  input). `remote()` decides on the whole command line, the words after `--`
+  included. With the flag agy holds a conversation and is idle within about
+  3 s, so on Herdr `--start` waits for it and sends the brief as the lane's
+  first message (`agy_brief`), inside `--timeout`; a brief not confirmed
+  sent is a refusal that names `--read` and `--send`. Where no brief can be
+  sent the prompt wins and the start notes that the lane has no Remote
+  Control: tmux (no send into an agy lane), `--here` (it becomes agy), a
+  brief that starts with `/` (agy takes it as a command), a prompt among
+  the words after `--`. Typing `/remote-control on` after the start is not
+  used: Herdr's send waited 2.6 s at a lane's start and then refused a lane
+  whose first step was a dialog, and a blind tmux `Enter` would answer one.
 - An agy lane's conversation is the `presence/<id>.lock` its process holds
   open, else its open `conversations/<id>.db`; never its argv, nor its crash
   log, which names another uuid. A new conversation gets its id at its first
