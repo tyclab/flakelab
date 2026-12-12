@@ -124,7 +124,8 @@ class Sessions(unittest.TestCase):
         self.base = Path(self.tmp.name)
         self.machine = self.base / "machine-id"
         self.machine.write_text("a" * 32)
-        self.env = patch.dict(os.environ, {"FLAKELAB_MACHINE_ID_FILE": str(self.machine),
+        # A private HOME: the box's own agy-lane.json (flakelab.agy.remoteControl) decides no test.
+        self.env = patch.dict(os.environ, {"FLAKELAB_MACHINE_ID_FILE": str(self.machine), "HOME": str(self.base / "home"),
                                           "HC_TERMINAL_ID": "t2", "HC_TERMINAL_SOCKET": "/private/core.sock"})
         self.env.start()
         self.addCleanup(self.env.stop)

@@ -180,8 +180,9 @@ class Identity(Base):
         self.assertEqual(agy_lane.session_map.agy_session(procs, 80), SID)
         self.proc.add(81, "agy", 1, fds=[f"{self.cli}/conversations/{OTHER}.db-wal", f"{self.cli}/crashes/crash_81_{SID}.log"])
         self.assertIsNone(agy_lane.session_map.agy_session(procs, 81), "the WAL alone is not the database")
+        # A starting agy reads other conversations' databases before it holds its own lock.
         self.proc.add(82, "agy", 1, fds=[f"{self.cli}/conversations/{OTHER}.db"])
-        self.assertEqual(agy_lane.session_map.agy_session(procs, 82), OTHER)
+        self.assertIsNone(agy_lane.session_map.agy_session(procs, 82), "an open database names no conversation")
         self.agy(83, session=None)
         self.assertIsNone(agy_lane.session_map.agy_session(procs, 83))
         # Two presence locks name no one conversation, whatever database is open.

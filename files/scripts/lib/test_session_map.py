@@ -140,7 +140,7 @@ class Build(unittest.TestCase):
         # agy in a tmux window, holding its conversation open.
         self.proc.add(800, "zsh", 1)
         self.proc.add(801, "agy", 800, exe="/home/u/.local/bin/agy",
-                      fds=[f"/home/u/.gemini/antigravity-cli/conversations/{AGY}.db"])
+                      fds=[f"/home/u/.gemini/antigravity-cli/presence/{AGY}.lock"])
         cache = self.home / ".gemini/antigravity-cli/cache"
         cache.mkdir(parents=True)
         (cache / "conversation_metadata.json").write_text(json.dumps(
