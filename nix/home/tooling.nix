@@ -39,10 +39,14 @@ let
     ]
     ++ lib.optional cfg.questions.enable "mcp(flakelab_questions/ask_question)"
   );
+  agyAsk = lib.unique cfg.agy.permissions.ask;
   agyFolders = lib.unique cfg.agy.trustedWorkspaces;
   agyAllowRecord =
     renderedRecord "agy-permissions-allow" "~/.gemini/antigravity-cli/settings.json permissions.allow"
       agyAllow;
+  agyAskRecord =
+    renderedRecord "agy-permissions-ask" "~/.gemini/antigravity-cli/settings.json permissions.ask"
+      agyAsk;
   agyFoldersRecord =
     renderedRecord "agy-trusted-workspaces" "~/.gemini/antigravity-cli/settings.json trustedWorkspaces"
       agyFolders;
@@ -237,6 +241,8 @@ in
       fi
       ${agyAllowRecord.load}
       _agyPrevAllow="$_prev"
+      ${agyAskRecord.load}
+      _agyPrevAsk="$_prev"
       ${agyFoldersRecord.load}
       _agyPrevFolders="$_prev"
       # `-s`, not `-f`, so a zero-byte file heals.
@@ -247,16 +253,19 @@ in
       if [ "$_agyLock" = locked ]; then
         ${flakelabWarn} "$_agyDir stayed locked by another writer for a minute; flakelab left $_agySettings as it is."
       elif ! jq -s --argjson allow ${lib.escapeShellArg (builtins.toJSON agyAllow)} --argjson prevAllow "$_agyPrevAllow" \
+           --argjson ask ${lib.escapeShellArg (builtins.toJSON agyAsk)} --argjson prevAsk "$_agyPrevAsk" \
            --argjson folders ${lib.escapeShellArg (builtins.toJSON agyFolders)} --argjson prevFolders "$_agyPrevFolders" '
            def list: if . == null then [] elif type == "array" then . else error("not a list") end;
            def merge($ours; $prev): (list - ($prev - $ours)) as $kept | $kept + ($ours - $kept);
            if length == 1 and (.[0] | type) == "object" then .[0] else error("not one object") end
            | .permissions.allow |= merge($allow; $prevAllow)
+           | .permissions.ask |= merge($ask; $prevAsk)
+           | if .permissions.ask == [] then del(.permissions.ask) else . end
            | .trustedWorkspaces |= merge($folders; $prevFolders)
            | if .trustedWorkspaces == [] then del(.trustedWorkspaces) else . end
            ${lib.optionalString cfg.agy.agentDefaults ''| if has("agentMode") and .agentMode != "auto" then .agentMode = "auto" else . end''}
          ' "$_agyIn" > "$_agyTmp" 2>/dev/null; then
-        ${flakelabWarn} "$_agySettings could not be read as one JSON object whose permissions is an object and whose permissions.allow and trustedWorkspaces are lists; flakelab left it as it is."
+        ${flakelabWarn} "$_agySettings could not be read as one JSON object whose permissions is an object and whose permissions.allow, permissions.ask and trustedWorkspaces are lists; flakelab left it as it is."
       # An unchanged file is not replaced, so a running agy's save cannot be lost to it.
       elif [ -f "$_agySettings" ] && cmp -s "$_agyTmp" "$_agySettings" \
          && [ "$(stat -c %a "$_agySettings")" = 600 ]; then
@@ -271,6 +280,7 @@ in
       fi
       if [ -n "$_agyDone" ]; then
         ${agyAllowRecord.save}
+        ${agyAskRecord.save}
         ${agyFoldersRecord.save}
       fi
       case "$_agyLock" in "" | locked) ;; *) exec {_agyLock}<&- ;; esac

@@ -390,10 +390,11 @@ agy_home() {
     'case "$1" in --version) echo 1.5.28 ;; plugin) [ -n "${FAKE_AGY_VALIDATE_ERR:-}" ] && printf "%s\n" "$FAKE_AGY_VALIDATE_ERR" >&2; [ -n "${FAKE_AGY_VALIDATE_OUT:-}" ] && printf "%s\n" "$FAKE_AGY_VALIDATE_OUT"; exit "${FAKE_AGY_VALIDATE_RC:-0}" ;; *) exit 2 ;; esac' \
     > "${h}/.local/bin/agy"
   chmod +x "${h}/.local/bin/agy"
-  print -r -- '{"permissions":{"allow":["command(ls)","command(git status)","read_file(/nix)","read_file(/run/current-system)"]},"trustedWorkspaces":["/home/user/mine","/work/a"]}' \
+  print -r -- '{"permissions":{"allow":["command(ls)","command(git status)","read_file(/nix)","read_file(/run/current-system)"],"ask":["command(rm)","command(git push --force)"]},"trustedWorkspaces":["/home/user/mine","/work/a"]}' \
     > "${h}/.gemini/antigravity-cli/settings.json"
   chmod 600 "${h}/.gemini/antigravity-cli/settings.json"
   print -r -- '["command(git status)","read_file(/nix)","read_file(/run/current-system)"]' > "${h}/.local/state/flakelab/activation-rendered/agy-permissions-allow.json"
+  print -r -- '["command(git push --force)"]' > "${h}/.local/state/flakelab/activation-rendered/agy-permissions-ask.json"
   print -r -- '["/work/a"]' > "${h}/.local/state/flakelab/activation-rendered/agy-trusted-workspaces.json"
   print -r -- 'sentinel-agy-token' > "${h}/.gemini/antigravity-cli/antigravity-oauth-token"
   print -r -- "${h}"
@@ -420,6 +421,7 @@ contains "the plugin validates"      "${out}" "[ OK ] the flakelab plugin passes
 check    "strictly, as JSON, the plugin folder" "$(< "${h}/agy-args")" "plugin validate --strict --json ${h}/.gemini/config/plugins/flakelab"
 contains "settings.json is valid"    "${out}" "[ OK ] ${h}/.gemini/antigravity-cli/settings.json is valid JSON, mode 600"
 contains "the rules are there"       "${out}" "[ OK ] every entry flakelab merged into permissions.allow is there"
+contains "the ask rules are there"   "${out}" "[ OK ] every entry flakelab merged into permissions.ask is there"
 contains "the folders are there"     "${out}" "[ OK ] every entry flakelab merged into trustedWorkspaces is there"
 contains "the sandbox rules are there" "${out}" "[ OK ] agy's terminal sandbox may read /nix and /run/current-system"
 contains "user namespaces work"      "${out}" "[ OK ] unprivileged user namespaces work (unshare -U true)"
@@ -459,6 +461,7 @@ cp "${settings}" "${BASE}/agy-settings-good"
 print -r -- '{"permissions":{"allow":["command(ls)","read_file(/run/current-system)"]},"trustedWorkspaces":["/home/user/mine"]}' > "${settings}"
 out="$(agy_section "${h}")"
 contains "a rule"                    "${out}" "[FAIL] ${settings} permissions.allow lacks what flakelab merged: command(git status)"
+contains "an ask rule"               "${out}" "[FAIL] ${settings} permissions.ask lacks what flakelab merged: command(git push --force)"
 contains "a folder"                  "${out}" "[FAIL] ${settings} trustedWorkspaces lacks what flakelab merged: /work/a"
 contains "a sandbox rule, with what it breaks" "${out}" "[FAIL] permissions.allow lacks read_file(/nix): every command in agy's terminal sandbox fails with 'sbox: exec /proc/self/exe: no such file or directory'"
 lacks    "named once"                "${out}" "merged: command(git status), read_file(/nix)"
@@ -493,9 +496,9 @@ contains "an open mode warns"        "${out}" "[WARN] ${settings} is mode 644, e
 contains "with the chmod"            "${out}" "chmod 600 ${settings}"
 good="$(< "${BASE}/agy-settings-good")"
 for bad in 'not-json' '[1]' '[1]{}' "${good} ${good}" '{"permissions":{"allow":"command(ls)"}}' '{"trustedWorkspaces":{"a":1}}' \
-  '{"permissions":{"allow":false}}' '{"trustedWorkspaces":false}' '{"permissions":false}' '{"permissions":[]}'; do
+  '{"permissions":{"allow":false}}' '{"permissions":{"ask":"command(rm)"}}' '{"trustedWorkspaces":false}' '{"permissions":false}' '{"permissions":[]}'; do
   print -r -- "${bad}" > "${settings}"
-  contains "${bad} fails" "$(agy_section "${h}")" "[FAIL] ${settings} is not one JSON object with lists in permissions.allow and trustedWorkspaces"
+  contains "${bad} fails" "$(agy_section "${h}")" "[FAIL] ${settings} is not one JSON object with lists in permissions.allow, permissions.ask and trustedWorkspaces"
 done
 print -r -- '{"permissions":{"allow":null},"trustedWorkspaces":null}' > "${settings}"
 lacks    "null counts as none, as agySettings reads it" "$(agy_section "${h}")" "is not one JSON object"

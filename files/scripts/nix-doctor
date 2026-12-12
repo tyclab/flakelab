@@ -457,8 +457,9 @@ _check_agy() {
   elif ! jq -es 'length == 1 and (.[0] | type == "object"
       and (.permissions | type | IN("null", "object"))
       and (.permissions.allow | type | IN("null", "array"))
+      and (.permissions.ask | type | IN("null", "array"))
       and (.trustedWorkspaces | type | IN("null", "array")))' "${settings}" > /dev/null 2>&1; then
-    log_fail "${settings} is not one JSON object with lists in permissions.allow and trustedWorkspaces; agy shows its Settings Error screen and nothing is merged"
+    log_fail "${settings} is not one JSON object with lists in permissions.allow, permissions.ask and trustedWorkspaces; agy shows its Settings Error screen and nothing is merged"
     log_hint "repair it, then: flakelab update"
   else
     mode="$(stat -c %a "${settings}" 2> /dev/null)"
@@ -472,7 +473,8 @@ _check_agy() {
     sandboxRc=$?
     # The sandbox rules have their own line below, and permissions.allow no OK line
     # above it while one is missing.
-    for name key skip in agy-permissions-allow .permissions.allow "${sandbox}" agy-trusted-workspaces .trustedWorkspaces '[]'; do
+    for name key skip in agy-permissions-allow .permissions.allow "${sandbox}" agy-permissions-ask .permissions.ask '[]' \
+      agy-trusted-workspaces .trustedWorkspaces '[]'; do
       if ! missing="$(jq -nr --slurpfile want "${rendered}/${name}.json" --slurpfile have "${settings}" --argjson skip "${skip}" \
           "(\$want[0] | map(strings)) - (\$have[0] | ${key} // []) - \$skip | .[]" 2> /dev/null)"; then
         log_warn "no record of what flakelab merged into ${key#.} (${rendered}/${name}.json)"
