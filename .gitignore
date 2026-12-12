@@ -26,3 +26,7 @@ files/config/shared/ssh/
 __pycache__/
 *.pyc
 nixos.wsl
+
+# nix build output links
+/result
+/result-*
