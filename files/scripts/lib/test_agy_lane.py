@@ -702,6 +702,19 @@ class Cli(Base):
         self.assertNotIn("CLAUDE_CODE_SESSION_ID", env)
         self.assertEqual((env["TMUX_PANE"], env["PWD"]), ("%40", os.getcwd()))
 
+    def test_a_lane_gets_the_lane_path_folders_after_its_own_path(self):
+        option = self.home / ".config/flakelab/agy-lane.json"
+        option.parent.mkdir(parents=True, exist_ok=True)
+        with patch.dict(os.environ, {"PATH": "/usr/bin:/tools/bin"}):
+            self.assertEqual(agy_lane.clean_env("/work")["PATH"], "/usr/bin:/tools/bin", "no option, no change")
+            # After the lane's own PATH, as Claude Code adds its plugins' bin folders; none twice.
+            option.write_text('{"path": ["/tools/bin", "/plugin/bin", "", 7]}')
+            self.assertEqual(agy_lane.clean_env("/work")["PATH"], "/usr/bin:/tools/bin:/plugin/bin")
+            self.assertFalse(agy_lane.remote_control(), "a path alone turns Remote Control on nowhere")
+            option.write_text('{"remoteControl": true, "path": "/plugin/bin"}')
+            self.assertEqual(agy_lane.clean_env("/work")["PATH"], "/usr/bin:/tools/bin", "a path that is no list")
+            self.assertTrue(agy_lane.remote_control())
+
 
 if __name__ == "__main__":
     unittest.main()

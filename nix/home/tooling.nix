@@ -75,12 +75,17 @@ in
     node = system
   '';
 
-  # flakelab.agy.remoteControl as a file: lib/agy_lane.py reads it where a lane starts. Herdr runs a
-  # lane's launcher in its server's environment, which no wrapper of flakelab sets, so an exported
-  # variable would not arrive.
-  home.file.".config/flakelab/agy-lane.json" = lib.mkIf cfg.agy.remoteControl {
-    text = builtins.toJSON { remoteControl = true; };
-  };
+  # flakelab.agy.remoteControl and agy.lanePath as a file: lib/agy_lane.py reads it where a lane
+  # starts. Herdr runs a lane's launcher in its server's environment, which no wrapper of flakelab
+  # sets, so an exported variable would not arrive.
+  home.file.".config/flakelab/agy-lane.json" =
+    lib.mkIf (cfg.agy.remoteControl || cfg.agy.lanePath != [ ])
+      {
+        text = builtins.toJSON (
+          lib.optionalAttrs cfg.agy.remoteControl { remoteControl = true; }
+          // lib.optionalAttrs (cfg.agy.lanePath != [ ]) { path = cfg.agy.lanePath; }
+        );
+      };
 
   # agy keeps hand-added servers in its own
   # ~/.gemini/config/mcp_config.json; a plugin in its global plugins folder adds ours
