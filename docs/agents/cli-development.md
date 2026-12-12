@@ -82,7 +82,10 @@ rules and the measured behaviour the code does not show.
   starts nothing.
 - An agy lane's environment is `agy_lane.clean_env` on both backends: the
   caller's without its agent identity, `PWD` as the trusted folder, and
-  `agy.lanePath`'s folders after `PATH` (from `~/.config/flakelab/agy-lane.json`).
+  `agy.lanePath`'s folders after `PATH` (from `~/.config/flakelab/agy-lane.json`;
+  a caller without `PATH` keeps none, or gets the default search path before
+  the folders). `--open` on a box without tmux resumes agy in a terminal tab as
+  plain `agy --conversation <id>`: none of this, and no Remote Control.
 - agy Remote Control (`agy.remoteControl`, `lib/agy_lane.py`): the option is
   the file `~/.config/flakelab/agy-lane.json`, read where a lane starts,
   because Herdr runs a lane's launcher in its server's environment. The flag

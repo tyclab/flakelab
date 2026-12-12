@@ -354,6 +354,7 @@ in
           modules = [
             {
               flakelab.agy.instructions = true;
+              flakelab.agy.lanePath = [ "/fixture/plugin/bin" ];
               flakelab.claudeMdExtra = "FIXTURE_AGY_EXTRA_RULE";
               flakelab.installHerdrCore = true;
             }
@@ -376,7 +377,6 @@ in
             {
               flakelab.agy.enable = true;
               flakelab.agy.remoteControl = true;
-              flakelab.agy.lanePath = [ "/fixture/plugin/bin" ];
               flakelab.questions.enable = false;
             }
           ];
@@ -471,10 +471,13 @@ in
           else
             "0"
         }" = "0"
-        # agy.remoteControl and agy.lanePath: the file lib/agy_lane.py reads where a lane starts, and none
-        # without either option.
-        jq -e '. == {"remoteControl": true, "path": ["/fixture/plugin/bin"]}' ${
+        # agy.remoteControl and agy.lanePath: the file lib/agy_lane.py reads where a lane starts. Each
+        # option alone writes it with its own key only; without either there is none.
+        jq -e '. == {"remoteControl": true}' ${
           agyEnableHm.home.file.".config/flakelab/agy-lane.json".source
+        }
+        jq -e '. == {"path": ["/fixture/plugin/bin"]}' ${
+          agyBothHm.home.file.".config/flakelab/agy-lane.json".source
         }
         test "${
           if (agyOnlyHm.home.file.".config/flakelab/agy-lane.json".enable or false) then "1" else "0"

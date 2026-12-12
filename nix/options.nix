@@ -545,13 +545,13 @@ in
     agy.remoteControl = mkOption {
       type = types.bool;
       default = false;
-      description = "Turn on the Antigravity CLI's Remote Control in every agy lane that `flakelab sessions` starts or resumes, so its approval prompts and questions can be answered at antigravity.google.com on another device as well as in the terminal: agy has no hook for a waiting prompt, so nothing else outside the terminal can answer one. A lane starts with `agy --remote-control`. agy drops a first prompt beside the flag (google-antigravity/antigravity-cli#2337), so under sessionsBackend = herdr the brief is sent as the lane's first message; under tmux, with `--here` and for a prompt among the words after `--` the prompt wins, and the lane starts without Remote Control and says so. Off by default: while a lane runs, its conversation is reachable through Google's service for the signed-in Google account, which an adopter must choose. An agy started outside `flakelab sessions` is not touched; type `/remote-control` there.";
+      description = "Turn on the Antigravity CLI's Remote Control in every agy lane that `flakelab sessions` starts or resumes, so its approval prompts and questions can be answered at antigravity.google.com on another device as well as in the terminal: agy has no hook for a waiting prompt, so nothing else outside the terminal can answer one. A lane starts with `agy --remote-control`. agy drops a first prompt beside the flag (google-antigravity/antigravity-cli#2337), so under sessionsBackend = herdr the brief is sent as the lane's first message; under tmux, with `--here` and for a prompt among the words after `--` the prompt wins, and the lane starts without Remote Control and says so. Off by default: while a lane runs, its conversation is reachable through Google's service for the signed-in Google account, which an adopter must choose. An agy started outside `flakelab sessions`, or one that `--open` resumes in a terminal tab on a box without tmux, is not touched; type `/remote-control` there.";
     };
 
     agy.lanePath = mkOption {
-      type = types.listOf types.str;
+      type = types.listOf (types.strMatching "/[^:]*");
       default = [ ];
-      description = "Folders appended to PATH in every agy lane that `flakelab sessions` starts or resumes, after the lane's own PATH: the commands that skills of an agy plugin name, as Claude Code adds its plugins' `bin` folders for its sessions. agy has no setting for it. An agy started by hand does not get them.";
+      description = "Folders (absolute paths) appended to PATH in every agy lane that `flakelab sessions` starts or resumes in tmux or Herdr, after the lane's own PATH: the commands that skills of an agy plugin name, as Claude Code adds its plugins' `bin` folders for its sessions. agy has no setting for it. An agy started by hand does not get them, nor one that `--open` resumes in a terminal tab on a box without tmux.";
     };
 
     agy.approvals = mkOption {
