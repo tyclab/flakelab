@@ -106,6 +106,8 @@ in
     # flake.nix. The app does not open without the core.
     ++ lib.optional (cfg.installHerdrCore || cfg.installHerdrApp) pkgs.herdr-core
     ++ lib.optional cfg.installHerdrApp pkgs.herdr-app
+    # OpenSpec CLI, pinned in flake.nix beside its generated global skills.
+    ++ lib.optional cfg.openspec.enable pkgs.openspec
     ++ profilePkgs;
 
   # ~/.local/bin for Claude Code, Codex, and `uv tool` installs.
@@ -140,6 +142,10 @@ in
     # Collections ship in the ansible distribution, not pkgs.ansible (ansible-core); naming them lets pre-commit's ansible-lint
     # venv see them. The writable entry stays FIRST: ansible-galaxy installs into the head, and the store is read-only.
     ANSIBLE_COLLECTIONS_PATH = "${config.home.homeDirectory}/.ansible/collections:${pkgs.python3Packages.ansible}/${pkgs.python3.sitePackages}/ansible_collections";
+  }
+  // lib.optionalAttrs cfg.openspec.enable {
+    # Disables OpenSpec anonymous telemetry and npm update checks without touching DO_NOT_TRACK.
+    OPENSPEC_TELEMETRY = "0";
   }
   // cfg.sessionVariables;
 

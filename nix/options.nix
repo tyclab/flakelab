@@ -588,6 +588,22 @@ in
       description = "Register the shared ask_question MCP tool in Claude, Codex and the Antigravity CLI (agy; as the plugin `flakelab` in ~/.gemini/config/plugins/flakelab, shared with agy.instructions and leaving agy's own ~/.gemini/config/mcp_config.json alone, with ask_question eagerly registered as mcp_flakelab_questions_ask_question). In Claude Code it also adds a PermissionRequest hook on the native AskUserQuestion dialog, which sends that dialog's questions to the same inbox and answers it once the phone answered them all; the agy plugin carries a rule that names the tool to use. Questions and replies are retained by the flakelab_questions Home Assistant integration. Reads NOTIFY_WEBHOOK_URL at runtime from the secret render; the question endpoint adds -questions. Requires the HA integration; tool approvals and other native dialogs are not intercepted.";
     };
 
+    openspec = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Install the pinned OpenSpec CLI (https://github.com/Fission-AI/OpenSpec) on PATH with OPENSPEC_TELEMETRY=0, and install its version-matched global workflow skills as regular files into ~/.claude/skills (with installClaude) and ~/.agents/skills (with installCodex or agy.enable, which both Codex and agy read). Each managed skill directory carries a .flakelab-managed marker; unmanaged or symlinked paths are left untouched with an activation warning, and disabling the option removes only recorded managed directories.";
+      };
+      profile = mkOption {
+        type = types.enum [
+          "core"
+          "all"
+        ];
+        default = "core";
+        description = "Which OpenSpec workflow skills to install globally when openspec.enable is on. `core` installs the upstream default profile (openspec router plus explore, propose, apply, update, sync and archive — 7 skills). `all` adds the expanded workflows (new, continue, ff, verify, bulk-archive and onboard — 13 skills).";
+      };
+    };
+
     # Legacy notification hooks (remote-sessions.md).
     notify = {
       enable = mkOption {
