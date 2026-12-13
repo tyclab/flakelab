@@ -54,7 +54,7 @@ repos:
   # Narrow select on purpose: E9 + F are the defect rules, so each red is a new
   # defect rather than a taste argument.
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # frozen: v0.17.6
+    rev: 38633d9dcfcefeec97cfd6ca7d3466f08dd696d4  # frozen: v0.17.7
     hooks:
       - id: ruff-check
         args: [--select, "E9,F"]
