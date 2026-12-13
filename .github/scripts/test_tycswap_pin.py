@@ -420,12 +420,70 @@ class LifecycleTests(unittest.TestCase):
         finally:
             tp.BOT_LOGINS.discard("tyclab-release[bot]")
 
-    def test_a_release_without_its_windows_line_waits(self):
-        for rel in (release("0.23.4", exe=False), release("0.23.4", sums=False)):
-            box = Box(self, [release("0.23.3"), rel])
-            p, number = box.tick()
-            self.assertEqual((p.action, number), ("none", None))
-            self.assertIn("no tycswap_v0.23.4_windows_amd64.exe line", p.reason)
+    def test_act_rechecks_the_release_during_checksum_replacement(self):
+        complete = release("0.23.4")
+        uploading = release("0.23.4")
+        uploading["assets"][1]["state"] = "starter"
+        box = Box(self, [complete])
+        self.assertEqual(tp.plan("0.23.3", box.gh, MAIN).action, "pin")
+        with mock.patch.object(box.gh, "releases", side_effect=[[release("0.23.4", sums=False)], [uploading], [complete]]):
+            rc, out, err = box.act_step()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("opened #", out)
+        self.assertEqual(box.git.pushes, 1)
+
+    def test_deleted_checksum_asset_is_downloaded_by_its_new_id(self):
+        old, new = release("0.23.4"), release("0.23.4")
+        new["assets"][1]["id"] = "replacement"
+        gh = FakeGitHub([new])
+        manifest = gh.asset_text(new["assets"][1])
+        with mock.patch.object(gh, "releases", side_effect=[[old], [new]]), mock.patch.object(
+            gh, "asset_text", side_effect=[tp.PinError("gh: Not Found (HTTP 404)"), manifest]
+        ) as download:
+            p = tp.plan("0.23.3", gh, MAIN)
+        self.assertEqual(p.target.windows_hex, hex_for("0.23.4"))
+        self.assertEqual([c.args[0]["id"] for c in download.call_args_list], ["sums-0.23.4", "replacement"])
+
+    def test_a_missing_manifest_waits_briefly_without_pinning_an_older_release(self):
+        gh = FakeGitHub([release("0.23.4"), release("0.23.5", sums=False)])
+        p = tp.plan("0.23.3", gh, MAIN)
+        self.assertEqual(p.action, "none")
+        self.assertIn("SHA256SUMS", p.reason)
+        self.assertGreater(gh.clock, 0)
+        self.assertLessEqual(gh.clock, 10)
+
+    def test_a_retry_uses_the_newest_release_and_its_full_changelog(self):
+        gh = FakeGitHub([release("0.23.4"), release("0.23.5")])
+        with mock.patch.object(gh, "releases", side_effect=[[release("0.23.4", sums=False)], gh.release_list]):
+            p = tp.plan("0.23.3", gh, MAIN)
+        self.assertEqual(p.target.windows_hex, hex_for("0.23.5"))
+        self.assertEqual([r.version for r in p.pending], ["0.23.4", "0.23.5"])
+
+    def test_a_withdrawn_release_does_not_trigger_a_pin_of_an_older_version(self):
+        gh = FakeGitHub([release("0.23.4")])
+        with mock.patch.object(gh, "releases", side_effect=[[release("0.23.5", sums=False)], gh.release_list]):
+            self.assertEqual(tp.plan("0.23.3", gh, MAIN).action, "none")
+
+    def test_other_download_errors_are_not_retried(self):
+        gh = FakeGitHub([release("0.23.4")])
+        with mock.patch.object(gh, "asset_text", side_effect=tp.PinError("gh: Forbidden (HTTP 403)")):
+            with self.assertRaisesRegex(tp.PinError, "HTTP 403"):
+                tp.plan("0.23.3", gh, MAIN)
+        self.assertEqual(gh.clock, 0)
+
+    def test_a_persistent_download_404_still_fails_the_run(self):
+        gh = FakeGitHub([release("0.23.4")])
+        with mock.patch.object(gh, "asset_text", side_effect=tp.PinError("gh: Not Found (HTTP 404)")):
+            with self.assertRaisesRegex(tp.PinError, "HTTP 404"):
+                tp.plan("0.23.3", gh, MAIN)
+        self.assertGreater(gh.clock, 0)
+
+    def test_a_missing_exe_waits_for_the_next_run(self):
+        gh = FakeGitHub([release("0.23.4", exe=False)])
+        p = tp.plan("0.23.3", gh, MAIN)
+        self.assertEqual(p.action, "none")
+        self.assertIn("tycswap_v0.23.4_windows_amd64.exe", p.reason)
+        self.assertEqual(gh.clock, 0)
 
     def test_drafts_prereleases_and_odd_tags_are_not_pinned(self):
         rels = [release("0.23.3"), release("0.23.4", draft=True), release("0.23.5", prerelease=True), dict(release("0.23.6"), tag_name="v0.23.6-rc1")]
@@ -725,7 +783,7 @@ class LiveTests(unittest.TestCase):
                 subprocess.run(["tar", "-x", "-C", tmp], input=archive, check=True)
                 gh = tp.GitHub(REPO)
                 (rel,) = tp.published([gh.api(f"repos/{tp.UPSTREAM}/releases/tags/v{version}")])
-                self.assertTrue(tp.ready(gh, rel))
+                self.assertIsNone(tp.check_windows(gh, rel))
                 values, failure = tp.compute(Path(tmp), tp.Nix(Path(tmp), f"path:{tmp}"), rel)
                 by_hand = tp.read_pin(subprocess.run(["git", "-C", str(ROOT), "show", f"{pin_commit}:flake.nix"], capture_output=True, text=True, check=True).stdout)
                 print(f"\nv{version}: computed {values}\n         by hand  {by_hand}")

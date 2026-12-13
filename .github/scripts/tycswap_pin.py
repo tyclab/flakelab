@@ -50,6 +50,10 @@ class PinError(Exception):
     """Nothing is published; the next run tries again."""
 
 
+class SumsUnavailable(PinError):
+    """Attaching macOS builds deletes SHA256SUMS and uploads it under a new asset ID."""
+
+
 class BuildFailure(Exception):
     """The pin is published anyway, so the failure shows on its pull request."""
 
@@ -352,18 +356,29 @@ class Git:
         return self.head()
 
 
-def ready(gh, rel):
+def check_windows(gh, rel):
+    """Set windows_hex or return the reason this release must wait."""
+    rel.windows_hex = ""
     exe, sums = rel.assets.get(windows_asset(rel.version)), rel.assets.get("SHA256SUMS")
-    if not (exe and sums and exe.get("state", "uploaded") == "uploaded" and sums.get("state", "uploaded") == "uploaded"):
-        return False
-    for line in gh.asset_text(sums).splitlines():
+    if not exe or exe.get("state", "uploaded") != "uploaded":
+        return f"v{rel.version} has no uploaded {windows_asset(rel.version)} yet"
+    if not sums or sums.get("state", "uploaded") != "uploaded":
+        raise SumsUnavailable("SHA256SUMS is not uploaded yet" if sums else "SHA256SUMS is missing")
+    try:
+        manifest = gh.asset_text(sums)
+    except PinError as e:
+        if "(HTTP 404)" not in str(e):
+            raise
+        raise SumsUnavailable(f"SHA256SUMS asset {sums['id']} returned HTTP 404") from e
+    for line in manifest.splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[1].lstrip("*") == exe["name"]:
             rel.windows_hex = parts[0].lower()
     digest = exe.get("digest") or ""
     if rel.windows_hex and digest and digest != f"sha256:{rel.windows_hex}":
         raise PinError(f"v{rel.version}: SHA256SUMS names {rel.windows_hex}, GitHub's digest of the exe is {digest}")
-    return bool(rel.windows_hex)
+    if not rel.windows_hex:
+        return f"v{rel.version} has no {exe['name']} line in SHA256SUMS yet"
 
 
 def pin_branch(version, main_sha):
@@ -373,16 +388,31 @@ def pin_branch(version, main_sha):
 def plan(pinned, gh, main_sha):
     if vkey(pinned) is None:
         raise PinError(f"flake.nix pins tycswap {pinned!r}, not X.Y.Z")
-    rels = [r for r in published(gh.releases()) if vkey(r.version) > vkey(pinned)]
+    target = None
+    for delay in (1, 2, 4, 0):
+        rels = [r for r in published(gh.releases()) if vkey(r.version) > vkey(pinned)]
+        if target and (not rels or vkey(rels[-1].version) < vkey(target.version)):
+            return Plan("none", f"v{target.version} is no longer published")
+        if not rels:
+            break
+        target = rels[-1]
+        try:
+            if reason := check_windows(gh, target):
+                return Plan("none", reason)
+            break
+        except SumsUnavailable as e:
+            if not delay:
+                if e.__cause__:
+                    raise
+                return Plan("none", f"v{target.version}: {e}")
+            print(f"v{target.version}: {e}, retrying in {delay}s", file=sys.stderr)
+        gh.sleep(delay)
     raw_open = gh.pulls("open")
     open_prs = [pr for pr, _ in gh.pin_prs("open", raw_open)]
     if not rels:
         if open_prs:
             return Plan("close", f"main pins v{pinned}", close=[(pr, f"main already pins v{pinned}.") for pr in open_prs])
         return Plan("none", f"main pins v{pinned}, the newest release")
-    target = rels[-1]
-    if not ready(gh, target):
-        return Plan("none", f"v{target.version} has no {windows_asset(target.version)} line in SHA256SUMS yet")
     keep = next((p for p in open_prs if p.version == target.version and gh.behind_by(main_sha, p.head_sha) == 0), None)
     stale = [(p, "main moved on." if p.version == target.version else f"v{target.version} is newer.") for p in open_prs if p is not keep]
     if keep is None:
