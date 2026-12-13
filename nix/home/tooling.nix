@@ -79,15 +79,16 @@ in
     node = system
   '';
 
-  # flakelab.agy.remoteControl and agy.lanePath as a file: lib/agy_lane.py reads it where a lane
-  # starts. Herdr runs a lane's launcher in its server's environment, which no wrapper of flakelab
-  # sets, so an exported variable would not arrive.
+  # flakelab.agy.remoteControl, agy.lanePath and agy.grantWorktreeGitDir as a file: lib/agy_lane.py
+  # reads it where a lane starts. Herdr runs a lane's launcher in its server's environment, which no
+  # wrapper of flakelab sets, so an exported variable would not arrive.
   home.file.".config/flakelab/agy-lane.json" =
-    lib.mkIf (cfg.agy.remoteControl || cfg.agy.lanePath != [ ])
+    lib.mkIf (cfg.agy.remoteControl || cfg.agy.lanePath != [ ] || !cfg.agy.grantWorktreeGitDir)
       {
         text = builtins.toJSON (
           lib.optionalAttrs cfg.agy.remoteControl { remoteControl = true; }
           // lib.optionalAttrs (cfg.agy.lanePath != [ ]) { path = cfg.agy.lanePath; }
+          // lib.optionalAttrs (!cfg.agy.grantWorktreeGitDir) { grantWorktreeGitDir = false; }
         );
       };
 
@@ -245,6 +246,49 @@ in
       _agyPrevAsk="$_prev"
       ${agyFoldersRecord.load}
       _agyPrevFolders="$_prev"
+      # Prune lane-added write_file(<git-common-dir>) grants tracked in agy-lane-grants.json when
+      # their worktrees are gone or grantWorktreeGitDir is disabled. Nix-declared rules in $allow
+      # still win via merge($allow; $prevAllow + $staleLaneGrants).
+      _agyLaneGrants="$HOME/.local/state/flakelab/agy-lane-grants.json"
+      _agyStaleLaneGrants='[]'
+      _agyKeptLaneGrants='{}'
+      _agyLaneGrantsChanged=
+      if [ -f "$_agyLaneGrants" ] && jq -e 'type == "object"' "$_agyLaneGrants" >/dev/null 2>&1; then
+        ${
+          if cfg.agy.grantWorktreeGitDir then
+            ''
+              while IFS= read -r _rule; do
+                [ -n "$_rule" ] || continue
+                _gitDir="''${_rule#write_file(}"
+                _gitDir="''${_gitDir%)}"
+                _keptDirs='[]'
+                if [ -d "$_gitDir" ]; then
+                  while IFS= read -r _wt; do
+                    if [ -d "$_wt" ]; then
+                      _keptDirs="$(jq -nc --argjson list "$_keptDirs" --arg d "$_wt" '$list + [$d]')"
+                    else
+                      _agyLaneGrantsChanged=1
+                    fi
+                  done < <(jq -r --arg r "$_rule" '.[$r] // [] | if type == "array" then .[] | strings else empty end' "$_agyLaneGrants")
+                else
+                  _agyLaneGrantsChanged=1
+                fi
+                if [ "$_keptDirs" = '[]' ]; then
+                  _agyStaleLaneGrants="$(jq -nc --argjson list "$_agyStaleLaneGrants" --arg r "$_rule" '$list + [$r]')"
+                  _agyLaneGrantsChanged=1
+                else
+                  _agyKeptLaneGrants="$(jq -nc --argjson obj "$_agyKeptLaneGrants" --arg r "$_rule" --argjson dirs "$_keptDirs" '$obj + {($r): $dirs}')"
+                fi
+              done < <(jq -r 'keys[]' "$_agyLaneGrants")
+            ''
+          else
+            ''
+              _agyStaleLaneGrants="$(jq -c 'keys' "$_agyLaneGrants")"
+              _agyKeptLaneGrants='{}'
+              [ "$_agyStaleLaneGrants" = '[]' ] || _agyLaneGrantsChanged=1
+            ''
+        }
+      fi
       # `-s`, not `-f`, so a zero-byte file heals.
       _agyIn="$_agySettings"
       [ -s "$_agyIn" ] || _agyIn=${pkgs.writeText "empty-object.json" "{}"}
@@ -253,16 +297,23 @@ in
       if [ "$_agyLock" = locked ]; then
         ${flakelabWarn} "$_agyDir stayed locked by another writer for a minute; flakelab left $_agySettings as it is."
       elif ! jq -s --argjson allow ${lib.escapeShellArg (builtins.toJSON agyAllow)} --argjson prevAllow "$_agyPrevAllow" \
+           --argjson staleLaneGrants "$_agyStaleLaneGrants" \
            --argjson ask ${lib.escapeShellArg (builtins.toJSON agyAsk)} --argjson prevAsk "$_agyPrevAsk" \
            --argjson folders ${lib.escapeShellArg (builtins.toJSON agyFolders)} --argjson prevFolders "$_agyPrevFolders" '
            def list: if . == null then [] elif type == "array" then . else error("not a list") end;
            def merge($ours; $prev): (list - ($prev - $ours)) as $kept | $kept + ($ours - $kept);
            if length == 1 and (.[0] | type) == "object" then .[0] else error("not one object") end
-           | .permissions.allow |= merge($allow; $prevAllow)
+           | .permissions.allow |= merge($allow; ($prevAllow + $staleLaneGrants))
            | .permissions.ask |= merge($ask; $prevAsk)
            | if .permissions.ask == [] then del(.permissions.ask) else . end
            | .trustedWorkspaces |= merge($folders; $prevFolders)
            | if .trustedWorkspaces == [] then del(.trustedWorkspaces) else . end
+           | ${
+             if cfg.agy.allowNonWorkspaceAccess then
+               ".allowNonWorkspaceAccess = true"
+             else
+               "del(.allowNonWorkspaceAccess)"
+           }
            ${lib.optionalString cfg.agy.agentDefaults ''| if has("agentMode") and .agentMode != "auto" then .agentMode = "auto" else . end''}
          ' "$_agyIn" > "$_agyTmp" 2>/dev/null; then
         ${flakelabWarn} "$_agySettings could not be read as one JSON object whose permissions is an object and whose permissions.allow, permissions.ask and trustedWorkspaces are lists; flakelab left it as it is."
@@ -282,6 +333,16 @@ in
         ${agyAllowRecord.save}
         ${agyAskRecord.save}
         ${agyFoldersRecord.save}
+        if [ -n "$_agyLaneGrantsChanged" ] && [ -z "$DRY_RUN_CMD" ]; then
+          if [ "$_agyKeptLaneGrants" = '{}' ]; then
+            rm -f "$_agyLaneGrants"
+          else
+            _agyGrantsTmp="$(mktemp)"
+            printf '%s\n' "$_agyKeptLaneGrants" > "$_agyGrantsTmp"
+            install -m600 "$_agyGrantsTmp" "$_agyLaneGrants.new" && mv -f "$_agyLaneGrants.new" "$_agyLaneGrants"
+            rm -f "$_agyGrantsTmp" "$_agyLaneGrants.new"
+          fi
+        fi
       fi
       case "$_agyLock" in "" | locked) ;; *) exec {_agyLock}<&- ;; esac
       rm -f "$_agyTmp" || true

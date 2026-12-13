@@ -60,22 +60,98 @@ def absent(value, empty):
     return empty if value is None else value
 
 
+def grants_file(home=None):
+    return (home or session_map.home_dir()) / ".local/state/flakelab/agy-lane-grants.json"
+
+
+def rendered_allow_file(home=None):
+    return (home or session_map.home_dir()) / ".local/state/flakelab/activation-rendered/agy-permissions-allow.json"
+
+
+def grant_worktree_git_dir(home=None):
+    """flakelab.agy.grantWorktreeGitDir (default True)."""
+    return lane_options(home).get("grantWorktreeGitDir", True) is not False
+
+
+def load_grants(home=None):
+    """{write_file(<git-common-dir>): [worktree, ...]} tracked by lane starts."""
+    try:
+        value = json.loads(grants_file(home).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {
+        rule: [folder for folder in folders if isinstance(folder, str) and folder]
+        for rule, folders in value.items()
+        if isinstance(rule, str) and isinstance(folders, list)
+    }
+
+
+def save_grants(grants, home=None):
+    """Atomically save tracked lane grants at 0600, or delete the file when empty."""
+    path = grants_file(home)
+    if not grants:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".agy-lane-grants.", delete=False)
+    try:
+        with stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(grants, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(stream.name, path)
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
+
+
+def declared_allows(home=None):
+    """Rules currently declared in agy.permissions.allow, so lane pruning never removes them."""
+    try:
+        value = json.loads(rendered_allow_file(home).read_text())
+    except (OSError, ValueError):
+        return set()
+    return {item for item in value if isinstance(item, str)} if isinstance(value, list) else set()
+
+
+def prune_grants(grants, allow_new):
+    """Drop tracked grants whose worktrees are gone, or all of them when disabled."""
+    if not allow_new:
+        return {}, set(grants)
+    kept, removed = {}, set()
+    for rule, folders in grants.items():
+        live = [folder for folder in folders if Path(folder).is_dir() and git_store(folder) == rule]
+        if live:
+            kept[rule] = live
+        else:
+            removed.add(rule)
+    return kept, removed
+
+
 def trust(folder, home=None):
-    """List folder in agy's trustedWorkspaces and, for a linked worktree, its git store in
-    permissions.allow; False when both are there already.
+    """List folder in agy's trustedWorkspaces and, for a linked worktree when
+    grantWorktreeGitDir is enabled, track its git store in permissions.allow and prune
+    stale lane grants; False when settings.json needed no change.
 
     agy trusts each folder exactly, and an untrusted one opens a dialog nobody answers in a
     detached lane. Not `--settings`: its permissions replace the user's for the session.
     Every other key and entry stays; an unreadable file starts nothing.
     """
     path = cli_dir(home) / "settings.json"
-    grant = git_store(folder)
+    allow_git_grant = grant_worktree_git_dir(home)
+    grant = git_store(folder) if allow_git_grant else None
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         # The lock flakelab's activation (agySettings) takes too. agy takes none: a save of its own
         # between the read and the replace changes the file's identity, and the merge starts over.
         fcntl.flock(directory, fcntl.LOCK_EX)
+        grants = load_grants(home)
+        kept_grants, stale_rules = prune_grants(grants, allow_git_grant)
+        drop = stale_rules - declared_allows(home)
         for _ in range(5):
             seen = identity(path)
             try:
@@ -95,12 +171,23 @@ def trust(folder, home=None):
             if not isinstance(listed, list) or not isinstance(allowed, list):
                 raise Refusal(f"{path} has no trustedWorkspaces or permissions.allow list agy could read; "
                               "nothing was started")
-            if folder in listed and (not grant or grant in allowed):
+            new_allowed = [entry for entry in allowed if entry not in drop]
+            next_grants = {rule: list(folders) for rule, folders in kept_grants.items()}
+            if grant:
+                if grant not in new_allowed:
+                    new_allowed.append(grant)
+                    next_grants[grant] = [folder]
+                elif grant in next_grants and folder not in next_grants[grant]:
+                    next_grants[grant].append(folder)
+            settings_changed = folder not in listed or new_allowed != allowed
+            if not settings_changed:
+                if next_grants != grants:
+                    save_grants(next_grants, home)
                 return False
             if folder not in listed:
                 value["trustedWorkspaces"] = [*listed, folder]
-            if grant and grant not in allowed:
-                value["permissions"] = {**permissions, "allow": [*allowed, grant]}
+            if new_allowed != allowed:
+                value["permissions"] = {**permissions, "allow": new_allowed}
             stream = tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".settings.json.", delete=False)
             try:
                 with stream:
@@ -113,6 +200,8 @@ def trust(folder, home=None):
                     continue
                 os.replace(stream.name, path)
                 os.fsync(directory)
+                if next_grants != grants:
+                    save_grants(next_grants, home)
                 return True
             finally:
                 Path(stream.name).unlink(missing_ok=True)

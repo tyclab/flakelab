@@ -171,6 +171,53 @@ class Trust(Base):
         self.assertTrue(agy_lane.trust(str(main)))
         self.assertTrue(agy_lane.trust(str(self.base)))
         self.assertEqual(self.settings()["permissions"]["allow"], ["read_file(/nix)", rule])
+        self.assertEqual(agy_lane.load_grants(), {rule: [str(linked), str(linked / "sub")]})
+
+        # Deleting the linked worktree prunes its tracked grant on the next trust call, while keeping
+        # any user-added or Nix-declared allow rules untouched.
+        shutil.rmtree(linked)
+        self.assertTrue(agy_lane.trust(str(self.base / "other")))
+        self.assertEqual(self.settings()["permissions"]["allow"], ["read_file(/nix)"])
+        self.assertEqual(agy_lane.load_grants(), {})
+        self.assertFalse(agy_lane.grants_file().exists())
+
+    def test_grant_worktree_git_dir_false_skips_new_grants_and_prunes_tracked_ones(self):
+        main, linked = self.base / "main2", self.base / "linked2"
+        main.mkdir()
+        self.git("init", "-q", cwd=main)
+        self.git("commit", "-q", "--allow-empty", "-m", "first", cwd=main)
+        self.git("worktree", "add", "-q", str(linked), cwd=main)
+        rule = f"write_file({(main / '.git').resolve()})"
+        (self.cli / "settings.json").write_text(json.dumps({"permissions": {"allow": ["read_file(/nix)"]}}))
+
+        # First with default (enabled): grant is added and tracked.
+        self.assertTrue(agy_lane.trust(str(linked)))
+        self.assertIn(rule, self.settings()["permissions"]["allow"])
+        self.assertEqual(agy_lane.load_grants(), {rule: [str(linked)]})
+
+        # Now disable grantWorktreeGitDir in agy-lane.json: tracked grant is retracted and not re-added.
+        cfg = self.home / ".config/flakelab/agy-lane.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"grantWorktreeGitDir": False}))
+        self.assertTrue(agy_lane.trust(str(linked)))
+        self.assertEqual(self.settings()["permissions"]["allow"], ["read_file(/nix)"])
+        self.assertEqual(agy_lane.load_grants(), {})
+        self.assertFalse(agy_lane.trust(str(linked)))
+
+    def test_pruning_never_removes_preexisting_or_nix_declared_git_dir_grant(self):
+        main, linked = self.base / "main3", self.base / "linked3"
+        main.mkdir()
+        self.git("init", "-q", cwd=main)
+        self.git("commit", "-q", "--allow-empty", "-m", "first", cwd=main)
+        self.git("worktree", "add", "-q", str(linked), cwd=main)
+        rule = f"write_file({(main / '.git').resolve()})"
+        # Pre-existing user rule in settings.json: trust() does not claim ownership of it.
+        (self.cli / "settings.json").write_text(json.dumps({"permissions": {"allow": ["read_file(/nix)", rule]}}))
+        self.assertTrue(agy_lane.trust(str(linked)))
+        self.assertEqual(agy_lane.load_grants(), {})
+        shutil.rmtree(linked)
+        self.assertTrue(agy_lane.trust(str(self.base / "other2")))
+        self.assertEqual(self.settings()["permissions"]["allow"], ["read_file(/nix)", rule])
 
 
 class Identity(Base):

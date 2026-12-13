@@ -1003,6 +1003,12 @@ in
       bare = withAgy { enable = true; };
       asking = later.extendModules { modules = [ { flakelab.questions.enable = true; } ]; };
       auto = later.extendModules { modules = [ { flakelab.agy.agentDefaults = true; } ]; };
+      nonWorkspace = later.extendModules {
+        modules = [ { flakelab.agy.allowNonWorkspaceAccess = true; } ];
+      };
+      noGitGrant = later.extendModules {
+        modules = [ { flakelab.agy.grantWorktreeGitDir = false; } ];
+      };
       offAuto = withAgy {
         enable = false;
         agentDefaults = true;
@@ -1017,6 +1023,8 @@ in
       entryLater = entry "agy-settings-later-activation" later;
       entryAsking = entry "agy-settings-asking-activation" asking;
       entryAuto = entry "agy-settings-auto-activation" auto;
+      entryNonWorkspace = entry "agy-settings-non-workspace-activation" nonWorkspace;
+      entryNoGitGrant = entry "agy-settings-no-git-grant-activation" noGitGrant;
       entryOffAuto = entry "agy-settings-off-auto-activation" offAuto;
     in
     pkgs.runCommandLocal "flakelab-check-agy-settings"
@@ -1152,6 +1160,41 @@ in
         fresh off-auto
         bash -euo pipefail ${entryOffAuto}
         test ! -e "$HOME/.gemini"
+
+        echo "agy.allowNonWorkspaceAccess converges out-of-band drift to false (absent) by default and sets true when enabled"
+        fresh non-workspace
+        mkdir -p "$dir"
+        echo '{"allowNonWorkspaceAccess":true,"colorScheme":"tokyo night"}' > "$settings"
+        bash -euo pipefail ${entryLater}
+        jq -e '(has("allowNonWorkspaceAccess") | not) and .colorScheme == "tokyo night"' "$settings" > /dev/null
+        inode="$(stat -c %i "$settings")"
+        bash -euo pipefail ${entryLater}
+        test "$(stat -c %i "$settings")" = "$inode"
+        bash -euo pipefail ${entryNonWorkspace}
+        jq -e '.allowNonWorkspaceAccess == true' "$settings" > /dev/null
+        bash -euo pipefail ${entryLater}
+        jq -e 'has("allowNonWorkspaceAccess") | not' "$settings" > /dev/null
+
+        echo "agySettings prunes dead tracked lane grants and retracts all tracked grants when grantWorktreeGitDir is false"
+        fresh lane-grants
+        mkdir -p "$dir" "$HOME/.local/state/flakelab" "$TMPDIR/live-git" "$TMPDIR/live-wt"
+        liveRule="write_file($TMPDIR/live-git)"
+        deadRule="write_file($TMPDIR/dead-git)"
+        jq -nc --arg live "$liveRule" --arg dead "$deadRule" \
+          '{permissions:{allow:["command(ls)",$live,$dead]}}' > "$settings"
+        jq -nc --arg live "$liveRule" --arg dead "$deadRule" --arg lwt "$TMPDIR/live-wt" --arg dwt "$TMPDIR/dead-wt" \
+          '{($live):[$lwt],($dead):[$dwt]}' > "$HOME/.local/state/flakelab/agy-lane-grants.json"
+        bash -euo pipefail ${entryLater}
+        jq -e --arg live "$liveRule" --arg dead "$deadRule" \
+          '(.permissions.allow | index($live) != null) and (.permissions.allow | index($dead) == null) and (.permissions.allow | index("command(ls)") != null)' \
+          "$settings" > /dev/null
+        jq -e --arg live "$liveRule" --arg dead "$deadRule" \
+          'has($live) and (has($dead) | not)' "$HOME/.local/state/flakelab/agy-lane-grants.json" > /dev/null
+        bash -euo pipefail ${entryNoGitGrant}
+        jq -e --arg live "$liveRule" \
+          '(.permissions.allow | index($live) == null) and (.permissions.allow | index("command(ls)") != null)' \
+          "$settings" > /dev/null
+        test ! -e "$HOME/.local/state/flakelab/agy-lane-grants.json"
 
         echo "null counts as none"
         fresh null

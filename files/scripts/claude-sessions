@@ -1278,7 +1278,17 @@ start_agy_lane() {
     print -ru2 -- "Error: window ${wid} started agy, but tmux could not mark it"; return 1
   fi
   mark_caller "$wid"
-  if [[ -n "$LANE_PROMPT$LANE_PROMPT_FILE" ]]; then
+  local has_prompt=false has_remote=false expect_session=false
+  if [[ -n "$LANE_PROMPT$LANE_PROMPT_FILE" ]] || (( ${START_ARGS[(I)(-i|--prompt-interactive)(|=*)]} )); then
+    has_prompt=true
+  fi
+  if (( ${START_ARGS[(Ie)--remote-control]} )) || { ! $has_prompt && agy_lane remote-control; }; then
+    has_remote=true
+  fi
+  if $has_prompt || $has_remote; then
+    expect_session=true
+  fi
+  if $expect_session; then
     pid="$(tmux display-message -p -t "$wid" '#{pane_pid}' 2>/dev/null)"
     [[ "$pid" == <-> ]] && named="$(agy_lane wait "$pid" "${WAIT_SECONDS:-30}")"
     sid="$(print -r -- "$named" | jq -r '.session // empty' 2>/dev/null)"
@@ -1290,12 +1300,12 @@ start_agy_lane() {
   if [[ -n "$sid" ]]; then
     tmux set-option -w -t "$wid" @flakelab_session "agy:${sid}" >/dev/null 2>&1 ||
       print -ru2 -- "note: window ${wid} runs agy conversation ${sid}, but tmux could not record it"
-  elif [[ -n "$LANE_PROMPT$LANE_PROMPT_FILE" ]]; then
+  elif $expect_session; then
     print -ru2 -- "note: agy named no conversation within ${WAIT_SECONDS:-30} s; its window ${name} (${wid}) runs on"
   fi
   # agy-workaround, see lib/agy_lane.py REMOTE_FLAG: agy takes no first prompt beside --remote-control, and
   # tmux has no send into an agy lane, so a first prompt wins, also one among the words after --.
-  if [[ -n "$LANE_PROMPT$LANE_PROMPT_FILE" ]] || (( ${START_ARGS[(I)(-i|--prompt-interactive)(|=*)]} )); then
+  if $has_prompt; then
     ! agy_lane remote-control ||
       print -ru2 -- "note: window ${name} (${wid}) started with a first prompt, so without Remote Control; type /remote-control in it"
   fi
