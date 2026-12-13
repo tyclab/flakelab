@@ -29,6 +29,22 @@ def cli_dir(home=None):
     return (home or session_map.home_dir()) / ".gemini/antigravity-cli"
 
 
+_TRANSIENT = object()
+
+
+def _probe_git_store(folder):
+    """Return write_file(<git common dir>), None if not a linked worktree, or _TRANSIENT on probe error/timeout."""
+    try:
+        found = subprocess.run(["git", "-C", folder, "rev-parse", "--path-format=absolute", "--git-dir",
+                                "--git-common-dir"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return _TRANSIENT
+    lines = found.stdout.splitlines()
+    if found.returncode != 0 or len(lines) != 2 or lines[0] == lines[1]:
+        return None
+    return f"write_file({lines[1]})"
+
+
 def git_store(folder):
     """write_file(<git common dir>) for a linked git worktree, else None.
 
@@ -36,15 +52,8 @@ def git_store(folder):
     sandbox does not mount: every sandboxed git command fails until a rule names it. write_file
     mounts it read-write; under read_file a commit fails on index.lock with a read-only file system.
     """
-    try:
-        found = subprocess.run(["git", "-C", folder, "rev-parse", "--path-format=absolute", "--git-dir",
-                                "--git-common-dir"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    lines = found.stdout.splitlines()
-    if found.returncode != 0 or len(lines) != 2 or lines[0] == lines[1]:
-        return None
-    return f"write_file({lines[1]})"
+    result = _probe_git_store(folder)
+    return None if result is _TRANSIENT else result
 
 
 def identity(path):
@@ -118,17 +127,43 @@ def declared_allows(home=None):
 
 
 def prune_grants(grants, allow_new):
-    """Drop tracked grants whose worktrees are gone, or all of them when disabled."""
+    """Drop tracked grants whose worktrees are gone, or all of them when disabled.
+
+    A transient git probe failure (timeout or OSError) keeps the grant rather than dropping a live lane.
+    """
     if not allow_new:
         return {}, set(grants)
     kept, removed = {}, set()
     for rule, folders in grants.items():
-        live = [folder for folder in folders if Path(folder).is_dir() and git_store(folder) == rule]
+        live = []
+        for folder in folders:
+            if not Path(folder).is_dir():
+                continue
+            probed = _probe_git_store(folder)
+            if probed is _TRANSIENT or probed == rule:
+                live.append(folder)
         if live:
             kept[rule] = live
         else:
             removed.add(rule)
     return kept, removed
+
+
+_GIT_DIR_RULE = re.compile(r"^write_file\((/.+/\.git)\)$")
+
+
+def stale_untracked_git_rules(allowed, allow_new, declared, kept_grants):
+    """Legacy untracked write_file(.../.git) rules whose target is gone (or all non-declared ones when disabled)."""
+    stale = set()
+    for entry in allowed:
+        if entry in declared or entry in kept_grants:
+            continue
+        match = _GIT_DIR_RULE.match(entry)
+        if not match:
+            continue
+        if not allow_new or not Path(match.group(1)).exists():
+            stale.add(entry)
+    return stale
 
 
 def trust(folder, home=None):
@@ -150,8 +185,9 @@ def trust(folder, home=None):
         # between the read and the replace changes the file's identity, and the merge starts over.
         fcntl.flock(directory, fcntl.LOCK_EX)
         grants = load_grants(home)
+        declared = declared_allows(home)
         kept_grants, stale_rules = prune_grants(grants, allow_git_grant)
-        drop = stale_rules - declared_allows(home)
+        drop = stale_rules - declared
         for _ in range(5):
             seen = identity(path)
             try:
@@ -171,7 +207,8 @@ def trust(folder, home=None):
             if not isinstance(listed, list) or not isinstance(allowed, list):
                 raise Refusal(f"{path} has no trustedWorkspaces or permissions.allow list agy could read; "
                               "nothing was started")
-            new_allowed = [entry for entry in allowed if entry not in drop]
+            drop_now = drop | stale_untracked_git_rules(allowed, allow_git_grant, declared, kept_grants)
+            new_allowed = [entry for entry in allowed if entry not in drop_now]
             next_grants = {rule: list(folders) for rule, folders in kept_grants.items()}
             if grant:
                 if grant not in new_allowed:
