@@ -1682,10 +1682,18 @@ check "the start says the lane has no Remote Control" "${ERR}" \
 run_agy --start agy "${WORK}" --detach -- --add-dir /x -i "go on"
 contains "a first prompt among the words after -- gets the note too" "${ERR}" \
   "(@20) started with a first prompt, so without Remote Control; type /remote-control in it"
-: > "${AGY_CREATED}"
+: > "${AGY_CREATED}"; : > "${AGY_MARKS}"
 run_agy --start agy "${WORK}" --name agy-lane --detach
 check "without a first prompt the start has no note: the lane helper adds the flag" "${ERR}" ""
+check "promptless remote-control start waits for and records the conversation id" \
+  "$(grep '@flakelab_session' "${AGY_MARKS}" | cut -d"$US" -f3 | paste -sd' ')" "agy: agy:${SID_G}"
+check "promptless remote-control stdout includes the conversation id" "${OUT}" "{\"window\":\"@20\",\"session\":\"${SID_G}\"}"
 rm -f "${HOME}/.config/flakelab/agy-lane.json"
+: > "${AGY_CREATED}"; : > "${AGY_MARKS}"
+run_agy --start agy "${WORK}" --name agy-lane --detach
+check "promptless start without remote-control returns null session" "${OUT}" "{\"window\":\"@20\",\"session\":null}"
+check "promptless start without remote-control keeps bare agy: mark" \
+  "$(grep '@flakelab_session' "${AGY_MARKS}" | cut -d"$US" -f3 | paste -sd' ')" "agy:"
 : > "${AGY_CREATED}"; : > "${AGY_TMUX_LOG}"
 print -r -- '{"trustedWorkspaces":' > "${AGYCLI}/settings.json"
 run_agy --start agy "${WORK}" --detach

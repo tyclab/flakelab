@@ -515,6 +515,18 @@ in
       description = "With agy.enable, set agentMode = \"auto\" in agy's settings.json at every activation when it holds another mode, as claudeAgentDefaults sets Claude Code's defaultMode = \"auto\": agy approves workspace edits, reads outside the workspace (1.5.14 and later), runs commands in its terminal sandbox and evaluates the ones that must run outside it, asking only for risky ones. An unset agentMode is left unset: agy 1.5.7 and later start in auto mode without it, and remove an explicit \"auto\" from the file at their start (measured with 1.5.28), so setting it would rewrite the file at every activation. agy offers auto mode only where unprivileged user namespaces work and not to business or enterprise accounts, and starts in default mode otherwise; a toolPermission of strict or always-proceed overrides it. Off, agentMode is left as it is.";
     };
 
+    agy.allowNonWorkspaceAccess = mkOption {
+      type = types.bool;
+      default = false;
+      description = "With agy.enable, converge allowNonWorkspaceAccess in agy's ~/.gemini/antigravity-cli/settings.json at every activation so all machines share a declared value. False (the default) removes any out-of-band allowNonWorkspaceAccess key (agy defaults to false, keeping file writes scoped to the workspace while auto mode still reads outside it); true writes allowNonWorkspaceAccess = true.";
+    };
+
+    agy.grantWorktreeGitDir = mkOption {
+      type = types.bool;
+      default = true;
+      description = "When `flakelab sessions --start agy` starts a lane in a linked git worktree, add `write_file(<git-common-dir>)` to permissions.allow in ~/.gemini/antigravity-cli/settings.json so sandboxed git can commit, tracking the grant in ~/.local/state/flakelab/agy-lane-grants.json and pruning it once its worktrees are gone. Set to false when commands run outside agy's terminal sandbox so no global `.git` write grant is added and activation retracts previously tracked lane grants.";
+    };
+
     agy.permissions.allow = mkOption {
       type = types.listOf types.str;
       default = [ ];
