@@ -37,15 +37,18 @@ class ConfigMergeTests(unittest.TestCase):
 
     def test_program_runs_preserve_presentation_and_other_programs(self):
         original = {"shells": ["custom"], "programs": {"claude": {"name": "Mine", "run": ["old"], "color": "red"}, "other": {"run": ["custom"]}}}
+        original["programs"]["agy"] = {"run": ["agy"]}
         self.path.write_text(json.dumps(original))
-        self.merge("programs", {"claude": ["flakelab", "sessions", "--here", "claude"], "codex": ["flakelab", "sessions", "--here", "codex"]})
+        runs = {tool: ["flakelab", "sessions", "--here", tool] for tool in ("claude", "codex", "agy")}
+        self.merge("programs", runs, ["claude", "codex", "agy"])
         result = json.loads(self.path.read_text())
         self.assertEqual(result["shells"], original["shells"])
         self.assertEqual(result["programs"]["other"], original["programs"]["other"])
         self.assertEqual(result["programs"]["claude"]["name"], "Mine")
         self.assertEqual(result["programs"]["claude"]["color"], "red")
-        self.assertEqual(result["programs"]["claude"]["run"][-1], "claude")
-        self.merge("programs", {}, ["claude", "codex"])
+        for tool, command in runs.items():
+            self.assertEqual(result["programs"][tool]["run"], command)
+        self.merge("programs", {}, list(runs))
         result = json.loads(self.path.read_text())
         self.assertEqual(result, {"shells": ["custom"], "programs": {"claude": {"name": "Mine", "color": "red"}, "other": {"run": ["custom"]}}})
 
