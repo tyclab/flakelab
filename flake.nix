@@ -21,6 +21,12 @@
       url = "github:Mic92/sops-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # OpenSpec CLI and its generated global workflow skills, pinned to a release tag.
+    # Keeps upstream's own nixpkgs lock so its pnpmDeps FOD hash cannot drift on our
+    # nightly nixpkgs-unstable lock bumps.
+    openspec = {
+      url = "github:Fission-AI/OpenSpec/v2.4.1";
+    };
   };
 
   outputs =
@@ -31,6 +37,7 @@
       nixos-wsl,
       home-manager,
       sops-nix,
+      openspec,
       ...
     }:
     let
@@ -340,6 +347,34 @@
         inherit herdrWindows;
       };
 
+      openspecPkg = openspec.packages.${system}.openspec;
+      # Copy only the generated skills tree from the same pinned release and verify every
+      # expected workflow skill exists at build time so an upstream rename fails in CI.
+      openspecSkills = pkgs.runCommandLocal "openspec-skills-${openspecPkg.version}" { } ''
+        mkdir -p "$out"
+        for skill in \
+          openspec \
+          openspec-explore \
+          openspec-propose \
+          openspec-apply-change \
+          openspec-update-change \
+          openspec-sync-specs \
+          openspec-archive-change \
+          openspec-new-change \
+          openspec-continue-change \
+          openspec-ff-change \
+          openspec-verify-change \
+          openspec-bulk-archive-change \
+          openspec-onboard; do
+          test -s "${openspec}/skills/$skill/SKILL.md"
+          cp -r "${openspec}/skills/$skill" "$out/$skill"
+        done
+      '';
+      openspecOverlay = _final: _prev: {
+        openspec = openspecPkg;
+        openspec-skills = openspecSkills;
+      };
+
       # Resolves profiles before the modules see the value, so the merged effective
       # values are what reaches them.
       resolveUserData = import ./profiles/merge.nix { inherit (nixpkgs) lib; };
@@ -473,6 +508,7 @@
                         rsyncOverlay
                         tycswapOverlay
                         herdrCoreOverlay
+                        openspecOverlay
                       ];
                     }
                     {
@@ -534,6 +570,8 @@
           herdrCore
           herdrApp
           herdrWindows
+          openspecPkg
+          openspecSkills
           resolveUserData
           mkSystem
           ;
@@ -577,6 +615,9 @@
 
         # `nix run .#herdr-app`: the desktop app `installHerdrApp` puts on PATH.
         herdr-app = herdrApp;
+
+        # `nix run .#openspec -- --version`: the CLI `openspec.enable` puts on PATH.
+        openspec = openspecPkg;
       };
 
       # The fork-and-edit path; the overlay template below is the recommended one.

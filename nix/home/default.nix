@@ -176,6 +176,7 @@ in
     ./lane-cleanup.nix
     ./tycswap.nix
     ./web.nix
+    ./openspec.nix
     ./tooling.nix
     ./health.nix
   ];

@@ -306,7 +306,10 @@ let
         WHATSAPP_MCP_DIR = whatsappMcpDir;
         WHATSAPP_BRIDGE_HOST = cfg.sessionVariables.WHATSAPP_BRIDGE_HOST;
         WHATSAPP_MCP_TOOLSETS = "core,send,media";
-      };
+      }
+  // lib.optionalAttrs cfg.openspec.enable {
+    OPENSPEC_TELEMETRY = "0";
+  };
   claudeEnvRecord = renderedRecord "claude-settings-env" "~/.claude/settings.json env" (
     builtins.attrNames claudeEnv
   );

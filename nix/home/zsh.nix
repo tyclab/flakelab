@@ -89,6 +89,9 @@ in
       export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
       export PLAYWRIGHT_VERSION="${pkgs.playwright-driver.version}"
       export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+      ${lib.optionalString cfg.openspec.enable ''
+        export OPENSPEC_TELEMETRY=0
+      ''}
 
       # Secrets from exactly one source, chosen at build time by `sopsSecretsFile`; no runtime
       # fallback, so an enrolled box with no render starts with none, not a stale file.
