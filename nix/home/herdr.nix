@@ -79,23 +79,22 @@ let
       ${sessionPython}/bin/python3 ${../../files/scripts}/lib/herdr_sessions.py --reconcile
   '';
   coreSettings = lib.optionalAttrs native { shell = [ "${recovery}" ]; };
-  # The overlay's own agents first, so flakelab's Claude and Codex starts win a same name.
+  # Native sessions take precedence over a same-named overlay command.
+  nativeAgents = [
+    "claude"
+    "codex"
+  ]
+  ++ lib.optional cfg.agy.enable "agy";
   programRuns = lib.optionalAttrs app (
     cfg.herdrPrograms
-    // lib.optionalAttrs native {
-      claude = [
+    // lib.optionalAttrs native (
+      lib.genAttrs nativeAgents (agent: [
         "flakelab"
         "sessions"
         "--here"
-        "claude"
-      ];
-      codex = [
-        "flakelab"
-        "sessions"
-        "--here"
-        "codex"
-      ];
-    }
+        agent
+      ])
+    )
   );
   coreRecord = renderedRecord "herdr-core" "herdr-core/config.toml" (builtins.attrNames coreSettings);
   programsRecord = renderedRecord "herdr-programs" "herdr-app/programs.json run fields" (

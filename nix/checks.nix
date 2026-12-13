@@ -1553,10 +1553,17 @@ in
         ) cfg.home-manager.users.${cfg.flakelab.username}.home.packages;
       herdrAppOn =
         (self.nixosConfigurations.default.extendModules {
-          modules = [ { flakelab.installHerdrApp = true; } ];
+          modules = [
+            {
+              flakelab = {
+                installHerdrApp = true;
+                sessionsBackend = "herdr";
+                herdrPrograms.agy = [ "custom-agy" ];
+              };
+            }
+          ];
         }).config;
-      # The Windows app alone (no WSLg app) still gets flakelab's Claude and Codex starts,
-      # beside an agent the overlay names; a same-named entry of the overlay loses.
+      # On the Windows app alone, the native starts still override bare overlay commands.
       herdrWindowsOn =
         (self.nixosConfigurations.default.extendModules {
           modules = [
@@ -1565,12 +1572,14 @@ in
                 sessionsBackend = "herdr";
                 installHerdrCore = true;
                 installHerdrWindowsApp = true;
+                agy.enable = true;
                 herdrPrograms = {
                   other-agent = [
                     "other-agent"
                     "--flag"
                   ];
                   codex = [ "mine" ];
+                  agy = [ "agy" ];
                 };
               };
             }
@@ -1583,6 +1592,7 @@ in
             {
               flakelab = {
                 installHerdrApp = true;
+                agy.enable = true;
                 herdrPrograms.other-agent = [ "other-agent" ];
               };
             }
@@ -1704,6 +1714,10 @@ in
     assert nixpkgs.lib.hasPrefix "${pkgs.coreutils}/bin/rm -f /usr/share/applications/herdr-app.desktop"
       wsl.system.activationScripts.flakelab-herdr-launcher.text;
     assert !(vm.system.activationScripts ? flakelab-herdr-launcher);
+    assert nixpkgs.lib.hasInfix ''"agy":["custom-agy"]''
+      herdrAppOn.home-manager.users.${herdrAppOn.flakelab.username}.home.activation.herdrSettings.data;
+    assert nixpkgs.lib.hasInfix ''"agy":["flakelab","sessions","--here","agy"]''
+      herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
     assert nixpkgs.lib.hasInfix ''"--here","claude"''
       herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
     assert nixpkgs.lib.hasInfix ''"other-agent":["other-agent","--flag"]''
