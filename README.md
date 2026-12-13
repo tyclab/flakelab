@@ -108,7 +108,10 @@ Close the Windows window before updating or removing its executable. To remove t
 copy, turn `installHerdrWindowsApp` off and run `flakelab update`; user files,
 edited copies and layout choices stay. `flakelab.herdrPrograms` adds further
 agents to the start menu of both frontends, for example
-`herdrPrograms.aider = [ "aider" ];`.
+`herdrPrograms.aider = [ "aider" ];`. With `sessionsBackend = "herdr"`, both
+frontends start Claude, Codex and, when `agy.enable` is set, agy through
+`flakelab sessions --here`. Those commands take precedence over entries in
+`herdrPrograms` with the same names.
 
 There is no `pip`: install Python tooling with `uv`. The system `python3` is
 there for scripts and carries PyYAML only.

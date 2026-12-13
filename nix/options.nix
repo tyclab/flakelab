@@ -242,7 +242,7 @@ in
     installHerdrApp = mkOption {
       type = types.bool;
       default = false;
-      description = "Install the Herdr desktop app (`herdr-app`, https://herdr.dev) and herdr-core. Pinned to a release in flake.nix as upstream's prebuilt binary, patched to the libraries it needs. It needs a display: on wsl it shows through WSLg, and the Windows Start menu lists it as Herdr under the distro's name after the next WSL start. With sessionsBackend = herdr, Claude and Codex menu starts use flakelab's session lifecycle while other mutable app settings remain user-owned.";
+      description = "Install the Herdr desktop app (`herdr-app`, https://herdr.dev) and herdr-core. Pinned to a release in flake.nix as upstream's prebuilt binary, patched to the libraries it needs. It needs a display: on wsl it shows through WSLg, and the Windows Start menu lists it as Herdr under the distro's name after the next WSL start. With sessionsBackend = herdr, the menu starts Claude, Codex and agy (when agy.enable is set) through flakelab's session lifecycle. Other mutable app settings remain user-owned.";
     };
 
     installHerdrWindowsApp = mkOption {
@@ -257,7 +257,7 @@ in
       example = {
         aider = [ "aider" ];
       };
-      description = "Further agents for the Herdr app's start menu: a program name and the command that starts it, written as that program's `run` field in the app's programs.json and mirrored to the Windows app by installHerdrWindowsApp. Takes effect with installHerdrApp or installHerdrWindowsApp. Under sessionsBackend = herdr flakelab's own `claude` and `codex` entries win over a same name here. A name removed here loses the field again; every other field of programs.json stays the user's.";
+      description = "Further agents for the Herdr app's start menu: a program name and the command that starts it, written as that program's `run` field in the app's programs.json and mirrored to the Windows app by installHerdrWindowsApp. Takes effect with installHerdrApp or installHerdrWindowsApp. With sessionsBackend = herdr, flakelab's entries for `claude`, `codex` and `agy` (when agy.enable is set) take precedence. A program leaving both lists loses its run field. Other fields stay the user's.";
     };
 
     # The tiering is the whole point, and it is easy to get backwards:
