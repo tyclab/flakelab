@@ -219,6 +219,33 @@ class Trust(Base):
         self.assertTrue(agy_lane.trust(str(self.base / "other2")))
         self.assertEqual(self.settings()["permissions"]["allow"], ["read_file(/nix)", rule])
 
+    def test_prune_grants_keeps_live_grant_on_git_timeout_and_drops_dead_legacy_git_rules(self):
+        main, linked = self.base / "main4", self.base / "linked4"
+        main.mkdir()
+        self.git("init", "-q", cwd=main)
+        self.git("commit", "-q", "--allow-empty", "-m", "first", cwd=main)
+        self.git("worktree", "add", "-q", str(linked), cwd=main)
+        live_rule = f"write_file({(main / '.git').resolve()})"
+        dead_legacy = f"write_file({self.base / 'gone/.git'})"
+        (self.cli / "settings.json").write_text(json.dumps({"permissions": {"allow": ["read_file(/nix)", dead_legacy]}}))
+        self.assertTrue(agy_lane.trust(str(linked)))
+        self.assertEqual(self.settings()["permissions"]["allow"], ["read_file(/nix)", live_rule])
+
+        # A transient git rev-parse timeout must never drop a live lane's tracked grant.
+        with unittest.mock.patch.object(agy_lane.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 10)):
+            kept, removed = agy_lane.prune_grants({live_rule: [str(linked)]}, allow_new=True)
+        self.assertEqual(kept, {live_rule: [str(linked)]})
+        self.assertEqual(removed, set())
+
+        # When grantWorktreeGitDir is disabled, non-declared legacy write_file(.../.git) rules are also pruned.
+        (self.cli / "settings.json").write_text(json.dumps({"permissions": {"allow": ["read_file(/nix)", live_rule]}}))
+        cfg = self.home / ".config/flakelab/agy-lane.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"grantWorktreeGitDir": False}))
+        agy_lane.save_grants({})
+        self.assertTrue(agy_lane.trust(str(self.base / "other3")))
+        self.assertEqual(self.settings()["permissions"]["allow"], ["read_file(/nix)"])
+
 
 class Identity(Base):
     def test_the_presence_lock_names_the_conversation_and_a_crash_log_never_does(self):
