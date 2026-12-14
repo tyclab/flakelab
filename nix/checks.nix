@@ -3359,78 +3359,114 @@ in
     assert
       !(nixpkgs.lib.hasInfix "OPENSPEC_TELEMETRY" (hmOf offSys).home.activation.claudeSettings.data);
     assert nixpkgs.lib.hasInfix "OPENSPEC_TELEMETRY" (hmOf coreSys).home.activation.claudeSettings.data;
-    pkgs.runCommandLocal "flakelab-check-openspec-skills" { nativeBuildInputs = [ pkgs.bash ]; } ''
-      set -eu
-      export HOME="$TMPDIR/home" DRY_RUN_CMD=""
-      mkdir -p "$HOME"
+    pkgs.runCommandLocal "flakelab-check-openspec-skills"
+      {
+        nativeBuildInputs = [
+          pkgs.bash
+          pkgs.jq
+        ];
+      }
+      ''
+        set -eu
+        export HOME="$TMPDIR/home" DRY_RUN_CMD=""
+        mkdir -p "$HOME"
 
-      # Off by default: touches nothing and creates neither skill root.
-      bash ${offScript}
-      test ! -e "$HOME/.claude/skills"
-      test ! -e "$HOME/.agents/skills"
-      test ! -s "${warnFile}"
+        # Off by default: touches nothing and creates neither skill root.
+        bash ${offScript}
+        test ! -e "$HOME/.claude/skills"
+        test ! -e "$HOME/.agents/skills"
+        test ! -s "${warnFile}"
 
-      # Dry run writes nothing.
-      DRY_RUN_CMD=echo bash ${coreScript}
-      test ! -e "$HOME/.claude/skills"
-      test ! -e "$HOME/.agents/skills"
+        # Dry run writes nothing.
+        DRY_RUN_CMD=echo bash ${coreScript}
+        test ! -e "$HOME/.claude/skills"
+        test ! -e "$HOME/.agents/skills"
+        test ! -e "$HOME/.local/state/flakelab/activation-rendered"
 
-      # Core profile installs 7 skills (including references/) as regular files with no symlinks.
-      mkdir -p "$HOME/.agents/skills/user-custom"
-      printf 'keep me\n' > "$HOME/.agents/skills/user-custom/SKILL.md"
-      bash ${coreScript}
-      test ! -s "${warnFile}"
-      for root in "$HOME/.claude/skills" "$HOME/.agents/skills"; do
-        for skill in openspec openspec-explore openspec-propose openspec-apply-change openspec-update-change openspec-sync-specs openspec-archive-change; do
-          test -f "$root/$skill/SKILL.md"
-          test ! -L "$root/$skill/SKILL.md"
-          test -f "$root/$skill/.flakelab-managed"
-          test -w "$root/$skill/SKILL.md"
+        # Core profile installs 7 skills (including references/) as regular files with no symlinks.
+        mkdir -p "$HOME/.agents/skills/user-custom"
+        printf 'keep me\n' > "$HOME/.agents/skills/user-custom/SKILL.md"
+        bash ${coreScript}
+        test ! -s "${warnFile}"
+        for root in "$HOME/.claude/skills" "$HOME/.agents/skills"; do
+          for skill in openspec openspec-explore openspec-propose openspec-apply-change openspec-update-change openspec-sync-specs openspec-archive-change; do
+            test -f "$root/$skill/SKILL.md"
+            test ! -L "$root/$skill/SKILL.md"
+            test -f "$root/$skill/.flakelab-managed"
+            test -w "$root/$skill/SKILL.md"
+          done
+          test -f "$root/openspec/references/answers.md"
+          test ! -e "$root/openspec-verify-change"
+          test -z "$(find "$root" -type l -print -quit)"
         done
-        test -f "$root/openspec/references/answers.md"
-        test ! -e "$root/openspec-verify-change"
-        test -z "$(find "$root" -type l -print -quit)"
-      done
-      test -f "$HOME/.agents/skills/user-custom/SKILL.md"
+        test -f "$HOME/.agents/skills/user-custom/SKILL.md"
 
-      # Switching to `all` adds the 6 expanded skills; returning to `core` prunes only them.
-      bash ${allScript}
-      test ! -s "${warnFile}"
-      for skill in openspec-new-change openspec-continue-change openspec-ff-change openspec-verify-change openspec-bulk-archive-change openspec-onboard; do
-        test -f "$HOME/.claude/skills/$skill/SKILL.md"
-        test -f "$HOME/.agents/skills/$skill/SKILL.md"
-      done
-      bash ${coreScript}
-      test ! -s "${warnFile}"
-      test ! -e "$HOME/.claude/skills/openspec-verify-change"
-      test ! -e "$HOME/.agents/skills/openspec-verify-change"
-      test -f "$HOME/.agents/skills/openspec-explore/SKILL.md"
+        # Switching to `all` adds the 6 expanded skills; returning to `core` prunes only them.
+        bash ${allScript}
+        test ! -s "${warnFile}"
+        for skill in openspec-new-change openspec-continue-change openspec-ff-change openspec-verify-change openspec-bulk-archive-change openspec-onboard; do
+          test -f "$HOME/.claude/skills/$skill/SKILL.md"
+          test -f "$HOME/.agents/skills/$skill/SKILL.md"
+        done
+        bash ${coreScript}
+        test ! -s "${warnFile}"
+        test ! -e "$HOME/.claude/skills/openspec-verify-change"
+        test ! -e "$HOME/.agents/skills/openspec-verify-change"
+        test -f "$HOME/.agents/skills/openspec-explore/SKILL.md"
 
-      # Turning off removes all managed skills and preserves user-authored skills.
-      bash ${offScript}
-      test ! -s "${warnFile}"
-      test ! -e "$HOME/.claude/skills/openspec-explore"
-      test ! -e "$HOME/.agents/skills/openspec-explore"
-      test -f "$HOME/.agents/skills/user-custom/SKILL.md"
+        # Turning off removes all managed skills and preserves user-authored skills.
+        bash ${offScript}
+        test ! -s "${warnFile}"
+        test ! -e "$HOME/.claude/skills/openspec-explore"
+        test ! -e "$HOME/.agents/skills/openspec-explore"
+        test -f "$HOME/.agents/skills/user-custom/SKILL.md"
 
-      # Unmanaged directory is refused with a warning and never overwritten.
-      mkdir -p "$HOME/.agents/skills/openspec-explore"
-      printf 'hand-written\n' > "$HOME/.agents/skills/openspec-explore/SKILL.md"
-      bash ${coreScript}
-      test -s "${warnFile}"
-      grep -q "Refusing unmanaged or symlinked OpenSpec skill path" "${warnFile}"
-      test "$(cat "$HOME/.agents/skills/openspec-explore/SKILL.md")" = "hand-written"
-      test -f "$HOME/.agents/skills/openspec-propose/SKILL.md"
+        # Unmanaged directory is refused with a warning, never overwritten, and not recorded as managed.
+        mkdir -p "$HOME/.agents/skills/openspec-explore"
+        printf 'hand-written\n' > "$HOME/.agents/skills/openspec-explore/SKILL.md"
+        bash ${coreScript}
+        test -s "${warnFile}"
+        grep -q "Refusing unmanaged or symlinked OpenSpec skill path" "${warnFile}"
+        test "$(cat "$HOME/.agents/skills/openspec-explore/SKILL.md")" = "hand-written"
+        test -f "$HOME/.agents/skills/openspec-propose/SKILL.md"
+        _agentsRecord="$HOME/.local/state/flakelab/activation-rendered/openspec-agents-skills.json"
+        jq -e '(index("openspec-explore") == null) and (index("openspec-propose") != null) and (length == 6)' "$_agentsRecord" > /dev/null
 
-      # agy.enable alone (without installClaude or installCodex) populates ~/.agents/skills only.
-      export HOME="$TMPDIR/home-agy"
-      mkdir -p "$HOME"
-      bash ${agyOnlyScript}
-      test ! -e "$HOME/.claude/skills"
-      test -f "$HOME/.agents/skills/openspec-explore/SKILL.md"
-      test ! -s "$HOME/.local/state/flakelab/activation-failures"
+        # Turning off removes only the 6 managed skills and warns on nothing.
+        : > "${warnFile}"
+        bash ${offScript}
+        test ! -s "${warnFile}"
+        test "$(cat "$HOME/.agents/skills/openspec-explore/SKILL.md")" = "hand-written"
+        test ! -e "$HOME/.agents/skills/openspec-propose"
+        jq -e '. == []' "$_agentsRecord" > /dev/null
 
-      touch $out
-    '';
+        # Symlinked skill path is also refused and not recorded as managed.
+        mkdir -p "$TMPDIR/external-skill"
+        printf 'outside\n' > "$TMPDIR/external-skill/SKILL.md"
+        ln -s "$TMPDIR/external-skill" "$HOME/.agents/skills/openspec-propose"
+        : > "${warnFile}"
+        bash ${coreScript}
+        test -s "${warnFile}"
+        grep -q "Refusing unmanaged or symlinked OpenSpec skill path" "${warnFile}"
+        test -L "$HOME/.agents/skills/openspec-propose"
+        test "$(cat "$TMPDIR/external-skill/SKILL.md")" = "outside"
+        jq -e '(index("openspec-explore") == null) and (index("openspec-propose") == null) and (length == 5)' "$_agentsRecord" > /dev/null
+        : > "${warnFile}"
+        bash ${offScript}
+        test ! -s "${warnFile}"
+        test -L "$HOME/.agents/skills/openspec-propose"
+        test "$(cat "$TMPDIR/external-skill/SKILL.md")" = "outside"
+        jq -e '. == []' "$_agentsRecord" > /dev/null
+
+        # agy.enable alone (without installClaude or installCodex) populates ~/.agents/skills only.
+        export HOME="$TMPDIR/home-agy"
+        mkdir -p "$HOME"
+        bash ${agyOnlyScript}
+        test ! -e "$HOME/.claude/skills"
+        test -f "$HOME/.agents/skills/openspec-explore/SKILL.md"
+        test ! -s "$HOME/.local/state/flakelab/activation-failures"
+
+        touch $out
+      '';
 
 }

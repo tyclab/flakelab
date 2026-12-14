@@ -44,16 +44,18 @@ let
     let
       record = "${renderedDir}/${name}.json";
       names = pkgs.writeText "flakelab-rendered-${name}.json" (builtins.toJSON keys);
+      saveFile = src: ''
+        { $DRY_RUN_CMD ${pkgs.coreutils}/bin/install -d -m700 "${renderedDir}" \
+            && $DRY_RUN_CMD ${pkgs.coreutils}/bin/install -m600 ${src} "${record}"; } || \
+          ${flakelabWarn} "could not record the keys flakelab wrote to ${target} in ${record}."
+      '';
     in
     {
       load = ''
         _prev="$(${pkgs.jq}/bin/jq -cs 'if length == 1 and (.[0] | type) == "array" then .[0] | map(strings) else error end' "${record}" 2>/dev/null)" || _prev='[]'
       '';
-      save = ''
-        { $DRY_RUN_CMD ${pkgs.coreutils}/bin/install -d -m700 "${renderedDir}" \
-            && $DRY_RUN_CMD ${pkgs.coreutils}/bin/install -m600 ${names} "${record}"; } || \
-          ${flakelabWarn} "could not record the keys flakelab wrote to ${target} in ${record}."
-      '';
+      save = saveFile names;
+      inherit saveFile;
     };
 
   # The activation unit has no SSH_AUTH_SOCK: use the user agent socket and record whether it holds a key.
