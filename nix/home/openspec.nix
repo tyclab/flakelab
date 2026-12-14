@@ -63,7 +63,8 @@ let
       elif [ -L "$_root" ] || { [ -e "$_root" ] && [ ! -d "$_root" ]; }; then
         ${flakelabWarn} "Refusing conflicting OpenSpec skill root: $_root"
       else
-        _removeOk=1
+        _saveOk=1
+        _managed=()
         _stale="$(jq -nr --argjson ours "$_ours" --argjson prev "$_prev" '($prev - $ours)[]')"
         for _old in $_stale; do
           _dest="$_root/$_old"
@@ -73,18 +74,18 @@ let
           if _isManagedDir "$_dest"; then
             if ! $DRY_RUN_CMD rm -rf "$_dest"; then
               ${flakelabWarn} "Could not remove retired OpenSpec skill directory: $_dest"
-              _removeOk=0
+              _managed+=("$_old")
             fi
           else
             ${flakelabWarn} "Refusing to remove unmanaged or symlinked OpenSpec skill path: $_dest"
-            _removeOk=0
+            _managed+=("$_old")
           fi
         done
 
         if [ "$_ours" != '[]' ]; then
           if ! $DRY_RUN_CMD mkdir -p "$_root"; then
             ${flakelabWarn} "Could not create OpenSpec skill root: $_root"
-            _removeOk=0
+            _saveOk=0
           else
             _wanted="$(jq -r '.[]' <<< "$_ours")"
             for _skill in $_wanted; do
@@ -98,16 +99,31 @@ let
               if $DRY_RUN_CMD mkdir -p "$_dest" \
                 && $DRY_RUN_CMD rsync -rcp --delete --exclude=.flakelab-managed --chmod=Du+w,Fu+w "${pkgs.openspec-skills}/$_skill/" "$_dest/" \
                 && $DRY_RUN_CMD install -m644 ${ownerFile} "$_dest/.flakelab-managed"; then
-                :
+                _managed+=("$_skill")
               else
                 ${flakelabWarn} "Could not install OpenSpec skill $_skill into $_dest"
+                if _isManagedDir "$_dest"; then
+                  _managed+=("$_skill")
+                fi
               fi
             done
           fi
         fi
 
-        if [ "$_removeOk" = 1 ]; then
-          ${record.save}
+        if [ "$_saveOk" = 1 ]; then
+          if _recTmp="$(mktemp)" && {
+            if [ "''${#_managed[@]}" -eq 0 ]; then
+              printf '[]\n' > "$_recTmp"
+            else
+              printf '%s\n' "''${_managed[@]}" | jq -R . | jq -sc 'unique' > "$_recTmp"
+            fi
+          }; then
+            ${record.saveFile ''"$_recTmp"''}
+            rm -f "$_recTmp"
+          else
+            rm -f "''${_recTmp:-}"
+            ${flakelabWarn} "Could not stage OpenSpec skill record for $_root"
+          fi
         fi
       fi
     fi
