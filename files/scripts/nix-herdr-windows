@@ -159,6 +159,15 @@ def main():
                         script.unlink(missing_ok=True)
             hashes[str(shortcut)] = digest(shortcut)
             progress['files'][str(shortcut)] = hashes[str(shortcut)]
+            # WSLg's entry for the distro's Herdr app outlives the app when WSLg misses the
+            # desktop file's removal: stopped then, or no desktop file left to sync.
+            wslg = roaming / 'Microsoft/Windows/Start Menu/Programs' / distro / f'Herdr ({distro}).lnk'
+            if wslg.exists() and not Path(os.environ.get('FLAKELAB_HERDR_DESKTOP', '/usr/share/applications/herdr-app.desktop')).exists():
+                changes.append('remove ' + str(wslg))
+                if not args.dry_run:
+                    wslg.unlink()
+                    if not any(wslg.parent.iterdir()):
+                        wslg.parent.rmdir()
     finally:
         if not args.dry_run:
             progress['directories'] = sorted(d for d in directories if Path(d).is_dir())

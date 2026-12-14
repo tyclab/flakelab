@@ -102,7 +102,8 @@ backup instance and shared state, so they never overwrite each other.
 For a native Windows Herdr window backed by the WSL core, set
 `flakelab.installHerdrCore = true` and `flakelab.installHerdrWindowsApp = true`
 in the overlay, then run `flakelab update`. Open **Herdr Windows (flakelab)**
-from Start. `installHerdrApp` separately keeps the WSLg frontend available.
+from Start. `installHerdrApp` separately keeps the WSLg frontend available;
+once it is off, the sync also removes WSLg's own Start menu entry for it.
 `flakelab herdr-windows --dry-run` reports drift; omit `--dry-run` to sync.
 Close the Windows window before updating or removing its executable. To remove the managed
 copy, turn `installHerdrWindowsApp` off and run `flakelab update`; user files,

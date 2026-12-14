@@ -213,6 +213,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Fixed
 
+- `flakelab herdr-windows` removes WSLg's Start menu entry `Herdr (<distro>)` in the distro's folder, and the folder once empty, when `installHerdrApp` is off and the Windows frontend is synced. WSLg drops that entry only when it sees the desktop file go; when it misses that, a distro with no other desktop file never syncs again, so a switch from the WSLg app to the Windows app left two Herdr entries in Start.
 - `flakelab sessions --start agy` on the tmux backend now waits for and records the conversation ID for promptless `agy --remote-control` lanes, matching the Herdr backend.
 - With `sessionsBackend = "herdr"` and `agy.enable`, both Herdr frontends now start agy through `flakelab sessions --here agy`. This applies workspace trust, the configured helper path and optional Remote Control even when the overlay lists a bare `agy` command.
 - An agy lane's conversation is read only from the `presence/<id>.lock` its process holds, no longer from an open `conversations/<id>.db`: a starting agy reads up to ten other conversations' databases before it holds its own lock, and where one of them was the only one open at that instant, `flakelab sessions --start agy` recorded it as the lane's conversation and the brief of a lane with `agy.remoteControl` was refused (`Terminal … runs conversation …; saved conversation … still owns its workers`). The Herdr suite runs with a private `HOME`, so the box's own `agy-lane.json` decides no test.
