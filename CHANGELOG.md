@@ -92,6 +92,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Changed
 
+- Pin tycswap and its Windows tray to v0.31.12. **Fixed:** Dashboard login labels and move previews share the initial registry lookup per refresh even when several sessions have no saved login link. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.31.12))
 - Pin tycswap and its Windows tray to v0.31.11. **Fixed:** Dashboard refreshes reuse account eligibility and ownership checks within each update, reducing background CPU and disk reads. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.31.11))
 - Pin tycswap and its Windows tray to v0.31.10. **Fixed:** `tycswap codex purge` and `tycswap agy purge` on macOS now propagate non-`ENOENT` read errors from `sequence.json` instead of treating an unreadable registry as empty and wiping it before deleting Keychain snapshots. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.31.10))
 - Pin tycswap and its Windows tray to v0.31.9. **Fixed:** `tycswap purge`, `tycswap codex purge`, and `tycswap agy purge` now hold and preserve provider `.lock` files across all platforms, propagate removal errors, and refuse corrupt or symlinked `sequence.json` files on macOS before deleting Keychain snapshots. Value-taking subcommands (`export`, `import`, `remove`, `rm`, `disable`, `enable`) now accept `-h` or `--help` after other options before `--`. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.31.9))
