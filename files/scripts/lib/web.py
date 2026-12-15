@@ -21,8 +21,8 @@ Unix socket with no credential of its own and this server is its only door.
 POST /api/terminal, with the bearer, issues a session cookie scoped to
 /terminal (HttpOnly, SameSite=Strict, 12 hours); /terminal/ and everything
 under it is then tunnelled to the socket as it came, WebSocket included (an
-upgrade request must carry one Origin matching Host and this server's port). A
-token rotation ends every session.
+upgrade request must carry one Origin matching Host and this server's port).
+Rotation and expiry also end open relays, even when idle.
 
 Environment (set by the zsh wrapper):
   FLAKELAB_WEB_BIND, FLAKELAB_WEB_PORT      address and port
@@ -109,6 +109,7 @@ TOOLS = ("claude", "codex")
 IDLE_S = 30
 COOKIE = "flakelab_terminal"
 SESSION_S = 12 * 3600
+RECHECK_S = 1
 
 
 def bind_refusal(addr: str):
@@ -166,12 +167,15 @@ class Token:
             return self.value
 
     def check(self, presented: str) -> bool:
-        return hmac.compare_digest(presented, self.current())
+        return bool(presented) and presented.isascii() and hmac.compare_digest(presented, self.current())
 
-    def open_session(self) -> str:
+    def open_session(self, presented: str) -> str | None:
         self.current()
-        sid = secrets.token_urlsafe(32)
         with self.lock:
+            # The bearer may have rotated since the request was authenticated.
+            if not hmac.compare_digest(presented, self.value):
+                return None
+            sid = secrets.token_urlsafe(32)
             now = time.monotonic()
             self.sessions = {k: v for k, v in self.sessions.items() if v > now}
             self.sessions[sid] = now + SESSION_S
@@ -302,20 +306,18 @@ class Handler(BaseHTTPRequestHandler):
             allowed |= {"localhost", "127.0.0.1", "::1"}
         return host in allowed
 
-    def authed(self) -> bool:
+    def bearer(self) -> str:
         auth = self.headers.get("Authorization", "")
-        if not auth.startswith("Bearer "):
-            return False
-        return TOKEN.check(auth[7:].strip())
+        return auth[7:].strip() if auth.startswith("Bearer ") else ""
 
-    def terminal_session(self) -> bool:
+    def terminal_session(self) -> str:
         jar = cookies.SimpleCookie()
         try:
             jar.load(self.headers.get("Cookie", ""))
         except cookies.CookieError:
-            return False
+            return ""
         morsel = jar.get(COOKIE)
-        return morsel is not None and TOKEN.has_session(morsel.value)
+        return morsel.value if morsel is not None else ""
 
     def body(self):
         # Digits only: int() would also take "+1", "1_0" and non-ASCII digits.
@@ -386,6 +388,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def tunnel(self):
         """This request, then the bytes both ways, to ttyd on its socket."""
+        if not TERMINAL_SOCKET:
+            self.send_json(404, {"error": "no terminal is configured"})
+            return
+        sid = self.terminal_session()
+        if not sid or not sid.isascii() or not TOKEN.has_session(sid):
+            self.send_json(401, {"error": "a terminal session is required: open it from the dashboard"})
+            return
         upgrade = self.is_upgrade()
         if upgrade and not self.origin_ok():
             self.send_json(403, {"error": "unexpected Origin"})
@@ -400,8 +409,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         head = [f"{self.command} {self.path} {self.request_version}"]
         for k, v in self.headers.items():
-            if k.lower() == "cookie":
-                continue  # the session is this server's business
+            if k.lower() in ("cookie", "authorization"):
+                continue  # credentials stay on this side of the relay
             if k.lower() == "connection" and not upgrade:
                 continue
             head.append(f"{k}: {v}")
@@ -416,32 +425,41 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(502, {"error": "the terminal did not take the request"})
             return
         client = self.connection
-        client.settimeout(None)
-        up.settimeout(None)
+        client.setblocking(False)
+        up.setblocking(False)
         sel = selectors.DefaultSelector()
         sel.register(client, selectors.EVENT_READ, up)
         sel.register(up, selectors.EVENT_READ, client)
         try:
             while True:
-                ready = sel.select()
-                done = False
+                ready = sel.select(RECHECK_S)
+                if not ready and not TOKEN.has_session(sid):
+                    return
                 for key, _ in ready:
                     src, dst = key.fileobj, key.data
                     assert isinstance(src, socket.socket)
                     try:
-                        data = src.recv(65536)
-                    except OSError:
-                        data = b""
+                        data = memoryview(src.recv(65536))
+                    except BlockingIOError:
+                        continue
                     if not data:
-                        done = True
-                        break
-                    try:
-                        dst.sendall(data)
-                    except OSError:
-                        done = True
-                        break
-                if done:
-                    break
+                        return
+                    # A blocked write must not hold a revoked relay open.
+                    while data:
+                        if not TOKEN.has_session(sid):
+                            return
+                        try:
+                            sent = dst.send(data)
+                        except BlockingIOError:
+                            with selectors.DefaultSelector() as writable:
+                                writable.register(dst, selectors.EVENT_WRITE)
+                                writable.select(RECHECK_S)
+                            continue
+                        if not sent:
+                            return
+                        data = data[sent:]
+        except OSError:
+            return
         finally:
             sel.close()
             up.close()
@@ -454,12 +472,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?", 1)[0]
         if self.is_terminal(path):
-            if not TERMINAL_SOCKET:
-                self.send_json(404, {"error": "no terminal is configured"})
-            elif not self.terminal_session():
-                self.send_json(401, {"error": "a terminal session is required: open it from the dashboard"})
-            else:
-                self.tunnel()
+            self.tunnel()
             return
         if path in ("/", "/index.html"):
             page = STATIC / "index.html"
@@ -508,7 +521,7 @@ class Handler(BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             self.send_json(404, {"error": "not found"})
             return
-        if not self.authed():
+        if not TOKEN.check(self.bearer()):
             self.send_json(401, {"error": "a bearer token is required"})
             return
         if path == "/api/state":
@@ -529,24 +542,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?", 1)[0]
         if self.is_terminal(path):
-            if not TERMINAL_SOCKET:
-                self.send_json(404, {"error": "no terminal is configured"})
-            elif not self.terminal_session():
-                self.send_json(401, {"error": "a terminal session is required: open it from the dashboard"})
-            else:
-                self.tunnel()
+            self.tunnel()
             return
         if not path.startswith("/api/"):
             self.send_json(404, {"error": "not found"})
             return
-        if not self.authed():
+        presented = self.bearer()
+        if not TOKEN.check(presented):
             self.send_json(401, {"error": "a bearer token is required"})
             return
         if path == "/api/terminal":
             if not TERMINAL_SOCKET:
                 self.send_json(404, {"error": "no terminal is configured"})
                 return
-            sid = TOKEN.open_session()
+            sid = TOKEN.open_session(presented)
+            if sid is None:
+                self.send_json(401, {"error": "a bearer token is required"})
+                return
             cookie = f"{COOKIE}={sid}; Path=/terminal; HttpOnly; SameSite=Strict; Max-Age={SESSION_S}"
             self.send_json(200, {"ok": True, "terminal": "/terminal/"}, [("Set-Cookie", cookie)])
             return
