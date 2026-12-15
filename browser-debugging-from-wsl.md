@@ -122,7 +122,7 @@ extension in Chrome.
 
 A browser that needs no Windows Chrome, for work that must not touch the
 logged-in profile, is `mcpBrowsers.headless`: a second server,
-`playwright-headless`, beside this one (`mcp.md`).
+`playwright-headless` in Claude and Codex, `flakelab_headless` in agy (`mcp.md`).
 
 ### Taking screenshots via CDP
 

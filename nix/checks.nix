@@ -285,7 +285,7 @@ in
       touch $out
     '';
   # The suite; the launcher as installed, against a fixture account; the
-  # account and the headless browser registered in both clients' rendered
+  # account and the headless browser registered in the clients' rendered
   # configuration; and that browser server driven end to end.
   mcp =
     let
@@ -309,6 +309,7 @@ in
         inherit pkgs;
         cfg = self.nixosConfigurations.default.config.flakelab // {
           agy.enable = true;
+          mcpBrowsers.headless = true;
           questions.enable = true;
           installCodex = true;
           codexSettings.mcp_servers = {
@@ -432,7 +433,7 @@ in
         jq -e '.mcpServers.questions | .env.FLAKELAB_QUESTIONS_AGENT == "agy" and .timeoutSeconds == 1560 and .tools.ask_question.eager == true and (.command | endswith("/bin/flakelab-questions"))' ${
           hm.home.file.".gemini/config/plugins/flakelab/mcp_config.json".source
         }
-        jq -e '.mcpServers."playwright-headless" | (.command | endswith("/bin/flakelab-playwright-headless")) and .args == []' ${
+        jq -e '.mcpServers.headless | (.command | endswith("/bin/flakelab-playwright-headless")) and .args == []' ${
           hm.home.file.".gemini/config/plugins/flakelab/mcp_config.json".source
         }
         # agy cancels the tool's dialog, so an interactive agy asks with its own: the plugin's always-on rule says so.
@@ -477,7 +478,7 @@ in
           agyOnlyHm.home.file.".gemini/config/plugins/flakelab/hooks.json".source
         }
         # agy without questions still gets the selected browser and no empty rule file.
-        jq -e '.mcpServers | keys == ["playwright-headless"]' ${
+        jq -e '.mcpServers | keys == ["headless"]' ${
           agyEnableHm.home.file.".gemini/config/plugins/flakelab/mcp_config.json".source
         }
         jq -e '.flakelab.Stop | length == 1' ${
@@ -512,9 +513,9 @@ in
         jq -e '.gateway == "operator@devbox" and .servers.fixture.callbackPort == 18871' "$config"
         jq -e '.nativeServers["native-fixture"] | .tokenEnv == "FIXTURE_KEY" and .clientsAgree and .claudeEnabled and .codexEnabled' "$config"
         jq -e '.nativeSecretFile == "/home/${fixture.config.flakelab.username}/.config/flakelab/secrets.env"' "$config"
-        jq -e '.agy == {"enable": false, "pluginServers": ["questions", "playwright-headless"]} and (.nativeServers["native-fixture"].agyEnabled == false)' "$config"
+        jq -e '.agy == {"enable": false, "pluginServers": ["questions", "headless"]} and (.nativeServers["native-fixture"].agyEnabled == false)' "$config"
         jq -e --arg home "/home/${fixture.config.flakelab.username}" '
-          .agy == {"enable": true, "pluginServers": ["questions"]}
+          .agy == {"enable": true, "pluginServers": ["questions", "headless"]}
           and .nativeClientFiles.agy == $home + "/.gemini/config/mcp_config.json"
           and .nativeClientFiles.agyPlugin == $home + "/.gemini/config/plugins/flakelab/mcp_config.json"
           and .nativeServers["helper-fixture"].agyEnabled == true
