@@ -2021,7 +2021,7 @@ in
       claudeOnly = packagesFor true false;
       codexOnly = packagesFor false true;
       neither = packagesFor false false;
-      agyEntry =
+      agyHome =
         let
           inherit
             (self.nixosConfigurations.default.extendModules {
@@ -2030,10 +2030,14 @@ in
             config
             ;
         in
-        pkgs.writeText "installAgyCli-activation"
-          config.home-manager.users.${config.flakelab.username}.home.activation.installAgyCli.data;
+        config.home-manager.users.${config.flakelab.username}.home;
+      agyEntry = pkgs.writeText "installAgyCli-activation" agyHome.activation.installAgyCli.data;
+      agyLauncher = ".local/share/flakelab/agy/bin/agy";
     in
     assert hm.home.activation.installAgyCli.data == "";
+    assert !(hm.home.file ? ${agyLauncher});
+    assert agyHome.file.${agyLauncher}.executable;
+    assert builtins.elem "$HOME/${builtins.dirOf agyLauncher}" agyHome.sessionPath;
     # Sandbox executables must be on PATH even when only one client is installed.
     assert bwrap == pkgsDev.bubblewrap;
     assert builtins.elem bwrap hm.home.packages;
@@ -2184,6 +2188,22 @@ in
       test ! -e "$HOME/curl-args"
       test ! -e "$HOME/installer-ran"
       nothingDeferred
+      noWarn
+
+      echo "agy: a foreign ELF re-executes itself without /run/current-system"
+      fresh agy-launcher
+      mkdir -p "$HOME/${builtins.dirOf agyLauncher}"
+      cp ${agyHome.file.${agyLauncher}.source} "$HOME/${agyLauncher}"
+      cp ${pkgs.bash}/bin/bash "$HOME/.local/bin/agy"
+      chmod u+wx "$HOME/.local/bin/agy" "$HOME/${agyLauncher}"
+      ${pkgs.patchelf}/bin/patchelf --set-interpreter ${sys.programs.nix-ld.package}/libexec/nix-ld "$HOME/.local/bin/agy"
+      NIX_LD=/missing NIX_LD_x86_64_linux=/missing NIX_LD_LIBRARY_PATH=/extra \
+        "$HOME/${agyLauncher}" -ec '
+          test "$NIX_LD" = "${pkgs.stdenv.cc.bintools.dynamicLinker}"
+          test "$NIX_LD_LIBRARY_PATH" = /extra
+          test "$1" = "two words"
+          exec /proc/self/exe -c "exit 0"
+        ' agy "two words"
 
       echo "agy: an installer that exits 0 and installs nothing is deferred"
       fresh agy-noop
