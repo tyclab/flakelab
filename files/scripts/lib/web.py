@@ -170,6 +170,8 @@ class Token:
         return bool(presented) and presented.isascii() and hmac.compare_digest(presented, self.current())
 
     def open_session(self, presented: str) -> str | None:
+        if not presented or not presented.isascii():
+            return None
         self.current()
         with self.lock:
             # The bearer may have rotated since the request was authenticated.

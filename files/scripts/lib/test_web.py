@@ -77,6 +77,10 @@ class TerminalRelay(unittest.TestCase):
         self.rotate()
         self.assert_closed()
 
+    def test_reject_invalid_bearer_on_issue(self):
+        for invalid in ("", "é"):
+            self.assertIsNone(web.TOKEN.open_session(invalid))
+
     def test_rotation_between_authentication_and_issue(self):
         bearer = web.TOKEN.current()
         self.assertTrue(web.TOKEN.check(bearer))
