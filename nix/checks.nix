@@ -309,6 +309,7 @@ in
         inherit pkgs;
         cfg = self.nixosConfigurations.default.config.flakelab // {
           agy.enable = true;
+          agy.rustMcpServers = [ "helper-fixture" ];
           mcpBrowsers.headless = true;
           questions.enable = true;
           installCodex = true;
@@ -533,6 +534,8 @@ in
           and .nativeClientFiles.agy == $home + "/.gemini/config/mcp_config.json"
           and .nativeClientFiles.agyPlugin == $home + "/.gemini/config/plugins/flakelab/mcp_config.json"
           and .nativeServers["helper-fixture"].agyEnabled == true
+          and (.nativeServers["helper-fixture"].bridge | endswith("/bin/flakelab-mcp-bridge"))
+          and (.nativeServers["token-fixture"] | has("bridge") | not)
           and .nativeServers["token-fixture"].agyEnabled == false
           and .nativeServers["null-helper-fixture"].agyEnabled == false
           and .nativeServers["blank-helper-fixture"].agyEnabled == false' ${agyClient.settings}

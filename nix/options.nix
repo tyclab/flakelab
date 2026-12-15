@@ -496,6 +496,13 @@ in
       description = "Connect Claude Code's Remote Control at the start of every interactive session (settings.remoteControlAtStartup = true), so each one is steerable from claude.ai/code and the Claude app, and remove the four env vars (DISABLE_TELEMETRY, DO_NOT_TRACK, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, DISABLE_GROWTHBOOK) that would defeat the feature-flag evaluation Remote Control depends on. Off by default: the session transcript is stored on Anthropic's servers while a session is connected, which an adopter must choose. Independent of claudeAgentDefaults: neither implies the other. Needs a full claude.ai login on the box and, on Team and Enterprise, the admin toggle.";
     };
 
+    agy.rustMcpServers = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [ "hub" ];
+      description = "Names of stateless HTTPS MCP servers to run through the Rust stdio bridge on flakelab mcp connect. Each must be an enabled native Codex server with an http_headers_helper returning only an Authorization bearer header. The helper is run for every POST. Shared OAuth accounts are unchanged.";
+    };
+
     agy.instructions = mkOption {
       type = types.bool;
       default = false;

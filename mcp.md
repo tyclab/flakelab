@@ -66,6 +66,20 @@ through the pinned `mcp-remote` (`--transport http-only --no-oauth --header-comm
 re-running the helper on HTTP 401 without copying the bearer token into that
 client's config file.
 
+For a stateless Streamable HTTP endpoint using `initialize` or `server/discover`,
+`agy.rustMcpServers = [ "hub" ];` opts the named helper server into a
+Nix-built stdio bridge. Each process runs the shell helper before every HTTPS
+POST. It must return only the `Authorization` bearer header. The bridge
+accepts JSON and SSE replies, refuses redirects and session IDs, and never
+replays a failed POST. It limits each message and response to 16 MiB and
+supports up to 32 simultaneous calls with four extra slots for control messages.
+Helper and connection setup each get 10 seconds. Initialization, discovery and
+notification POSTs get 30 seconds. Tool calls time out after 30 minutes without
+response data. An SSE heartbeat restarts the idle timer.
+Closing stdin cancels local waits.
+Removing the name restores `mcp-remote` for new connections. The default
+list is empty. Shared OAuth accounts keep their existing adapter.
+
 flakelab writes no entry into agy's own `~/.gemini/config/mcp_config.json`;
 its servers reach agy only through the plugin `flakelab`
 (`flakelab_questions`). With `agy.enable`, `flakelab mcp doctor` reads both

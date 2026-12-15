@@ -108,7 +108,7 @@ def is_helper_server(cfg, name):
 
 
 def helper_adapter(cfg, name):
-    """Run the pinned mcp-remote locally in HTTP-only mode using the server's headers helper."""
+    """Run the configured local HTTP adapter with the server's headers helper."""
     server = (cfg.get("nativeServers") or {}).get(name)
     if not isinstance(server, dict) or not isinstance(server.get("helper"), str) or not server["helper"].strip():
         raise Refusal(f"{name}: no headers helper configured.")
@@ -116,9 +116,11 @@ def helper_adapter(cfg, name):
     if (url.scheme != "https" or not url.hostname or url.username or url.password
             or url.query or url.fragment or url.port == 0):
         raise ValueError(f"{name}: expected an HTTPS endpoint without credentials, query or fragment.")
-    command = ["npx", "--yes", f"--package=mcp-remote@{cfg['remoteVersion']}",
-               "mcp-remote", server["url"], "--transport", "http-only", "--no-oauth",
-               "--header-command", server["helper"]]
+    command = [server["bridge"], name] if server.get("bridge") else [
+        "npx", "--yes", f"--package=mcp-remote@{cfg['remoteVersion']}",
+        "mcp-remote", server["url"], "--transport", "http-only", "--no-oauth",
+        "--header-command", server["helper"],
+    ]
     env = os.environ.copy()
     env["BROWSER"] = "false"
     env.pop("DEBUG", None)
