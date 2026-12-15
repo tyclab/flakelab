@@ -10,6 +10,6 @@ nix = { version = "0.32", features = ["signal"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
 rmcp = { version = "3.14", default-features = false, features = ["client"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-sse-stream = "0.2.4"
+sse-stream = "0.3.0"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
