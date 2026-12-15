@@ -328,6 +328,9 @@ rec {
         if cfg.target == "wsl" && cfg.installHerdrWindowsApp then "${pkgs.herdrWindows}" else ""
       )
     }
+    export FLAKELAB_HERDR_RETIRED_DESKTOP=${
+      lib.escapeShellArg (if cfg.installHerdrApp then "" else "/usr/share/applications/herdr-app.desktop")
+    }
     exec ${pkgs.python3}/bin/python3 ${s}/nix-herdr-windows "$@"
   '';
 

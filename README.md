@@ -110,19 +110,31 @@ nix eval .#nixosConfigurations.default.options.flakelab.stateRoot.description
 Two boxes built from one overlay need their own `boxName`: it names each box's
 backup instance and shared state, so they never overwrite each other.
 
-For a native Windows Herdr window backed by the WSL core, set
-`flakelab.installHerdrCore = true` and `flakelab.installHerdrWindowsApp = true`
-in the overlay, then run `flakelab update`. Open **Herdr Windows (flakelab)**
-from Start. `installHerdrApp` separately keeps the WSLg frontend available.
-`flakelab herdr-windows --dry-run` reports drift; omit `--dry-run` to sync.
-Close the Windows window before updating or removing its executable. To remove the managed
-copy, turn `installHerdrWindowsApp` off and run `flakelab update`; user files,
-edited copies and layout choices stay. `flakelab.herdrPrograms` adds further
-agents to the start menu of both frontends, for example
-`herdrPrograms.aider = [ "aider" ];`. With `sessionsBackend = "herdr"`, both
-frontends start Claude, Codex and, when `agy.enable` is set, agy through
-`flakelab sessions --here`. Those commands take precedence over entries in
-`herdrPrograms` with the same names.
+For native Windows Herdr with a WSL core, put these settings directly in
+`flakelab.lib.mkSystem { ... }` or inside `userData` if your overlay uses it.
+The `flakelab.` option prefix applies only inside a NixOS module.
+
+```nix
+installHerdrCore = true;
+installHerdrWindowsApp = true;
+installHerdrApp = false;
+```
+
+Run `flakelab update` and open **Herdr Windows (flakelab)** from Start.
+Set `installHerdrApp = true;` to keep the WSLg frontend too. With it off,
+the Windows sync removes a matching WSLg **Herdr (distro)** shortcut once
+the Linux desktop entry is gone.
+
+To run flakelab sessions in Herdr, add `sessionsBackend = "herdr";`.
+Both frontends then start Claude, Codex and, when `agy.enable` is set, agy
+through `flakelab sessions --here`. Add other menu entries with
+`herdrPrograms.aider = [ "aider" ];` for example. The session commands take
+precedence over entries with the same names.
+
+`flakelab herdr-windows --dry-run` reports drift. Omit `--dry-run` to sync.
+Close the Windows app before replacing or removing its executable. To remove
+the managed copy, turn `installHerdrWindowsApp` off and run `flakelab update`.
+User files, edited copies and layout choices stay.
 
 There is no `pip`: install Python tooling with `uv`. The system `python3` is
 there for scripts and carries PyYAML only.
