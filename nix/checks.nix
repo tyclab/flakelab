@@ -588,6 +588,8 @@ in
         # because Ubuntu 23.10+ runners deny the user namespaces it needs.
         config="$(grep -o '/nix/store/[^ ]*-playwright-headless.json' "$headless")"
         jq -e '.browser.launchOptions | has("chromiumSandbox") | not' "$config"
+        # Output stays out of the client's working directory.
+        jq -e '.outputDir == "/tmp/flakelab-playwright-headless"' "$config"
         if grep -q sandbox "$headless"; then exit 1; fi
         # Nix builds run with ASLR off. On a host with a uprobe on libc setenv,
         # which Chromium calls at every start, the kernel can then fail to place

@@ -173,7 +173,9 @@ def trust(folder, home=None):
 
     agy trusts each folder exactly, and an untrusted one opens a dialog nobody answers in a
     detached lane. Not `--settings`: its permissions replace the user's for the session.
-    Every other key and entry stays; an unreadable file starts nothing.
+    A trusted folder that no longer exists is dropped: nothing else removes a closed lane's
+    entry, and agy would trust whatever is created at that path later. Every other key and
+    entry stays; an unreadable file starts nothing.
     """
     path = cli_dir(home) / "settings.json"
     allow_git_grant = grant_worktree_git_dir(home)
@@ -216,13 +218,17 @@ def trust(folder, home=None):
                     next_grants[grant] = [folder]
                 elif grant in next_grants and folder not in next_grants[grant]:
                     next_grants[grant].append(folder)
-            settings_changed = folder not in listed or new_allowed != allowed
+            trusted = [entry for entry in listed
+                       if entry == folder or not isinstance(entry, str) or Path(entry).exists()]
+            if folder not in trusted:
+                trusted.append(folder)
+            settings_changed = trusted != listed or new_allowed != allowed
             if not settings_changed:
                 if next_grants != grants:
                     save_grants(next_grants, home)
                 return False
-            if folder not in listed:
-                value["trustedWorkspaces"] = [*listed, folder]
+            if trusted != listed:
+                value["trustedWorkspaces"] = trusted
             if new_allowed != allowed:
                 value["permissions"] = {**permissions, "allow": new_allowed}
             stream = tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".settings.json.", delete=False)

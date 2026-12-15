@@ -77,13 +77,26 @@ class Trust(Base):
                 self.assertEqual(self.settings(), {"trustedWorkspaces": ["/work/a"]})
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
+    def test_trusted_folders_that_no_longer_exist_are_dropped(self):
+        path = self.cli / "settings.json"
+        kept, gone = str(self.base), str(self.base / "closed-lane")
+        # The lane's own folder stays listed whether or not it exists; a non-string entry is agy's to judge.
+        path.write_text(json.dumps({"trustedWorkspaces": [gone, kept, 7, "/work/a"]}))
+        self.assertTrue(agy_lane.trust("/work/a"))
+        self.assertEqual(self.settings(), {"trustedWorkspaces": [kept, 7, "/work/a"]})
+        self.assertFalse(agy_lane.trust("/work/a"))
+        path.write_text(json.dumps({"trustedWorkspaces": [gone]}))
+        self.assertTrue(agy_lane.trust("/work/b"))
+        self.assertEqual(self.settings(), {"trustedWorkspaces": ["/work/b"]})
+
     def test_other_keys_and_entries_stay_and_a_listed_folder_is_not_written_again(self):
         path = self.cli / "settings.json"
-        path.write_text(json.dumps({"colorScheme": "dark", "trustedWorkspaces": ["/old"],
+        old = str(self.base)
+        path.write_text(json.dumps({"colorScheme": "dark", "trustedWorkspaces": [old],
                                     "permissions": {"allow": ["read_file(/nix)"], "deny": ["write_file(.env)"]}}))
         (self.cli / "antigravity-oauth-token").write_text("login")
         self.assertTrue(agy_lane.trust("/work/a"))
-        self.assertEqual(self.settings(), {"colorScheme": "dark", "trustedWorkspaces": ["/old", "/work/a"],
+        self.assertEqual(self.settings(), {"colorScheme": "dark", "trustedWorkspaces": [old, "/work/a"],
                                            "permissions": {"allow": ["read_file(/nix)"], "deny": ["write_file(.env)"]}})
         before = path.stat().st_mtime_ns
         self.assertFalse(agy_lane.trust("/work/a"))
