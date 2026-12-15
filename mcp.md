@@ -86,7 +86,8 @@ none.
 ## Headless browser
 
 `mcpBrowsers.headless = true` registers `playwright-headless` in Claude and
-Codex. Each server process gets a fresh in-memory profile, so parallel sessions
+Codex. When flakelab’s agy plugin is enabled, it registers the same server as
+`flakelab_headless`. Each process gets a fresh in-memory profile, so parallel sessions
 share no cookies. Server and browser come from one nixpkgs package and move
 together. The Windows Chrome bridge is separate and unchanged. Snapshots and
 screenshots land in `.playwright-mcp/` under the session's working directory.

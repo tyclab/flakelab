@@ -27,7 +27,6 @@ let
   questionServer = mcpClients.servers.flakelab-questions;
   scripts = import ../scripts.nix { inherit pkgs cfg; };
   inherit (mcpClients) agyPlugin;
-  # The headless browser as in Claude and Codex, flakelab_playwright-headless in agy.
   agyServers =
     lib.optionalAttrs cfg.questions.enable {
       questions = questionServer // {
@@ -37,7 +36,8 @@ let
       };
     }
     // lib.optionalAttrs mcpClients.agyHeadless {
-      inherit (mcpClients.servers) playwright-headless;
+      # agy prefixes tool names with mcp_flakelab_<server>_. A prefix over 32 fails strict validation.
+      headless = mcpClients.servers.playwright-headless;
     };
 
   # agy's sandbox re-executes agy, whose loader (nix-ld) is in /nix/store and whose

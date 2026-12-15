@@ -33,8 +33,7 @@ let
       agy = {
         enable = agyEnabled;
         pluginServers =
-          lib.optional (cfg.questions.enable or false) "questions"
-          ++ lib.optional agyHeadless "playwright-headless";
+          lib.optional (cfg.questions.enable or false) "questions" ++ lib.optional agyHeadless "headless";
       };
       nativeServers =
         lib.mapAttrs
