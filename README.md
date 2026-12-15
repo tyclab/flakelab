@@ -83,7 +83,8 @@ cp files/config/user_data.example.yaml ~/my-user_data.yaml   # fill it in
 `flakelab update` pulls a clean checkout that is behind its remote. It refuses
 to pull one with local changes and aborts a pull that conflicts, leaving the
 tree as it was. A dirty checkout that needs no pull, or has no remote, is
-rebuilt as it is, with a warning.
+rebuilt as it is, with a warning. This covers the overlay's checkout and the
+flakelab checkout that a `path:` input names.
 
 The update refreshes the `flakelab` input in the box’s `flake.lock`. An overlay
 can also name a Git input `agent-plugins` with `ref=main` to refresh it in the
