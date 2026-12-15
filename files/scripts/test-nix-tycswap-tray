@@ -128,6 +128,22 @@ lacks    "without PowerShell's CR" "${OUT}" $'\r'
 run_tray --
 argv_has -Mode sync && ok "a bare call is sync" || bad "a bare call is sync: ${ARGV[*]}"
 
+print -r -- "WSL with /bin absent from PATH"
+test_wslpath_fallback() {
+  local SCRIPT="${BASE}/tray" tools="${BASE}/tools" tool
+  mkdir -p "${tools}"
+  for tool in zsh timeout tr mkdir mktemp cat rm; do
+    ln -s "$(command -v "${tool}")" "${tools}/${tool}"
+  done
+  ln -s "${STUBS}/cmd.exe" "${STUBS}/powershell.exe" "${tools}/"
+  sed "s|/bin/wslpath|${STUBS}/wslpath|g" "${SCRIPT_DIR}/nix-tycswap-tray" > "${SCRIPT}" || exit 1
+  run_tray PATH="${tools}" -- sync
+  check "sync resolves wslpath outside PATH" "${RC}" "0"
+  argv_has -Exe "WIN:${EXE}" && ok "passes the converted exe" || bad "fallback: ${OUT}"
+  check "converts LOCALAPPDATA and the script path" "$(cat "${CALLS}.ps1" 2>/dev/null)" "$(<"${PS1_FILE}")"
+}
+test_wslpath_fallback
+
 print -r -- "the other modes"
 run_tray -- sync --dry-run
 argv_has -Mode sync && ok "--dry-run keeps mode sync" || bad "--dry-run keeps mode sync: ${ARGV[*]}"
