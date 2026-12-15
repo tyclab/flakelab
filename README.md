@@ -85,6 +85,12 @@ to pull one with local changes and aborts a pull that conflicts, leaving the
 tree as it was. A dirty checkout that needs no pull, or has no remote, is
 rebuilt as it is, with a warning.
 
+The update refreshes the `flakelab` input in the box’s `flake.lock`. An overlay
+can also name a Git input `agent-plugins` with `ref=main` to refresh it in the
+same call. An explicit `rev` keeps that input pinned. If the combined refresh
+fails or Git falls back to a cached revision, the previous lock stays in place
+and the switch stops. For private repositories, load the SSH key before updating.
+
 ## Where configuration lives
 
 Your values live in the private overlay, a small flake that calls

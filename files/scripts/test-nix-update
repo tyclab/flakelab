@@ -1231,6 +1231,85 @@ excludes "and not an update"                "${OUT}" "input updated"
 unset LOCK_AFTER
 rm -f "${SHIM}/nix"
 
+# Real lock files and Git, with the SSH transport served by a local upload-pack.
+# A private Nix store keeps this offline even inside the suite's dummy store.
+plugin_updates() {
+  local d source old new tip before
+  local -x NIX_CONFIG="store = local?root=${BASE}/store
+experimental-features = nix-command flakes
+substituters ="
+  local -x XDG_CACHE_HOME="${BASE}/nix-cache" GIT_SSH_VARIANT=ssh GIT_SSH_COMMAND=""
+  cat > "${SHIM}/ssh" <<'STUB'
+#!/usr/bin/env zsh
+print -r -- "$*" > "${0:h}/ssh-args"
+if [[ -f "${0:h}/offline" ]]; then print -ru2 -- 'fixture SSH failed'; exit 255; fi
+exec git upload-pack "${0:h:h}/plugins"
+STUB
+  chmod +x "${SHIM}/ssh"
+  source="$(mk_local plugins)"
+  old="$(git -C "${source}" rev-parse HEAD)"
+  d="$(mk_local plugin-overlay)"
+  cat > "${d}/flake.nix" <<NIX
+{
+  inputs.flakelab = { flake = false; url = "git+file://${source}?ref=main"; };
+  inputs.agent-plugins = { flake = false; url = "git+ssh://git@plugins.invalid/fixture.git?ref=main"; };
+  inputs.other = { flake = false; url = "git+file://${source}?ref=main"; };
+  outputs = { ... }: { };
+}
+NIX
+  print -r -- "an overlay's agent-plugins input is locked on the first update"
+  touch "${SHIM}/offline"
+  run_update "${d}"
+  check    "a cold SSH failure refuses the switch" "$(switches)" "0"
+  contains "and names the SSH failure" "${OUT}" "fixture SSH failed"
+  contains "SSH cannot prompt" "$(< "${SHIM}/ssh-args")" "BatchMode=yes"
+  rm -f "${SHIM}/offline"
+  run_update "${d}"
+  check    "first install switches" "${RC}" "0"
+  contains "it reports the new revision" "${OUT}" "agent-plugins input updated: none → ${old[1,7]}"
+
+  jq 'del(.nodes.root.inputs."agent-plugins", .nodes."agent-plugins")' "${d}/flake.lock" > "${BASE}/before-plugins"
+  mv "${BASE}/before-plugins" "${d}/flake.lock"
+  run_update "${d}"
+  contains "a new input on an existing overlay is detected" "${OUT}" "agent-plugins input updated: none → ${old[1,7]}"
+
+  print -r -- "the two named Git inputs move without refreshing any other input"
+  print -r -- second > "${source}/n"
+  git -C "${source}" add n
+  git -C "${source}" commit -q -m second
+  new="$(git -C "${source}" rev-parse HEAD)"
+  run_update "${d}"
+  check    "it switches" "${RC}" "0"
+  contains "it reports both plugin revisions" "${OUT}" "agent-plugins input updated: ${old[1,7]} → ${new[1,7]}"
+  tip="$(jq -r '.nodes | .flakelab.locked.rev, ."agent-plugins".locked.rev, .other.locked.rev' "${d}/flake.lock")"
+  check    "the unrelated input stayed on its old revision" "${tip}" "${new}"$'\n'"${new}"$'\n'"${old}"
+  run_update "${d}"
+  contains "an unchanged revision is reported accurately" "${OUT}" "agent-plugins input unchanged (${new[1,7]})"
+
+  print -r -- "a warm cache and unreachable SSH do not count as a successful refresh"
+  before="$(< "${d}/flake.lock")"
+  git -C "${source}" commit -q --allow-empty -m third
+  touch "${SHIM}/offline"
+  run_update "${d}"
+  check    "the update fails" "${RC}" "1"
+  check    "there is no switch" "$(switches)" "0"
+  contains "it reports the failed refresh" "${OUT}" "lock unchanged, no switch"
+  check    "the previous lock survives intact" "$(< "${d}/flake.lock")" "${before}"
+  check    "no candidate remains" "$(print -r -- "${d}"/.flake.lock.update.*(N))" ""
+  rm -f "${SHIM}/offline"
+
+  print -r -- "an explicit plugin revision stays pinned"
+  sed -i "/inputs.agent-plugins/s|ref=main|ref=main\\&rev=${old}|" "${d}/flake.nix"
+  run_update "${d}"
+  check    "the pinned overlay switches" "${RC}" "0"
+  check    "that plugin revision is used" "$(jq -r '.nodes."agent-plugins".locked.rev' "${d}/flake.lock")" "${old}"
+  contains "the explicit pin is reported" "${OUT}" "agent-plugins input pinned"
+  rm -f "${SHIM}/ssh"
+  # The local store's directories are read-only, including to the suite's cleanup.
+  find "${BASE}/store" -type d -exec chmod u+w {} +
+}
+plugin_updates
+
 # A box with no `nix` on PATH, like a lock it cannot read, yields nothing to split:
 # every field has to survive that, or `set -u` kills the run at 127.
 print -r -- "a lock the eval cannot read leaves the input alone and still switches"
