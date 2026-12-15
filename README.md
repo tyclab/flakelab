@@ -117,16 +117,15 @@ The `flakelab.` option prefix applies only inside a NixOS module.
 ```nix
 installHerdrCore = true;
 installHerdrWindowsApp = true;
-installHerdrApp = false;
 ```
 
-Run `flakelab update` and open **Herdr Windows (flakelab)** from Start.
-Set `installHerdrApp = true;` to keep the WSLg frontend too. With it off,
-the Windows sync removes a matching WSLg **Herdr (distro)** shortcut once
-the Linux desktop entry is gone.
+Remove the old `installHerdrApp` key from existing overlays, even if it was
+set to `false`. Run `flakelab update` and open **Herdr Windows (flakelab)**
+from Start. The update removes the old Linux desktop entry and checks for
+a stale WSLg shortcut for this distro.
 
 To run flakelab sessions in Herdr, add `sessionsBackend = "herdr";`.
-Both frontends then start Claude, Codex and, when `agy.enable` is set, agy
+The Windows app then starts Claude, Codex and, when `agy.enable` is set, agy
 through `flakelab sessions --here`. Add other menu entries with
 `herdrPrograms.aider = [ "aider" ];` for example. The session commands take
 precedence over entries with the same names.

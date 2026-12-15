@@ -8,9 +8,7 @@
 }:
 let
   cfg = osConfig.flakelab;
-  installed = cfg.installHerdrCore || cfg.installHerdrApp;
   native = cfg.sessionsBackend == "herdr";
-  app = cfg.installHerdrApp || cfg.installHerdrWindowsApp;
   inherit (flakelab) flakelabWarn renderedRecord neverRestartedByActivation;
   sessionPython = pkgs.python3.withPackages (ps: [ ps.pyte ]);
   identity = [
@@ -85,7 +83,7 @@ let
     "codex"
   ]
   ++ lib.optional cfg.agy.enable "agy";
-  programRuns = lib.optionalAttrs app (
+  programRuns = lib.optionalAttrs cfg.installHerdrWindowsApp (
     cfg.herdrPrograms
     // lib.optionalAttrs native (
       lib.genAttrs nativeAgents (agent: [
@@ -107,19 +105,19 @@ in
 {
   assertions = [
     {
-      assertion = !native || installed;
-      message = "flakelab.sessionsBackend = herdr requires installHerdrCore or installHerdrApp.";
+      assertion = !native || cfg.installHerdrCore;
+      message = "flakelab.sessionsBackend = herdr requires installHerdrCore.";
     }
     {
-      assertion = !cfg.installHerdrWindowsApp || installed;
-      message = "flakelab.installHerdrWindowsApp requires installHerdrCore or installHerdrApp.";
+      assertion = !cfg.installHerdrWindowsApp || cfg.installHerdrCore;
+      message = "flakelab.installHerdrWindowsApp requires installHerdrCore.";
     }
   ];
 
   # Dash-prefix drop-ins also apply to upstream's randomly named transient units.
   # UnsetEnvironment runs after its EnvironmentFile, including first-client starts.
   xdg.configFile =
-    lib.optionalAttrs installed {
+    lib.optionalAttrs cfg.installHerdrCore {
       "systemd/user/hc-serve-.service.d/10-flakelab-environment.conf".text = ''
         [Service]
         UnsetEnvironment=${lib.concatStringsSep " " identity}
@@ -127,7 +125,7 @@ in
     }
     # The Session Map mod reads `flakelab sessions --map --json`: every agent session and who
     # started which. A store link, so the Windows app's mirror (nix-herdr-windows) carries it.
-    // lib.optionalAttrs (native && app) {
+    // lib.optionalAttrs (native && cfg.installHerdrWindowsApp) {
       "herdr-app/mods/session-map".source = ../../files/herdr-app/mods/session-map;
     };
 
