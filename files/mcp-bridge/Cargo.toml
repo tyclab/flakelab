@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 futures-util = "0.3"
-nix = { version = "0.31", features = ["signal"] }
+nix = { version = "0.32", features = ["signal"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
 rmcp = { version = "3.14", default-features = false, features = ["client"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
