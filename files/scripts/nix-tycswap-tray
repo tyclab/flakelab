@@ -1,12 +1,6 @@
 #!/usr/bin/env zsh
-# The Windows tray for tycswap's dashboard, owned by the flake: installs the pinned
-# tycswap.exe under %LOCALAPPDATA%\Programs\tycswap, registers an at-logon task that
-# starts the distro and then `tycswap app --remote` against `flakelab-tycswap-app`,
-# and starts the tray only when it is not running. `flakelab update` runs `sync`
-# after every switch; `flakelab doctor` reads `status`. This side only gathers the
-# facts (exe, version, port, remote.token, distro) as Windows paths and hands them
-# to files/scripts/tycswap-tray.ps1, which PowerShell runs from a copy in
-# %LOCALAPPDATA%\Temp, removed after the run.
+# flakelab update runs sync after a switch. flakelab doctor reads status.
+# tycswap-tray.ps1 owns the Windows install, logon task and tray process.
 set -uo pipefail
 _self="flakelab tray"
 die() { print -ru2 -- "${_self}: $*"; exit 1 }
@@ -78,8 +72,9 @@ fi
 # one outright (the suite's hook). cwd /mnt/c: from ext4 PowerShell gets an unusable cwd.
 _ps="${FLAKELAB_POWERSHELL_EXE:-$(command -v powershell.exe 2> /dev/null || print -- /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe)}"
 [[ -x "${_ps}" ]] || die "powershell.exe not found - is /mnt/c mounted?"
-command -v wslpath > /dev/null 2>&1 || die "wslpath not found - not a WSL distro?"
-_w() { wslpath -w "$1" || die "wslpath -w failed for $1" }
+_wslpath="$(command -v wslpath 2> /dev/null || print -r -- /bin/wslpath)"
+[[ -x "${_wslpath}" ]] || die "wslpath missing from PATH and /bin/wslpath"
+_w() { "${_wslpath}" -w "$1" || die "wslpath -w failed for $1" }
 _win_exe="$(_w "${_exe}")" || exit 1
 
 [[ -d /mnt/c ]] && cd /mnt/c
@@ -90,7 +85,7 @@ _win_exe="$(_w "${_exe}")" || exit 1
 _cmd="$(command -v cmd.exe 2> /dev/null || print -- /mnt/c/Windows/System32/cmd.exe)"
 _win_lad="$(timeout 30 "${_cmd}" /c echo %LOCALAPPDATA% < /dev/null 2> /dev/null | tr -d '\r')"
 [[ -n "${_win_lad}" && "${_win_lad}" != *%* ]] || die "%LOCALAPPDATA% unreadable through ${_cmd}"
-_lad="$(wslpath -u "${_win_lad}")" || die "wslpath -u failed for ${_win_lad}"
+_lad="$("${_wslpath}" -u "${_win_lad}")" || die "wslpath -u failed for ${_win_lad}"
 # A random name: another distro's run (its own PIDs) may copy at the same moment.
 # zsh skips the EXIT trap on TERM, so a TERM (flakelab update stopped) exits through it.
 _copy=""
