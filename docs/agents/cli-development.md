@@ -78,7 +78,8 @@ rules and the measured behaviour the code does not show.
   `write_file(<git common dir>)` joins `permissions.allow` (`read_file`
   mounts it read-only and a commit fails on `index.lock`); one locked,
   atomic 0600 write that keeps every other key, never through `--settings`
-  (its permissions replace the user's for the session). An unreadable file
+  (its permissions replace the user's for the session). A trusted folder
+  that no longer exists is dropped in the same write. An unreadable file
   starts nothing.
 - An agy lane's environment is `agy_lane.clean_env` on both backends: the
   caller's without its agent identity, `PWD` as the trusted folder, and

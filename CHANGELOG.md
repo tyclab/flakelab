@@ -91,6 +91,8 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Changed
 
+- `flakelab.mcpBrowsers.headless` writes its snapshots and screenshots to `/tmp/flakelab-playwright-headless`. The server's default was `.playwright-mcp` in the client's working directory, so every session left files in a repository or lane folder.
+- `flakelab sessions --start agy` drops folders that no longer exist from `trustedWorkspaces` in agy's `settings.json` when it adds the lane's folder. Nothing removed a closed lane's entry before, and agy trusts whatever is created at a listed path.
 - Pin tycswap and its Windows tray to v0.31.12. **Fixed:** Dashboard login labels and move previews share the initial registry lookup per refresh even when several sessions have no saved login link. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.31.12))
 - Pin tycswap and its Windows tray to v0.31.11. **Fixed:** Dashboard refreshes reuse account eligibility and ownership checks within each update, reducing background CPU and disk reads. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.31.11))
 - Pin tycswap and its Windows tray to v0.31.10. **Fixed:** `tycswap codex purge` and `tycswap agy purge` on macOS now propagate non-`ENOENT` read errors from `sequence.json` instead of treating an unreadable registry as empty and wiping it before deleting Keychain snapshots. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.31.10))

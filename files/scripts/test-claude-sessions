@@ -1655,12 +1655,12 @@ print -r -- "${AGY_EMPTY}" > "${AGY_CAPTURE}"
 print -rl -- reply "${AGY_RULE}" "> /exit" "${AGY_RULE}" "> /exit  Exit the CLI" "esc to cancel        auto · Gemini 4 Hydrogen · low" > "${BASE}/agy-typed"
 run_agy() { OUT="$(PATH="${AGYBIN}:${PATH}" FAKE_PGREP_AGY="8800 8801" "${CMD}" "$@" 2>"${BASE}/err")"; RC=$?; ERR="$(<"${BASE}/err")"; }
 
-print -r -- '{"theme":"dark","trustedWorkspaces":["/elsewhere"]}' > "${AGYCLI}/settings.json"
+print -r -- "{\"theme\":\"dark\",\"trustedWorkspaces\":[\"/closed-lane\",\"${BASE:A}\"]}" > "${AGYCLI}/settings.json"
 print -r -- "login" > "${AGYCLI}/antigravity-oauth-token"
 run_agy --start agy "${WORK}" --prompt "go on" --model gemini-4-hydrogen-low --effort low --name agy-lane --detach
 check "--start agy exits 0" "${RC}${ERR:+ ${ERR}}" "0"
-check "its folder joins agy's trusted folders, the rest kept" "$(jq -c . "${AGYCLI}/settings.json")" \
-  "{\"theme\":\"dark\",\"trustedWorkspaces\":[\"/elsewhere\",\"${WORK:A}\"]}"
+check "its folder joins agy's trusted folders, a folder that is gone leaves, the rest kept" "$(jq -c . "${AGYCLI}/settings.json")" \
+  "{\"theme\":\"dark\",\"trustedWorkspaces\":[\"${BASE:A}\",\"${WORK:A}\"]}"
 check "settings.json stays private" "$(stat -c %a "${AGYCLI}/settings.json")" "600"
 check "the login is not touched" "$(<"${AGYCLI}/antigravity-oauth-token")" "login"
 contains "the window runs agy through the lane helper, the prompt one word" "$(<"${AGY_CREATED}")" \
