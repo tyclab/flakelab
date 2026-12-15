@@ -65,7 +65,7 @@ while (( $# )); do
       print -r -- ""
       print -r -- "  Exit status: 0 switched; 1 failed, including a switch that kept the flakelab"
       print -r -- "  input it had because Nix could not ask the repo for a newer one; 2 usage;"
-      print -r -- "  4 switched with units not running; other codes are the switch's own."
+      print -r -- "  4 switched with failed units or plugin checks. Other codes are the switch's own."
       exit 0
       ;;
     *)
@@ -594,8 +594,11 @@ esac
 _deferred="$HOME/.local/state/flakelab/activation-deferred"
 _failures="$HOME/.local/state/flakelab/activation-failures"
 
-# The switch left the activation alone: re-run it only for recorded failed/deferred steps or a unit not in effect,
-# which is what makes doctor's "Re-run: flakelab update" true. Failures warn only.
+# The new generation owns the optional checker. A no-op switch can leave an
+# active unit with missing plugin files, even when the last activation succeeded.
+_plugin_check="/etc/flakelab/check-agent-plugins"
+[[ -x "${_plugin_check}" ]] || _plugin_check=""
+_install_checked=0
 if [[ -n "${_hm_before}" && "$(_hm_stamp)" == "${_hm_before}" ]]; then
   _hm_failed=() _hm_pending=()
   [[ -s "${_failures}" ]] && _hm_failed=("${(@f)$(< "${_failures}")}")
@@ -612,12 +615,26 @@ if [[ -n "${_hm_before}" && "$(_hm_stamp)" == "${_hm_before}" ]]; then
     _hm_why="because it has not activated at all this boot"
   elif [[ "${_hm_state}" == inactive ]]; then
     _hm_why="because it is inactive"
+  elif [[ "${_hm_state}" == active && -n "${_plugin_check}" ]]; then
+    if "${_plugin_check}" check-install; then
+      _install_checked=1
+    else
+      _hm_why="to repair the agent plugin installation"
+    fi
   fi
   if [[ -n "${_hm_why}" ]]; then
     _say cyan "ℹ the switch left ${_hm_unit} alone — restarting it ${_hm_why}"
-    sudo systemctl restart "${_hm_unit}" \
-      || _say yellow "⚠ ${_hm_unit} did not restart cleanly — inspect: systemctl status ${_hm_unit}"
+    if ! sudo systemctl restart "${_hm_unit}"; then
+      _say yellow "⚠ ${_hm_unit} did not restart cleanly — inspect: systemctl status ${_hm_unit}"
+      [[ -z "${_plugin_check}" ]] || _result_rc=4
+    fi
   fi
+fi
+
+# Check after either kind of activation, including a restart that returned zero.
+if [[ -n "${_plugin_check}" && "${_install_checked}" == 0 ]] && ! "${_plugin_check}" check-install; then
+  _say yellow "⚠ agent plugin installation failed verification after activation"
+  _result_rc=4
 fi
 
 if [[ -s "${_deferred}" ]]; then
@@ -642,7 +659,10 @@ fi
 
 # Marketplace clones are runtime data: replay after every switch, skipping those this run's activation fetched.
 _claude_marketplaces="$HOME/.claude/plugins/marketplaces"
-if command -v claude > /dev/null 2>&1 && [ -d "${_claude_marketplaces}" ]; then
+if [[ -n "${_plugin_check}" ]] && ! "${_plugin_check}" check-source; then
+  _say yellow "⚠ agent plugin source check failed — skipping Claude marketplace refresh, plugin updates and permission changes"
+  _result_rc=4
+elif command -v claude > /dev/null 2>&1 && [ -d "${_claude_marketplaces}" ]; then
   _fetched=()
   [[ -s "${_fetched_log}" ]] && _fetched=("${(@f)$(< "${_fetched_log}")}")
   for _m in "${_claude_marketplaces}"/*(N/); do

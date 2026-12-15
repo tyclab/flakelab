@@ -91,6 +91,11 @@ same call. An explicit `rev` keeps that input pinned. If the combined refresh
 fails or Git falls back to a cached revision, the previous lock stays in place
 and the switch stops. For private repositories, load the SSH key before updating.
 
+An overlay can provide `/etc/flakelab/check-agent-plugins`. After the switch,
+a failed `check-install` triggers a Home Manager retry if the unit did not run.
+A failed `check-source` skips Claude refreshes and permission changes.
+An unsuccessful repair or source check leaves the update degraded (exit 4).
+
 ## Where configuration lives
 
 Your values live in the private overlay, a small flake that calls
