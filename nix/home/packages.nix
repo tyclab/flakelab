@@ -102,10 +102,7 @@ in
     ++ lib.optional cfg.installClaude pkgs.socat
     # The account switcher for Claude Code and Codex, pinned in flake.nix.
     ++ lib.optional cfg.installTycswap pkgs.tycswap
-    # The terminal runtime the Herdr app attaches to, and the app, pinned in
-    # flake.nix. The app does not open without the core.
-    ++ lib.optional (cfg.installHerdrCore || cfg.installHerdrApp) pkgs.herdr-core
-    ++ lib.optional cfg.installHerdrApp pkgs.herdr-app
+    ++ lib.optional cfg.installHerdrCore pkgs.herdr-core
     # OpenSpec CLI, pinned in flake.nix beside its generated global skills.
     ++ lib.optional cfg.openspec.enable pkgs.openspec
     ++ profilePkgs;

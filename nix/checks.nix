@@ -11,7 +11,6 @@
   tycswap,
   tycswapWindows,
   herdrCore,
-  herdrApp,
   herdrWindows,
   openspecPkg,
   openspecSkills,
@@ -87,8 +86,6 @@ in
   tycswap-windows = tycswapWindows;
   # The pinned hc fetches under its hash and answers with the pinned version.
   herdr-core = herdrCore;
-  # The pinned app fetches under its hash, finds its libraries and names its version.
-  herdr-app = herdrApp;
   herdr-windows = herdrWindows;
   nix-herdr-windows = suiteCheckWith [ pkgs.python3 ] "nix-herdr-windows";
   # The pinned OpenSpec CLI builds from its upstream flake and ships the expected skill tree.
@@ -1674,53 +1671,41 @@ in
         builtins.any (
           p: (p.pname or "") == name
         ) cfg.home-manager.users.${cfg.flakelab.username}.home.packages;
-      herdrAppOn =
+      withHerdrWindows =
+        options:
         (self.nixosConfigurations.default.extendModules {
           modules = [
             {
               flakelab = {
-                installHerdrApp = true;
-                sessionsBackend = "herdr";
-                herdrPrograms.agy = [ "custom-agy" ];
-              };
-            }
-          ];
-        }).config;
-      # On the Windows app alone, the native starts still override bare overlay commands.
-      herdrWindowsOn =
-        (self.nixosConfigurations.default.extendModules {
-          modules = [
-            {
-              flakelab = {
-                sessionsBackend = "herdr";
                 installHerdrCore = true;
                 installHerdrWindowsApp = true;
-                agy.enable = true;
-                herdrPrograms = {
-                  other-agent = [
-                    "other-agent"
-                    "--flag"
-                  ];
-                  codex = [ "mine" ];
-                  agy = [ "agy" ];
-                };
-              };
+              }
+              // options;
             }
           ];
         }).config;
+      herdrAgyOff = withHerdrWindows {
+        sessionsBackend = "herdr";
+        herdrPrograms.agy = [ "custom-agy" ];
+      };
+      # Native starts override bare overlay commands for enabled agents.
+      herdrWindowsOn = withHerdrWindows {
+        sessionsBackend = "herdr";
+        agy.enable = true;
+        herdrPrograms = {
+          other-agent = [
+            "other-agent"
+            "--flag"
+          ];
+          codex = [ "mine" ];
+          agy = [ "agy" ];
+        };
+      };
       # Without Herdr as the session host the overlay's agents are the only entries.
-      herdrProgramsOnly =
-        (self.nixosConfigurations.default.extendModules {
-          modules = [
-            {
-              flakelab = {
-                installHerdrApp = true;
-                agy.enable = true;
-                herdrPrograms.other-agent = [ "other-agent" ];
-              };
-            }
-          ];
-        }).config;
+      herdrProgramsOnly = withHerdrWindows {
+        agy.enable = true;
+        herdrPrograms.other-agent = [ "other-agent" ];
+      };
       webOn =
         system: bind:
         (system.extendModules {
@@ -1828,17 +1813,14 @@ in
       !(builtins.elem webOnLoopback.flakelab.web.port webOnLoopback.networking.firewall.allowedTCPPorts);
     assert
       !(builtins.elem webOnTunnelWsl.flakelab.web.port webOnTunnelWsl.networking.firewall.allowedTCPPorts);
-    # installHerdrApp brings the core the app does not open without, and on wsl
-    # the Start menu entry; off, the activation removes the entry it left.
-    assert hmHasPkg herdrAppOn "herdr-app" && hmHasPkg herdrAppOn "herdr-core";
-    assert !(hmHasPkg wsl "herdr-app");
-    assert nixpkgs.lib.hasInfix "/usr/share/applications/herdr-app.desktop"
-      herdrAppOn.system.activationScripts.flakelab-herdr-launcher.text;
+    assert hmHasPkg herdrWindowsOn "herdr-core" && !(hmHasPkg herdrWindowsOn "herdr-app");
+    assert !(hmHasPkg wsl "herdr-core");
+    # Upgrades must still retire the old Linux app's WSLg files.
     assert nixpkgs.lib.hasPrefix "${pkgs.coreutils}/bin/rm -f /usr/share/applications/herdr-app.desktop"
-      wsl.system.activationScripts.flakelab-herdr-launcher.text;
+      herdrWindowsOn.system.activationScripts.flakelab-herdr-launcher.text;
     assert !(vm.system.activationScripts ? flakelab-herdr-launcher);
     assert nixpkgs.lib.hasInfix ''"agy":["custom-agy"]''
-      herdrAppOn.home-manager.users.${herdrAppOn.flakelab.username}.home.activation.herdrSettings.data;
+      herdrAgyOff.home-manager.users.${herdrAgyOff.flakelab.username}.home.activation.herdrSettings.data;
     assert nixpkgs.lib.hasInfix ''"agy":["flakelab","sessions","--here","agy"]''
       herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
     assert nixpkgs.lib.hasInfix ''"--here","claude"''
