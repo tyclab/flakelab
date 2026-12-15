@@ -494,6 +494,14 @@ class SharedMcpTest(unittest.TestCase):
         self.assertEqual(env["BROWSER"], "false")
         self.assertNotIn("DEBUG", env)
 
+    def test_opted_in_helper_runs_the_bridge_with_only_the_server_name(self):
+        self.cfg["nativeServers"] = {"hub": {
+            "url": "https://hub.example.test/mcp", "helper": "fixture-helper", "bridge": "/bin/fixture-bridge",
+        }}
+        with patch.object(mcp.os, "execvpe") as execute:
+            mcp.connect(self.cfg, "hub")
+        self.assertEqual(execute.call_args.args[1], ["/bin/fixture-bridge", "hub"])
+
     def test_connect_rejects_token_env_and_unsafe_helper_native_servers(self):
         self.cfg["nativeServers"] = {
             "envonly": {"url": "https://hub.example.test/mcp", "helper": None, "tokenEnv": "KEY"},
