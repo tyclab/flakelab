@@ -1085,6 +1085,9 @@ in
       nonWorkspace = later.extendModules {
         modules = [ { flakelab.agy.allowNonWorkspaceAccess = true; } ];
       };
+      reviewPolicy = later.extendModules {
+        modules = [ { flakelab.agy.artifactReviewPolicy = "always-proceed"; } ];
+      };
       noGitGrant = later.extendModules {
         modules = [ { flakelab.agy.grantWorktreeGitDir = false; } ];
       };
@@ -1102,6 +1105,7 @@ in
       entryLater = entry "agy-settings-later-activation" later;
       entryAsking = entry "agy-settings-asking-activation" asking;
       entryAuto = entry "agy-settings-auto-activation" auto;
+      entryReviewPolicy = entry "agy-settings-review-policy-activation" reviewPolicy;
       entryNonWorkspace = entry "agy-settings-non-workspace-activation" nonWorkspace;
       entryNoGitGrant = entry "agy-settings-no-git-grant-activation" noGitGrant;
       entryOffAuto = entry "agy-settings-off-auto-activation" offAuto;
@@ -1253,6 +1257,15 @@ in
         jq -e '.allowNonWorkspaceAccess == true' "$settings" > /dev/null
         bash -euo pipefail ${entryLater}
         jq -e 'has("allowNonWorkspaceAccess") | not' "$settings" > /dev/null
+
+        echo "agy.artifactReviewPolicy sets the declared value and leaves agy's own while null"
+        fresh review-policy
+        mkdir -p "$dir"
+        echo '{"artifactReviewPolicy":"agent-decides","colorScheme":"tokyo night"}' > "$settings"
+        bash -euo pipefail ${entryLater}
+        jq -e '.artifactReviewPolicy == "agent-decides"' "$settings" > /dev/null
+        bash -euo pipefail ${entryReviewPolicy}
+        jq -e '.artifactReviewPolicy == "always-proceed" and .colorScheme == "tokyo night"' "$settings" > /dev/null
 
         echo "agySettings prunes dead tracked lane grants and retracts all tracked grants when grantWorktreeGitDir is false"
         fresh lane-grants

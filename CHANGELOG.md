@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Added
 
+- `flakelab.agy.artifactReviewPolicy` (default `null`): with `agy.enable`, activation sets `artifactReviewPolicy` in agy's `settings.json`. `always-proceed` keeps a detached lane from waiting for a review of its plan; agy documents `agent-decides` as currently the same as `asks-for-review`. `null` leaves agy's own value.
 - `flakelab.agy.rustMcpServers` selects a Nix-built stdio bridge for stateless HTTPS servers with a bearer header helper. It uses a separate process per client.
 - `flakelab.questions.nativeDialogs` keeps the question MCP out of interactive Claude and agy sessions while their launchers add it for print mode. Codex and the existing phone hooks are unchanged.
 - `flakelab update` supports an optional plugin checker to repair missing installs and skip Claude updates when the marketplace source fails verification.
