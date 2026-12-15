@@ -431,7 +431,7 @@ in
     mcpBrowsers.headless = mkOption {
       type = types.bool;
       default = false;
-      description = "Register `playwright-headless` in Claude and Codex, and as `flakelab_headless` when flakelab's agy plugin is enabled. Playwright runs a headless Chromium from nixpkgs with a fresh in-memory profile per server process on any target. It sits beside the Windows Chrome bridge (the `mcp-playwright` plugin) and changes nothing about it.";
+      description = "Register `playwright-headless` in Claude and Codex, and as `flakelab_headless` when flakelab's agy plugin is enabled. Playwright runs a headless Chromium from nixpkgs with a fresh in-memory profile per server process on any target. Its snapshots and screenshots go to `/tmp/flakelab-playwright-headless`, not to `.playwright-mcp` in the client's working directory. It sits beside the Windows Chrome bridge (the `mcp-playwright` plugin) and changes nothing about it.";
     };
 
     claudeMcpServers = mkOption {
@@ -520,6 +520,18 @@ in
       type = types.bool;
       default = false;
       description = "With agy.enable, converge allowNonWorkspaceAccess in agy's ~/.gemini/antigravity-cli/settings.json at every activation so all machines share a declared value. False (the default) removes any out-of-band allowNonWorkspaceAccess key (agy defaults to false, keeping file writes scoped to the workspace while auto mode still reads outside it); true writes allowNonWorkspaceAccess = true.";
+    };
+
+    agy.artifactReviewPolicy = mkOption {
+      type = types.nullOr (
+        types.enum [
+          "asks-for-review"
+          "agent-decides"
+          "always-proceed"
+        ]
+      );
+      default = null;
+      description = "With agy.enable, set artifactReviewPolicy in agy's ~/.gemini/antigravity-cli/settings.json at every activation: whether agy waits for a review when it asks for feedback on an artifact such as an implementation plan. `always-proceed` never waits, which a detached lane needs; agy documents `agent-decides` as currently the same as `asks-for-review`. Null (the default) leaves agy's own value.";
     };
 
     agy.grantWorktreeGitDir = mkOption {

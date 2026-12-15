@@ -135,6 +135,10 @@ let
         launchOptions.headless = true;
       };
       imageResponses = "omit";
+      # Snapshots and screenshots: the server's default is .playwright-mcp in the client's
+      # working directory, which fills repositories and lane folders. /tmp loses files unchanged
+      # for a week; a picture worth keeping is copied out by the session that took it.
+      outputDir = "/tmp/flakelab-playwright-headless";
     }
   );
   headless = pkgs.writeShellScriptBin "flakelab-playwright-headless" ''

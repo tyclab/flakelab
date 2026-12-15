@@ -371,6 +371,9 @@ in
                "del(.allowNonWorkspaceAccess)"
            }
            ${lib.optionalString cfg.agy.agentDefaults ''| if has("agentMode") and .agentMode != "auto" then .agentMode = "auto" else . end''}
+           ${lib.optionalString (
+             cfg.agy.artifactReviewPolicy != null
+           ) "| .artifactReviewPolicy = ${builtins.toJSON cfg.agy.artifactReviewPolicy}"}
          ' "$_agyIn" > "$_agyTmp" 2>/dev/null; then
         ${flakelabWarn} "$_agySettings could not be read as one JSON object whose permissions is an object and whose permissions.allow, permissions.ask and trustedWorkspaces are lists; flakelab left it as it is."
       # An unchanged file is not replaced, so a running agy's save cannot be lost to it.
