@@ -48,7 +48,8 @@ while (( $# )); do
       print -r -- "  Rebuild this distro from ${_repo} after a pre-flight: fetch --all --prune,"
       print -r -- "  pull --rebase a clean checkout that is behind its remote, and refuse one"
       print -r -- "  that is dirty or conflicts (skipped, and said so, when it has no"
-      print -r -- "  remote). A branch behind the default branch is warned about and, at a"
+      print -r -- "  remote). A path: flakelab input's own checkout gets the same pre-flight."
+      print -r -- "  A branch behind the default branch is warned about and, at a"
       print -r -- "  terminal, offered a rebase. An overlay that is a plain directory is"
       print -r -- "  made a repository first - git init, one commit, no remote - unless that"
       print -r -- "  commit would carry what the template .gitignore keeps out of git."
@@ -79,7 +80,7 @@ done
 # A clean checkout behind its upstream is pulled without asking; uncommitted changes refuse rather than autostash.
 # A conflict is aborted. FLAKELAB_STALE_OK=1 rebuilds the tree as it is.
 _nix_pull() {
-  local _dir="${_repo}" _out
+  local _dir="${1:-${_repo}}" _out
   if [[ "${FLAKELAB_STALE_OK:-}" == 1 ]]; then
     _say yellow "  FLAKELAB_STALE_OK=1 — rebuilding the stale tree as it is"
     return 0
@@ -112,9 +113,9 @@ _nix_fetch() {
 # Warn when the clone has drifted from origin, and return non-zero when a requested
 # pull failed so the caller aborts instead of rebuilding the code it replaced.
 _nix_check_remote() {
-  local _dir="${_repo}"
+  local _dir="${1:-${_repo}}"
   if [[ -n "$(git -C "$_dir" status --porcelain 2>/dev/null)" ]]; then
-    _say yellow "⚠ ${_repo} has uncommitted changes"
+    _say yellow "⚠ ${_dir} has uncommitted changes"
   fi
   if ! _nix_fetch "$_dir"; then
     # An unverified tree is not a current one: fail closed.
@@ -131,10 +132,10 @@ _nix_check_remote() {
   local _ahead=$(git -C "$_dir" rev-list --count @{u}..HEAD 2>/dev/null)
   if [[ "$_behind" -gt 0 && "$_ahead" -gt 0 ]]; then
     _say yellow "⚠ repo has diverged (${_ahead} ahead, ${_behind} behind)"
-    _nix_pull || return 1
+    _nix_pull "$_dir" || return 1
   elif [[ "$_behind" -gt 0 ]]; then
     _say yellow "⚠ repo is ${_behind} commit(s) behind remote"
-    _nix_pull || return 1
+    _nix_pull "$_dir" || return 1
   elif [[ "$_ahead" -gt 0 ]]; then
     _say cyan "ℹ repo is ${_ahead} commit(s) ahead of remote (unpushed)"
   fi
@@ -143,7 +144,7 @@ _nix_check_remote() {
 # A feature branch in sync with its upstream still misses the default branch; rebuilding from it reverts that work.
 # Declare and assign separately: `local x=$(cmd)` takes local's status and `|| return` never fires.
 _nix_check_base() {
-  local _dir="${_repo}" _default _head _behind _out
+  local _dir="${1:-${_repo}}" _default _head _behind _out
   _default="$(git -C "$_dir" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null)"
   _default="${_default#origin/}"
   if [[ -z "$_default" ]]; then
@@ -301,6 +302,26 @@ _fl_locked() {
     "${k.type or ""}|${k.path or ""}|${k.rev or ""}|${slug}|${k.narHash or ""}|${o.rev or ""}"
   ' 2> /dev/null
 }
+
+# A `path:` flakelab input is a checkout of its own that the overlay's pre-flight never reaches:
+# without this the switch rebuilds whatever it holds, however far behind its remote it is.
+_nix_preflight_input() {
+  local _ty _where _top
+  [[ -f "${_repo}/flake.lock" ]] || return 0
+  _ty="$(_fl_locked)"
+  _where="${${_ty#*|}%%|*}"
+  [[ "${_ty%%|*}" == path && -d "${_where}" ]] || return 0
+  _top="$(git -C "${_where}" rev-parse --show-toplevel 2> /dev/null)" || return 0
+  [[ "${_top:A}" == "${_repo:A}" ]] && return 0
+  if [[ -z "$(git -C "${_top}" remote 2> /dev/null)" ]]; then
+    _say cyan "ℹ flakelab checkout ${_top} has no git remote — no drift check"
+    return 0
+  fi
+  _say cyan "ℹ flakelab checkout: ${_top}"
+  _nix_check_remote "${_top}" || return 1
+  _nix_check_base "${_top}" || return 1
+}
+_nix_preflight_input || exit 1
 
 _fl_repo_path() {
   local _u="${${${1:l}%/}%.git}"

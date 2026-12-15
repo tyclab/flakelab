@@ -1295,6 +1295,61 @@ relock_between '"type":"tarball","url":"https://example.invalid/f.tar.gz","narHa
                '"type":"tarball","url":"https://example.invalid/f.tar.gz","narHash":"sha256-BBBB"'
 contains "the same hash is unchanged"       "${OUT}" "flakelab input unchanged"
 excludes "and not an update"                "${OUT}" "input updated"
+
+# The overlay's pre-flight never reached the checkout a path: input names, so the switch
+# rebuilt it however far behind it was. It gets the same checks, before the re-lock.
+# path_input <checkout>: the overlay's lock names it as its path: flakelab input.
+path_input() {
+  mk_lock_entry "\"type\":\"path\",\"path\":\"$1\",\"narHash\":\"sha256-AAAA\"" "${d}/flake.lock"
+  cp "${d}/flake.lock" "${BASE}/lock.after"
+}
+print -r -- "a path: input's checkout behind its remote is pulled before the re-lock"
+fl="$(mk_remote fl-input)"
+git clone -q "${BASE}/fl-input.git" "${BASE}/fl-input-other"
+print -r -- 'next' > "${BASE}/fl-input-other/n"
+git -C "${BASE}/fl-input-other" add -A
+git -C "${BASE}/fl-input-other" commit -q -m next
+git -C "${BASE}/fl-input-other" push -q origin main 2> /dev/null
+d="$(mk_local pathinput)"
+path_input "${fl}"
+run_update "${d}"
+check    "it switches"                      "${RC}" "0"
+contains "it names the checkout"            "${OUT}" "flakelab checkout: ${fl}"
+contains "says it is behind"                "${OUT}" "1 commit(s) behind remote"
+contains "and pulls it"                     "${OUT}" "✓ pulled --rebase"
+check    "which is now at its remote"       "$(git -C "${fl}" rev-parse HEAD)" "$(git -C "${BASE}/fl-input-other" rev-parse HEAD)"
+
+print -r -- "a dirty checkout behind its remote refuses the switch"
+git -C "${fl}" reset -q --hard HEAD~1
+print -r -- 'edit' > "${fl}/flake.nix"
+run_update "${d}"
+check    "it refuses"                       "${RC}" "1"
+check    "with no switch"                   "$(switches)" "0"
+contains "naming the checkout's changes"    "${OUT}" "uncommitted changes in ${fl}"
+FLAKELAB_STALE_OK=1 run_update "${d}"
+check    "FLAKELAB_STALE_OK=1 rebuilds it as it is" "$(switches)" "1"
+check    "with the edit kept"               "$(< "${fl}/flake.nix")" "edit"
+git -C "${fl}" checkout -q -- flake.nix
+
+print -r -- "a checkout whose remote cannot be fetched fails closed without a terminal"
+git -C "${fl}" remote set-url origin "${BASE}/nowhere.git"
+run_update "${d}"
+check    "it refuses"                       "${RC}" "1"
+check    "with no switch"                   "$(switches)" "0"
+contains "naming the checkout"              "${OUT}" "Could not fetch ${fl}"
+git -C "${fl}" remote set-url origin "${BASE}/fl-input.git"
+
+print -r -- "a checkout with no remote is named and rebuilt as it is"
+path_input "$(mk_local fl-local)"
+run_update "${d}"
+check    "it switches"                      "${RC}" "0"
+contains "saying why nothing was fetched"   "${OUT}" "flakelab checkout ${BASE}/fl-local has no git remote — no drift check"
+
+print -r -- "the overlay's own checkout as the input is not checked twice"
+path_input "${d}"
+run_update "${d}"
+check    "it switches"                      "${RC}" "0"
+excludes "with no second check"             "${OUT}" "flakelab checkout"
 unset LOCK_AFTER
 rm -f "${SHIM}/nix"
 

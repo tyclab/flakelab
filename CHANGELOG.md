@@ -222,6 +222,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Fixed
 
+- `flakelab update` now checks the flakelab checkout that a `path:` input names, as it checks the overlay's: it fetches it, pulls it with `--rebase` when it is clean and behind its remote, and refuses the switch when it is dirty and behind or cannot be fetched without a terminal (`FLAKELAB_STALE_OK=1` rebuilds it as it is). Before, only the overlay was checked, so an overlay without a remote rebuilt that checkout however far behind it was.
 - The Herdr setup example uses the overlay's `mkSystem` keys. When switching to native Windows Herdr, the sync removes a stale WSLg shortcut only if its launcher, command and description match the retired desktop entry for this distro.
 - `flakelab sessions --start agy` on the tmux backend now waits for and records the conversation ID for promptless `agy --remote-control` lanes, matching the Herdr backend.
 - With `sessionsBackend = "herdr"` and `agy.enable`, the Windows Herdr app now starts agy through `flakelab sessions --here agy`. This applies workspace trust, the configured helper path and optional Remote Control even when the overlay lists a bare `agy` command.
