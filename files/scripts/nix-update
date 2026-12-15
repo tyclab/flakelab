@@ -371,7 +371,7 @@ _fl_unchecked() {
 }
 
 # The declaration, unlike the old lock, sees a newly added input on the first update.
-# An unpinned Git source named agent-plugins opts in. A lock need not use the input name as its node ID.
+# For the named Git input report locked|requested. An explicit rev still needs fetching on first use.
 _fl_plugins() {
   FLAKELAB_LOCK="$1" FLAKELAB_OVERLAY="${_repo}/flake.nix" nix eval --raw --impure --expr '
     let
@@ -380,24 +380,22 @@ _fl_plugins() {
       file = builtins.getEnv "FLAKELAB_LOCK";
       l = builtins.fromJSON (builtins.readFile file);
       node = l.nodes.${l.root}.inputs.agent-plugins or null;
+      locked = if !builtins.pathExists file || !builtins.isString node then "none"
+               else l.nodes.${node}.locked.rev or "none";
     in
       if (src.type or "") != "git" then ""
-      else if src ? rev || i ? rev then "pinned"
-      else if !builtins.pathExists file || !builtins.isString node then "none"
-      else l.nodes.${node}.locked.rev or "none"
+      else "${locked}|${src.rev or i.rev or ""}"
   '
 }
 
 # A `path:` input's lock entry is not mutable: without a re-lock the switch silently builds the old flakelab.
 _nix_relock_flakelab() {
-  local _lock="${_repo}/flake.lock" _out _plugins="" _next _candidate="" _rc=0
+  local _lock="${_repo}/flake.lock" _out _plugins="" _pin="" _next _candidate="" _rc=0
   local -a _b _a _args=(flakelab)
   if [[ -f "${_repo}/flake.nix" ]] && grep -Fq agent-plugins "${_repo}/flake.nix"; then
     _plugins="$(_fl_plugins "${_lock}")" || return 1
-    if [[ "${_plugins}" == pinned ]]; then
-      _say yellow "⚠ agent-plugins input pinned in flake.nix — automatic refresh disabled"
-      _plugins=""
-    fi
+    _pin="${_plugins#*|}"
+    _plugins="${_plugins%%|*}"
   fi
   [[ -f "${_lock}" || -n "${_plugins}" ]] || return 0
   # `:-` on every field: the eval may yield nothing, and set -u makes an index past the end fatal.
@@ -416,6 +414,7 @@ _nix_relock_flakelab() {
       return 1
     fi
     _candidate="$(mktemp "${_repo}/.flake.lock.update.XXXXXXXX")" || return 1
+    # Name even a pinned input so Nix fetches the exact commit if the Git cache was cleared.
     _args+=(agent-plugins --output-lock-file "${_candidate}")
   fi
   _out="$(nix flake update "${_args[@]}" --flake "path:$(_url_path "${_repo}")" 2>&1)" || _rc=$?
@@ -428,12 +427,15 @@ _nix_relock_flakelab() {
         return 1
       fi
       _next="$(_fl_plugins "${_candidate}")" || return 1
-      if [[ -z "${_next}" || "${_next}" == (none|pinned) ]]; then
-        _say red "✗ missing agent-plugins revision — lock unchanged, no switch"
+      _next="${_next%%|*}"
+      if [[ -z "${_next}" || "${_next}" == none || ( -n "${_pin}" && "${_next}" != "${_pin}" ) ]]; then
+        _say red "✗ missing or incorrect agent-plugins revision — lock unchanged, no switch"
         return 1
       fi
       mv -f -- "${_candidate}" "${_lock}" || return 1
-      if [[ "${_plugins}" == "${_next}" ]]; then
+      if [[ -n "${_pin}" ]]; then
+        _say cyan "ℹ agent-plugins input pinned in flake.nix (${_next[1,7]})"
+      elif [[ "${_plugins}" == "${_next}" ]]; then
         _say cyan "ℹ agent-plugins input unchanged (${_next[1,7]})"
       else
         _say cyan "ℹ agent-plugins input updated: ${_plugins[1,7]} → ${_next[1,7]}"
