@@ -789,6 +789,15 @@ class Cli(Base):
             self.assertEqual(agy_lane.clean_env("/work")["PATH"], "/usr/bin:/tools/bin", "a path that is no list")
             self.assertTrue(agy_lane.remote_control())
 
+    def test_the_managed_agy_launcher_beats_a_session_hosts_native_binary(self):
+        launcher = self.home / ".local/share/flakelab/agy/bin"
+        launcher.mkdir(parents=True)
+        (launcher / "agy").touch(mode=0o755)
+        native = self.home / ".local/bin"
+        with patch.dict(os.environ, {"PATH": f"{native}:{launcher}:/bin"}):
+            self.assertEqual(agy_lane.clean_env("/work")["PATH"], f"{launcher}:{native}:/bin")
+        self.assertEqual(agy_lane.lane_path(None), f"{launcher}:{os.defpath}")
+
     def test_a_lane_whose_caller_has_no_path_keeps_the_default_search_path(self):
         option = self.home / ".config/flakelab/agy-lane.json"
         option.parent.mkdir(parents=True, exist_ok=True)

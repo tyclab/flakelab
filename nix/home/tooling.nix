@@ -40,8 +40,8 @@ let
       headless = mcpClients.servers.playwright-headless;
     };
 
-  # agy's sandbox re-executes agy, whose loader (nix-ld) is in /nix/store and whose
-  # NIX_LD points into /run/current-system. agy names the plugin's server flakelab_questions.
+  agyBin = "$HOME/.local/share/flakelab/agy/bin";
+  # agy's sandbox re-executes agy through nix-ld. Keep the system paths for commands it runs too.
   # agy-workaround https://github.com/google-antigravity/antigravity-cli/issues/1753: the sandbox does
   # not mount its own loader on NixOS, so both read_file rules stand in. Change back when it does: drop both.
   agyAllow = lib.unique (
@@ -173,6 +173,24 @@ in
   home.file.".gemini/config/plugins/flakelab/mcp_config.json" = lib.mkIf (agyServers != { }) {
     text = builtins.toJSON { mcpServers = agyServers; };
   };
+
+  # A sandbox can mount the store target of /run/current-system without the symlink.
+  # Give only agy the same loader as nix-ld by its store path, including on /proc/self/exe.
+  home.file.".local/share/flakelab/agy/bin/agy" = lib.mkIf cfg.agy.enable {
+    executable = true;
+    text = ''
+      #!${pkgs.runtimeShell}
+      unset NIX_LD_x86_64_linux
+      export NIX_LD=${pkgs.stdenv.cc.bintools.dynamicLinker}
+      exec "$HOME/.local/bin/agy" "$@"
+    '';
+  };
+  home.sessionPath = lib.mkBefore (lib.optional cfg.agy.enable agyBin);
+  programs.zsh.envExtra = lib.mkAfter (
+    lib.optionalString cfg.agy.enable ''
+      export PATH="${agyBin}:$PATH"
+    ''
+  );
 
   # agy updates itself in the background, as its installer says, so only a missing
   # binary is installed. The installer takes no flag but --dir and ends with a bare
