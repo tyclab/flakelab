@@ -284,19 +284,23 @@ def remote_control(home=None):
 
 
 def lane_path(path, home=None):
-    """PATH with flakelab.agy.lanePath's folders after it, none twice; None for no PATH and no folder.
+    """PATH with the managed agy launcher first and flakelab.agy.lanePath's folders last.
 
     After it, as Claude Code adds its plugins' bin folders: a lane's own commands come first.
     """
     folders = lane_options(home).get("path")
     folders = [folder for folder in folders if isinstance(folder, str) and folder] if isinstance(folders, list) else []
+    # A running session host can have ~/.local/bin ahead of the managed nix-ld launcher.
+    launcher = (home or session_map.home_dir()) / ".local/share/flakelab/agy/bin"
+    managed = os.access(launcher / "agy", os.X_OK)
     if path is None:
-        # A caller without PATH: unset stays unset, and with folders the default search path comes
-        # first. PATH="" would make the lane's folder the only place agy is looked up in.
-        if not folders:
+        # Preserve the default search path when adding folders. PATH="" would search only the cwd.
+        if not folders and not managed:
             return None
         path = os.defpath
     have = path.split(os.pathsep) if path else []
+    if managed:
+        have = [str(launcher)] + [folder for folder in have if folder != str(launcher)]
     for folder in folders:
         if folder not in have:
             have.append(folder)

@@ -431,6 +431,11 @@ Measured 2026-12-10 with agy 1.5.28.
   `nix --version`, `command -v jq` and a listing of
   `/etc/profiles/per-user/*/bin` ran inside the sandbox; the network and
   `~/.config` inside it are untested.
+- **`[nix-ld] FATAL … Posix(2)` can still occur** if the sandbox sees the
+  store target but lacks the `/run/current-system` symlink. With `agy.enable`,
+  shells and lanes launch `agy` with `NIX_LD` pointing directly to the store
+  loader. Calling `~/.local/bin/agy` explicitly bypasses this launcher. The
+  native binary still updates itself there.
 - **A merge made while agy runs takes effect later.** agy re-reads the file
   before each of its own saves and keeps what changed on disk meanwhile, so
   nothing `agy.enable` merged is lost. But a running agy keeps the rules it read
