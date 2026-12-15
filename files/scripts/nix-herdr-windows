@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -30,6 +31,57 @@ def command(*args):
 
 def wslpath(flag, path):
     return command(os.environ.get('FLAKELAB_WSLPATH') or shutil.which('wslpath') or '/bin/wslpath', flag, str(path))
+
+
+def shortcut_command(local, shortcut, *args):
+    ps = os.environ.get('FLAKELAB_POWERSHELL_EXE') or shutil.which('powershell.exe') or '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+    # PowerShell counts \\wsl.localhost as a network share: where Group Policy sets the execution
+    # policy, -ExecutionPolicy Bypass loses to it, and a non-interactive -File there is refused.
+    # A random name: another distro's run (its own PIDs) may copy at the same moment.
+    (local / 'Temp').mkdir(exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=local / 'Temp', prefix='flakelab-herdr-windows-shortcut-', suffix='.ps1')
+    script = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as copy:
+            copy.write(Path(__file__).with_name('herdr-windows-shortcut.ps1').read_bytes())
+        return command(ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', wslpath('-w', script),
+                       '-Shortcut', wslpath('-w', shortcut), *args)
+    finally:
+        script.unlink(missing_ok=True)
+
+
+def retire_wslg_shortcut(local, programs, distro, dry_run, changes):
+    desktop = os.environ.get('FLAKELAB_HERDR_RETIRED_DESKTOP')
+    if not desktop or not re.fullmatch(r'[\w-]+(?:\.[\w-]+)*', distro):
+        return
+    title = f'Herdr ({distro})'
+    link = programs / distro / (title + '.lnk')
+    if not link.is_file() or link.is_symlink() or link.parent.is_symlink():
+        return
+    # WSLg can publish the same command for an independent Linux install.
+    if os.path.lexists(desktop) or shutil.which('herdr-app'):
+        return
+    # WSLg creates this link outside our ownership record. Match the launch it generated.
+    try:
+        before = digest(link)
+        info = json.loads(shortcut_command(local, link, '-Inspect') or '{}')
+        if not (isinstance(info, dict) and isinstance(info.get('launcher'), str) and info['launcher']
+                and isinstance(info.get('target'), str) and info['launcher'].casefold() == info['target'].casefold()
+                and info.get('arguments') == f'-d {distro} --cd "~" -- herdr-app'
+                and info.get('description') == title):
+            return
+        if not before or link.is_symlink() or link.parent.is_symlink() or digest(link) != before or os.path.lexists(desktop):
+            return
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # A failed inspection of an unmanaged link must not break native sync.
+        return
+    changes.append('remove ' + str(link))
+    if not dry_run:
+        link.unlink(missing_ok=True)
+        try:
+            link.parent.rmdir()
+        except OSError:
+            pass
 
 
 def main():
@@ -143,22 +195,10 @@ def main():
             if digest(shortcut) != old.get('files', {}).get(str(shortcut)) or not shortcut.exists():
                 changes.append('create shortcut ' + str(shortcut))
                 if not args.dry_run:
-                    ps = os.environ.get('FLAKELAB_POWERSHELL_EXE') or shutil.which('powershell.exe') or '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
-                    # PowerShell counts \\wsl.localhost as a network share: where Group Policy sets the execution
-                    # policy, -ExecutionPolicy Bypass loses to it, and a non-interactive -File there is refused.
-                    # A random name: another distro's run (its own PIDs) may copy at the same moment.
-                    (local / 'Temp').mkdir(exist_ok=True)
-                    fd, name = tempfile.mkstemp(dir=local / 'Temp', prefix='flakelab-herdr-windows-shortcut-', suffix='.ps1')
-                    script = Path(name)
-                    try:
-                        with os.fdopen(fd, 'wb') as copy:
-                            copy.write(Path(__file__).with_name('herdr-windows-shortcut.ps1').read_bytes())
-                        command(ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', wslpath('-w', script),
-                                '-Shortcut', wslpath('-w', shortcut), '-Exe', wslpath('-w', program / 'herdr-app.exe'))
-                    finally:
-                        script.unlink(missing_ok=True)
+                    shortcut_command(local, shortcut, '-Exe', wslpath('-w', program / 'herdr-app.exe'))
             hashes[str(shortcut)] = digest(shortcut)
             progress['files'][str(shortcut)] = hashes[str(shortcut)]
+            retire_wslg_shortcut(local, shortcut.parent, distro, args.dry_run, changes)
     finally:
         if not args.dry_run:
             progress['directories'] = sorted(d for d in directories if Path(d).is_dir())

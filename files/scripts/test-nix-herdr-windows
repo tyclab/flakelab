@@ -47,14 +47,32 @@ class SyncTests(unittest.TestCase):
         self.write(self.dest / 'programs.json', {'programs': {'claude': {'icon': 'mine'}, 'custom': {'run': ['mine']}}})
         self.write(self.dest / 'view.json', {'app_written': True})
         stub = self.root / 'powershell'
-        stub.write_text('#!' + sys.executable + '\nimport json,sys\nfrom pathlib import Path\na=sys.argv\np=Path(a[a.index("-Shortcut")+1]); p.parent.mkdir(parents=True,exist_ok=True)\np.write_text("shortcut:"+a[a.index("-Exe")+1])\n'
-                        'f=a[a.index("-File")+1]; Path(__file__).with_suffix(".call").write_text(json.dumps([f, Path(f).read_text()]))\n'
-                        'import os,time\nos.environ.get("FAKE_PS_HANG") and time.sleep(30)\n')
+        stub.write_text('#!' + sys.executable + '''
+import json, os, sys, time
+from pathlib import Path
+a = sys.argv
+p = Path(a[a.index("-Shortcut")+1])
+if "-Inspect" in a:
+    print(p.read_text())
+    if os.environ.get("FAKE_REPLACE"):
+        p.write_text("user replacement")
+    sys.exit()
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text("shortcut:" + a[a.index("-Exe")+1])
+f = a[a.index("-File")+1]
+Path(__file__).with_suffix(".call").write_text(json.dumps([f, Path(f).read_text()]))
+os.environ.get("FAKE_PS_HANG") and time.sleep(30)
+''')
         stub.chmod(0o755)
         convert = self.root / 'wslpath'
         convert.write_text('#!' + sys.executable + '\nimport sys\nprint(sys.argv[2])\n')
         convert.chmod(0o755)
-        self.env = dict(os.environ, HOME=str(self.home), WSL_DISTRO_NAME='test-distro',
+        self.desktop = self.root / 'herdr-app.desktop'
+        self.wslg = self.shortcut.parent / 'test-distro/Herdr (test-distro).lnk'
+        self.link = dict(launcher=r'C:\Program Files\WSL\wslg.exe', target=r'C:\Program Files\WSL\wslg.exe',
+                         arguments='-d test-distro --cd "~" -- herdr-app', description='Herdr (test-distro)')
+        self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.root), WSL_DISTRO_NAME='test-distro',
+                        FLAKELAB_HERDR_RETIRED_DESKTOP=str(self.desktop),
                         FLAKELAB_HERDR_WINDOWS_PROFILE=str(self.profile), FLAKELAB_HERDR_WINDOWS_PACKAGE=str(self.pin),
                         FLAKELAB_HERDR_STORE=str(self.store), FLAKELAB_POWERSHELL_EXE=str(stub), FLAKELAB_WSLPATH=str(convert))
 
@@ -110,6 +128,65 @@ class SyncTests(unittest.TestCase):
         self.run_sync()
         self.assertEqual((self.program / 'herdr-app.exe').read_text(), 'new pin')
         self.assertEqual(json.loads((self.dest / 'settings.json').read_text())['wsl'], 'test-distro')
+
+    def test_wslg_migration(self):
+        self.write(self.wslg, self.link)
+        self.desktop.touch()
+        self.run_sync()
+        self.assertTrue(self.wslg.exists())
+        self.desktop.unlink()
+        self.env['FLAKELAB_HERDR_RETIRED_DESKTOP'] = ''
+        self.run_sync()
+        self.assertTrue(self.wslg.exists())
+        self.env['FLAKELAB_HERDR_RETIRED_DESKTOP'] = str(self.desktop)
+        self.assertIn('would remove ' + str(self.wslg), self.run_sync('--dry-run', code=1).stdout)
+        self.assertTrue(self.wslg.exists())
+        self.run_sync()
+        self.assertFalse(self.wslg.parent.exists())
+        self.assertTrue(self.shortcut.is_file())
+        self.run_sync('--dry-run')
+
+    def test_wslg_preserves_unverified_and_replaced_shortcuts(self):
+        self.run_sync()
+        for edit in [dict(target=r'C:\Other\wslg.exe'), dict(launcher=''), dict(description='custom'),
+                     dict(arguments='-d other --cd "~" -- herdr-app'), dict(arguments=self.link['arguments'] + ' --custom')]:
+            with self.subTest(edit=edit):
+                self.write(self.wslg, self.link | edit)
+                self.run_sync('--dry-run')
+                self.run_sync()
+                self.assertEqual(json.loads(self.wslg.read_text()), self.link | edit)
+        self.write(self.wslg, self.link)
+        self.env['FAKE_REPLACE'] = '1'
+        self.run_sync()
+        self.assertEqual(self.wslg.read_text(), 'user replacement')
+
+    def test_wslg_only_removes_the_verified_file(self):
+        self.write(self.wslg, self.link)
+        other = self.wslg.with_name('Other.lnk')
+        other.write_text('mine')
+        self.run_sync()
+        self.assertFalse(self.wslg.exists())
+        self.assertEqual(other.read_text(), 'mine')
+        self.wslg.symlink_to(other)
+        self.run_sync()
+        self.assertTrue(self.wslg.is_symlink())
+
+    def test_wslg_keeps_an_independent_install(self):
+        self.write(self.wslg, self.link)
+        app = self.root / 'herdr-app'
+        app.touch(mode=0o755)
+        self.run_sync()
+        self.assertTrue(self.wslg.is_file())
+
+    def test_wslg_unavailable_inspection_leaves_native_sync_working(self):
+        self.write(self.wslg, self.link)
+        self.wslg.write_text('invalid response')
+        self.run_sync()
+        self.assertTrue(self.shortcut.is_file())
+        self.assertEqual(self.wslg.read_text(), 'invalid response')
+        self.env['FLAKELAB_POWERSHELL_EXE'] = str(self.root / 'missing')
+        self.run_sync('--dry-run')
+        self.assertTrue(self.wslg.is_file())
 
     def test_option_off_preserves_user_files_fields_and_changes(self):
         self.run_sync()
