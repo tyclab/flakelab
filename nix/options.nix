@@ -522,6 +522,18 @@ in
       description = "With agy.enable, converge allowNonWorkspaceAccess in agy's ~/.gemini/antigravity-cli/settings.json at every activation so all machines share a declared value. False (the default) removes any out-of-band allowNonWorkspaceAccess key (agy defaults to false, keeping file writes scoped to the workspace while auto mode still reads outside it); true writes allowNonWorkspaceAccess = true.";
     };
 
+    agy.artifactReviewPolicy = mkOption {
+      type = types.nullOr (
+        types.enum [
+          "asks-for-review"
+          "agent-decides"
+          "always-proceed"
+        ]
+      );
+      default = null;
+      description = "With agy.enable, set artifactReviewPolicy in agy's ~/.gemini/antigravity-cli/settings.json at every activation: whether agy waits for a review when it asks for feedback on an artifact such as an implementation plan. `always-proceed` never waits, which a detached lane needs; agy documents `agent-decides` as currently the same as `asks-for-review`. Null (the default) leaves agy's own value.";
+    };
+
     agy.grantWorktreeGitDir = mkOption {
       type = types.bool;
       default = true;
