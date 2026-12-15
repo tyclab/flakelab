@@ -81,6 +81,16 @@ and the watch. The first answer wins. How it is asked depends on the client:
 - A running client keeps the server it started with: start a new client to load
   a newly deployed one.
 
+With `flakelab.questions.nativeDialogs = true;`, interactive Claude and agy
+skip the extra question server. Claude's phone hook and Codex keep working.
+Use the `claude` and `agy` launchers on PATH for print mode. The former adds
+`--mcp-config` unless `--bare` or `--strict-mcp-config` selects a minimal setup.
+With `agy.enable`, the latter adds and trusts only the exact store workspace containing the
+`flprint_questions` MCP plugin for `-p`, `--print` or `--prompt`. Invoking the
+vendor binaries directly skips these additions. Claude also skips injection
+for a private `CLAUDE_CONFIG_DIR` or simple mode. An agy `--settings` override
+that replaces permissions must provide its own question grant.
+
 `flakelab.agy.approvals = true;` (with `questions.enable`) does the same for an
 MCP tool agy would ask about in its terminal: before agy prompts, the call
 becomes a push with its arguments and **Allow once** and **Deny**. Allow once

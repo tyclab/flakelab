@@ -309,6 +309,7 @@ in
         inherit pkgs;
         cfg = self.nixosConfigurations.default.config.flakelab // {
           agy.enable = true;
+          agy.rustMcpServers = [ "helper-fixture" ];
           mcpBrowsers.headless = true;
           questions.enable = true;
           installCodex = true;
@@ -396,6 +397,20 @@ in
         nixpkgs.lib.replaceStrings [ "$HOME" ] [ "$fixtureHome" ] hm.home.activation.claudeMcpMerge.data
       );
       codexSettings = fixture.config.environment.etc."codex/config.toml".source;
+      dialogs =
+        (fixture.extendModules {
+          modules = [
+            {
+              flakelab.questions.nativeDialogs = true;
+              flakelab.agy.enable = true;
+              flakelab.installTycswap = false;
+            }
+          ];
+        }).config;
+      dialogHome = dialogs.home-manager.users.${dialogs.flakelab.username}.home;
+      dialogMerge = pkgs.writeText "mcp-dialog-activation" (
+        nixpkgs.lib.replaceStrings [ "$HOME" ] [ "$fixtureHome" ] dialogHome.activation.claudeMcpMerge.data
+      );
       headlessShell = fixture.pkgs.playwright-driver.browsersJSON.chromium-headless-shell;
     in
     assert !(headlessOnly.".gemini/config/plugins/flakelab/plugin.json".enable or false);
@@ -519,6 +534,8 @@ in
           and .nativeClientFiles.agy == $home + "/.gemini/config/mcp_config.json"
           and .nativeClientFiles.agyPlugin == $home + "/.gemini/config/plugins/flakelab/mcp_config.json"
           and .nativeServers["helper-fixture"].agyEnabled == true
+          and (.nativeServers["helper-fixture"].bridge | endswith("/bin/flakelab-mcp-bridge"))
+          and (.nativeServers["token-fixture"] | has("bridge") | not)
           and .nativeServers["token-fixture"].agyEnabled == false
           and .nativeServers["null-helper-fixture"].agyEnabled == false
           and .nativeServers["blank-helper-fixture"].agyEnabled == false' ${agyClient.settings}
@@ -526,6 +543,50 @@ in
         jq -e '.mcpServers."playwright-headless" | .type == "stdio" and (.command | endswith("/bin/flakelab-playwright-headless")) and .args == []' "$fixtureHome/.claude.json"
         toml2json ${codexSettings} | jq -e '.mcp_servers."playwright-headless".command | endswith("/bin/flakelab-playwright-headless")'
         headless="$(jq -r '.mcpServers."playwright-headless".command' "$fixtureHome/.claude.json")"
+        # Switching to native dialogs removes just the managed question registration.
+        bash -euo pipefail ${dialogMerge}
+        jq -e '.mcpServers | has("flakelab-questions") == false and has("playwright-headless") and has("fixture")' "$fixtureHome/.claude.json"
+        toml2json ${
+          dialogs.environment.etc."codex/config.toml".source
+        } | jq -e '.mcp_servers."flakelab-questions".env.FLAKELAB_QUESTIONS_AGENT == "codex"'
+        jq -e '.mcpServers | keys == ["headless"]' ${
+          dialogHome.file.".gemini/config/plugins/flakelab/mcp_config.json".source
+        }
+        grep -q 'mcp_flprint_questions_ask_question' ${
+          dialogHome.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
+        }
+        mkdir -p "$HOME/.local/bin"
+        printf '%s\n' '#!${pkgs.runtimeShell}' 'printf "%s\n" "$@"' > "$HOME/.local/bin/agy"
+        chmod +x "$HOME/.local/bin/agy"
+        ln -s agy "$HOME/.local/bin/claude"
+        agy=${dialogHome.file.".local/share/flakelab/agy/bin/agy".source}
+        claude=${dialogHome.file.".local/share/flakelab/claude/bin/claude".source}
+        for opener in xdg-open wslview; do
+          printf '%s\n' '#!${pkgs.runtimeShell}' 'exit 1' > "$HOME/.local/bin/$opener"
+          chmod +x "$HOME/.local/bin/$opener"
+        done
+        export PATH="$HOME/.local/bin:$PATH"
+        test "$("$agy" -i -p | head -1)" = "-i"
+        test "$("$agy" mcp add foo cmd -p | head -1)" = mcp
+        test "$("$agy" plugin add -- -p | head -1)" = plugin
+        test "$("$agy" --log-file -p | head -1)" = --log-file
+        test "$("$agy" -- -p | head -1)" = "--"
+        test "$("$claude" --resume id | head -1)" = "--resume"
+        "$claude" -p test > argv
+        jq -e '.mcpServers."flakelab-questions".env.FLAKELAB_QUESTIONS_AGENT == "claude"' "$(sed -n '1s/^--mcp-config=//p' argv)"
+        for flag in -p --print --prompt; do
+          "$agy" "$flag" test > argv
+          test "$(head -1 argv)" = --add-dir
+          test "$(tail -2 argv | head -1)" = "$flag"
+          plugin="$(sed -n 2p argv)/.agents/plugins/flprint"
+          jq -e '.name == "flprint"' "$plugin/plugin.json"
+          jq -e '.mcpServers.questions | .env.FLAKELAB_QUESTIONS_AGENT == "agy" and .timeoutSeconds == 1560 and .tools.ask_question.eager == true' "$plugin/mcp_config.json"
+        done
+        DRY_RUN_CMD= bash -euo pipefail ${pkgs.writeText "dialog-settings" dialogHome.activation.agySettings.data}
+        jq -e --arg dir "$(sed -n 2p argv)" '
+          (.trustedWorkspaces | index($dir)) != null and
+          (.permissions.allow | index("mcp(flprint_questions/ask_question)")) != null
+        ' "$HOME/.gemini/antigravity-cli/settings.json"
         # Hosts launch with the Chromium sandbox on; only this check turns it off,
         # because Ubuntu 23.10+ runners deny the user namespaces it needs.
         config="$(grep -o '/nix/store/[^ ]*-playwright-headless.json' "$headless")"

@@ -10,9 +10,13 @@ let
   windowsChromePath = "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe";
   # renovate: datasource=npm depName=mcp-remote
   remoteVersion = "0.18.3";
+  rustServers = cfg.agy.rustMcpServers or [ ];
+  bridge = pkgs.callPackage ./mcp-bridge.nix { };
   agyEnabled = cfg.agy.enable or false;
   agyPlugin = (cfg.questions.enable or false) || (cfg.agy.instructions or false) || agyEnabled;
   agyHeadless = agyPlugin && cfg.mcpBrowsers.headless;
+  agyPrintQuestions =
+    agyEnabled && (cfg.questions.enable or false) && (cfg.questions.nativeDialogs or false);
   settings = pkgs.writeText "flakelab-mcp.json" (
     builtins.toJSON {
       inherit remoteVersion;
@@ -33,7 +37,8 @@ let
       agy = {
         enable = agyEnabled;
         pluginServers =
-          lib.optional (cfg.questions.enable or false) "questions" ++ lib.optional agyHeadless "headless";
+          lib.optional ((cfg.questions.enable or false) && !agyPrintQuestions) "questions"
+          ++ lib.optional agyHeadless "headless";
       };
       nativeServers =
         lib.mapAttrs
@@ -65,6 +70,9 @@ let
                       == "Bearer \${${server.bearer_token_env_var}}"
                   )
                 );
+            }
+            // lib.optionalAttrs (lib.elem name rustServers) {
+              bridge = "${bridge}/bin/flakelab-mcp-bridge";
             }
           )
           (
@@ -140,6 +148,21 @@ let
     exec ${import ./node.nix pkgs}/bin/node ${playwrightMcpCli} --config ${headlessConfig} "$@"
   '';
 in
+assert lib.assertMsg (lib.all
+  (
+    name:
+    let
+      server = cfg.codexSettings.mcp_servers.${name} or { };
+    in
+    cfg.installCodex
+    && !(cfg.mcpShared.servers ? ${name})
+    && (server.enabled or true)
+    && server ? url
+    && builtins.isString (server.http_headers_helper or null)
+    && builtins.match "[[:space:]]*" server.http_headers_helper == null
+  )
+  rustServers
+) "agy.rustMcpServers: expected an enabled native HTTP helper server outside mcpShared";
 # The only check of names and ports: mcp.py reads the file these guard.
 assert lib.assertMsg (lib.all (name: builtins.match "[a-zA-Z0-9_-]+" name != null) (
   builtins.attrNames cfg.mcpShared.servers
@@ -157,7 +180,9 @@ assert lib.assertMsg (
     settings
     agyPlugin
     agyHeadless
+    agyPrintQuestions
     ;
+  agyQuestionServer = if agyPrintQuestions then "flprint_questions" else "flakelab_questions";
   servers =
     lib.mapAttrs (name: _: {
       command = "${launcher}/bin/flakelab-mcp";

@@ -26,14 +26,23 @@ let
   mcpClients = import ../mcp-clients.nix { inherit pkgs cfg; };
   questionServer = mcpClients.servers.flakelab-questions;
   scripts = import ../scripts.nix { inherit pkgs cfg; };
-  inherit (mcpClients) agyPlugin;
+  inherit (mcpClients) agyPlugin agyPrintQuestions;
+  agyQuestions = questionServer // {
+    env.FLAKELAB_QUESTIONS_AGENT = "agy";
+    timeoutSeconds = 1560;
+    tools.ask_question.eager = true;
+  };
+  # agy has no --mcp-config. Only the print process sees this immutable workspace.
+  # Use a distinct plugin name so agy also loads the global flakelab hooks.
+  printWorkspace = pkgs.runCommandLocal "agy-print" { } ''
+    plugin="$out/.agents/plugins/flprint"
+    mkdir -p "$plugin"
+    echo '{"name":"flprint","version":"1.0.0"}' > "$plugin/plugin.json"
+    echo '${builtins.toJSON { mcpServers.questions = agyQuestions; }}' > "$plugin/mcp_config.json"
+  '';
   agyServers =
-    lib.optionalAttrs cfg.questions.enable {
-      questions = questionServer // {
-        env.FLAKELAB_QUESTIONS_AGENT = "agy";
-        timeoutSeconds = 1560;
-        tools.ask_question.eager = true;
-      };
+    lib.optionalAttrs (cfg.questions.enable && !agyPrintQuestions) {
+      questions = agyQuestions;
     }
     // lib.optionalAttrs mcpClients.agyHeadless {
       # agy prefixes tool names with mcp_flakelab_<server>_. A prefix over 32 fails strict validation.
@@ -50,10 +59,14 @@ let
       "read_file(/nix)"
       "read_file(/run/current-system)"
     ]
-    ++ lib.optional cfg.questions.enable "mcp(flakelab_questions/ask_question)"
+    ++ lib.optional cfg.questions.enable "mcp(${mcpClients.agyQuestionServer}/ask_question)"
   );
   agyAsk = lib.unique cfg.agy.permissions.ask;
-  agyFolders = lib.unique cfg.agy.trustedWorkspaces;
+  # Trust only the precise immutable plugin directory. The rendered record drops
+  # its predecessor on the next switch, without trusting user projects or /nix.
+  agyFolders = lib.unique (
+    cfg.agy.trustedWorkspaces ++ lib.optional agyPrintQuestions (toString printWorkspace)
+  );
   agyAllowRecord =
     renderedRecord "agy-permissions-allow" "~/.gemini/antigravity-cli/settings.json permissions.allow"
       agyAllow;
@@ -182,6 +195,24 @@ in
       #!${pkgs.runtimeShell}
       unset NIX_LD_x86_64_linux
       export NIX_LD=${pkgs.stdenv.cc.bintools.dynamicLinker}
+      ${lib.optionalString agyPrintQuestions ''
+        print_mode() {
+          while (( $# )); do
+            case $1 in
+              --) break ;;
+              -p|--print|--prompt|-p=*|--print=*|--prompt=*) return 0 ;;
+              mcp|plugin|plugins|conversations|update|usage|acp|remote-control) return 1 ;;
+              --output-format|--input-format|--effort|--mode|--json-schema|--log-file|--print-timeout|-i|--prompt-interactive|--add-dir|--settings|--agent|--model|-r|--resume|--conversation|--project)
+                (( $# > 1 )) && shift ;;
+            esac
+            shift
+          done
+          return 1
+        }
+        if print_mode "$@"; then
+          set -- --add-dir ${printWorkspace} "$@"
+        fi
+      ''}
       exec "$HOME/.local/bin/agy" "$@"
     '';
   };

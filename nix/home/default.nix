@@ -96,6 +96,7 @@ let
   agentInstructions =
     let
       read = f: builtins.readFile ../../files/config/${f};
+      inherit (import ../mcp-clients.nix { inherit cfg pkgs; }) agyQuestionServer;
       target = read "claude/target-${cfg.target}.md";
       # Newline-terminated, or the END marker lands on the last line of the extra text.
       extra = lib.optionalString (cfg.claudeMdExtra != "") (
@@ -123,7 +124,11 @@ let
           # nothing in agy's terminal and an interactive agy asks with its own dialog. Change back when agy
           # shows an MCP dialog again: read "question-instructions.md" with a line naming the tool as
           # `mcp_flakelab_questions_ask_question`, for the terminal, the phone and the watch at once.
-          ++ lib.optional cfg.questions.enable (read "agy-question-instructions.md")
+          ++ lib.optional cfg.questions.enable (
+            builtins.replaceStrings [ "flakelab_questions" ] [ agyQuestionServer ] (
+              read "agy-question-instructions.md"
+            )
+          )
         )
       );
     };

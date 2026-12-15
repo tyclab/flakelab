@@ -60,6 +60,10 @@ class LauncherFixture(unittest.TestCase):
         self.bin = self.root / "bin"
         for folder in (self.native.parent, self.launcher.parent, self.bin):
             folder.mkdir(parents=True)
+        for name in ("xdg-open", "wslview"):
+            stub = self.bin / name
+            stub.write_text(f"#!{shutil.which('bash')}\nexit 1\n")
+            stub.chmod(0o700)
         # Like claude.nix, pin tools without changing the child's PATH.
         packaged = os.environ.get("FLAKELAB_TEST_CLAUDE_LAUNCHER")
         if packaged:
@@ -84,6 +88,7 @@ class LauncherFixture(unittest.TestCase):
         source = source.replace("#!/usr/bin/env bash", f"#!{shutil.which('bash')}")
         source = source.replace("@realpath@", shutil.which("realpath"))
         source = source.replace("@python@", sys.executable)
+        source = source.replace("@tycswap@", "true").replace("@printConfig@", str(self.root / "print.json"))
         self.launcher.write_text(source.replace("@picker@", str(picker)))
 
     def write_recorder(self, target, tool):
@@ -113,6 +118,35 @@ class LauncherFixture(unittest.TestCase):
 
 
 class ClaudeStartTests(LauncherFixture):
+    def test_questions_only_on_print_and_respect_explicit_mcp_scope(self):
+        config = self.root / "print.json"
+        config.write_text("{}")
+        for args, inject in [
+                ([], False), (["--resume", "id"], False), (["--", "-p"], False),
+                (["--system-prompt", "-p"], False), (["--bare", "-p", "one"], False),
+                (["-p", "one", "--strict-mcp-config"], False),
+                (["mcp", "add", "foo", "cmd", "-p"], False),
+                (["mcp", "add", "foo", "--", "cmd", "-p"], False),
+                (["--model", "test", "plugin", "add", "-p"], False),
+                (["--mcp-config", "-p"], False), (["--tools", "-p"], False),
+                (["--output-format", "json", "-p", "plugin"], True),
+                (["-p", "one"], True), (["two", "--print", "--mcp-config=other.json"], True)]:
+            with self.subTest(args=args):
+                result = self.run_launcher(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = ([f"--mcp-config={config}"] if inject else []) + args
+                self.assertEqual(self.calls()[-1]["argv"], expected)
+
+    def test_private_or_simple_profile_does_not_get_default_inbox(self):
+        (self.root / "print.json").write_text("{}")
+        for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SIMPLE"):
+            with self.subTest(key=key):
+                self.env[key] = "1"
+                result = self.run_launcher("-p", "one")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls()[-1]["argv"], ["-p", "one"])
+                del self.env[key]
+
     def test_routes_once_and_preserves_arguments_and_environment(self):
         args = ["--resume", "a b", "", "--bare", "quote'\"$;*", "line\nbreak"]
         self.env.update({
