@@ -437,7 +437,7 @@ in
     mcpBrowsers.headless = mkOption {
       type = types.bool;
       default = false;
-      description = "Register `playwright-headless` in Claude and Codex: Playwright's MCP server with a headless Chromium from nixpkgs, a fresh in-memory profile per server process, on any target. It sits beside the Windows Chrome bridge (the `mcp-playwright` plugin) and changes nothing about it.";
+      description = "Register `playwright-headless` in Claude and Codex, and as `flakelab_playwright-headless` when flakelab's agy plugin is enabled. Playwright runs a headless Chromium from nixpkgs with a fresh in-memory profile per server process on any target. It sits beside the Windows Chrome bridge (the `mcp-playwright` plugin) and changes nothing about it.";
     };
 
     claudeMcpServers = mkOption {

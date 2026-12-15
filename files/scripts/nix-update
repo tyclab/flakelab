@@ -58,6 +58,8 @@ while (( $# )); do
       print -r -- "  FLAKELAB_STALE_OK=1  rebuild the checkout as it is: behind, dirty, unverified,"
       print -r -- "                       or a plain directory that is to stay one"
       print -r -- ""
+      print -r -- "  Refresh flakelab and the overlay's optional agent-plugins Git input. An"
+      print -r -- "  explicit revision stays pinned. A failed plugin refresh stops the switch."
       print -r -- "  Before the re-lock, GH_TOKEN is rendered for nix (flakelab-nix-access-tokens), so"
       print -r -- "  nix asks GitHub with it; without one nix asks anonymously, and says so."
       print -r -- ""
@@ -368,21 +370,79 @@ _fl_unchecked() {
   esac
 }
 
+# The declaration, unlike the old lock, sees a newly added input on the first update.
+# An unpinned Git source named agent-plugins opts in. A lock need not use the input name as its node ID.
+_fl_plugins() {
+  FLAKELAB_LOCK="$1" FLAKELAB_OVERLAY="${_repo}/flake.nix" nix eval --raw --impure --expr '
+    let
+      i = (import (builtins.getEnv "FLAKELAB_OVERLAY")).inputs.agent-plugins or { };
+      src = if i ? url && !(i ? type) then builtins.parseFlakeRef i.url else i;
+      file = builtins.getEnv "FLAKELAB_LOCK";
+      l = builtins.fromJSON (builtins.readFile file);
+      node = l.nodes.${l.root}.inputs.agent-plugins or null;
+    in
+      if (src.type or "") != "git" then ""
+      else if src ? rev || i ? rev then "pinned"
+      else if !builtins.pathExists file || !builtins.isString node then "none"
+      else l.nodes.${node}.locked.rev or "none"
+  '
+}
+
 # A `path:` input's lock entry is not mutable: without a re-lock the switch silently builds the old flakelab.
 _nix_relock_flakelab() {
-  local _lock="${_repo}/flake.lock" _out
-  local -a _b _a
-  [[ -f "${_lock}" ]] || return 0
+  local _lock="${_repo}/flake.lock" _out _plugins="" _next _candidate="" _rc=0
+  local -a _b _a _args=(flakelab)
+  if [[ -f "${_repo}/flake.nix" ]] && grep -Fq agent-plugins "${_repo}/flake.nix"; then
+    _plugins="$(_fl_plugins "${_lock}")" || return 1
+    if [[ "${_plugins}" == pinned ]]; then
+      _say yellow "⚠ agent-plugins input pinned in flake.nix — automatic refresh disabled"
+      _plugins=""
+    fi
+  fi
+  [[ -f "${_lock}" || -n "${_plugins}" ]] || return 0
   # `:-` on every field: the eval may yield nothing, and set -u makes an index past the end fatal.
   _b=("${(@s:|:)$(_fl_locked)}")
   local _ty="${_b[1]:-}" _where="${_b[2]:-}" _rev0="${_b[3]:-}" _nar0="${_b[5]:-}"
-  [[ -n "${_ty}" ]] || return 0
+  [[ -n "${_ty}" || -n "${_plugins}" ]] || return 0
   # A `git+file:` input serves committed content only, so the edit under test may be absent.
   if [[ "${_ty}" == git && "${_b[4]:-}" == file://* ]]; then
     _say yellow "⚠ LOCAL flakelab (git+file: ${_b[4]#file://}) — only committed content is in this build"
   fi
   # Unprivileged: a root-written lock on the 9p mount breaks the operator's next `nix` command.
-  if _out="$(nix flake update flakelab --flake "path:$(_url_path "${_repo}")" 2>&1)"; then
+  if [[ -n "${_plugins}" ]]; then
+    local -x GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh ${GITNET_SSH_BASE} -o BatchMode=yes}"
+    if [[ -L "${_lock}" ]]; then
+      _say red "✗ cannot replace symlinked lock ${_lock} — no switch"
+      return 1
+    fi
+    _candidate="$(mktemp "${_repo}/.flake.lock.update.XXXXXXXX")" || return 1
+    _args+=(agent-plugins --output-lock-file "${_candidate}")
+  fi
+  _out="$(nix flake update "${_args[@]}" --flake "path:$(_url_path "${_repo}")" 2>&1)" || _rc=$?
+  if [[ -n "${_candidate}" ]]; then
+    # Git fetch errors can exit zero with a cached ref, even when the other input advanced.
+    {
+      if (( _rc )) || [[ "${_out}" == *"could not update local clone"* || "${_out}" == *"using expired cached ref"* || "${_out}" == *"unable to download"* ]]; then
+        _say red "✗ could not refresh flakelab and agent-plugins — lock unchanged, no switch"
+        print -r -- "${_out}"
+        return 1
+      fi
+      _next="$(_fl_plugins "${_candidate}")" || return 1
+      if [[ -z "${_next}" || "${_next}" == (none|pinned) ]]; then
+        _say red "✗ missing agent-plugins revision — lock unchanged, no switch"
+        return 1
+      fi
+      mv -f -- "${_candidate}" "${_lock}" || return 1
+      if [[ "${_plugins}" == "${_next}" ]]; then
+        _say cyan "ℹ agent-plugins input unchanged (${_next[1,7]})"
+      else
+        _say cyan "ℹ agent-plugins input updated: ${_plugins[1,7]} → ${_next[1,7]}"
+      fi
+    } always {
+      rm -f -- "${_candidate}"
+    }
+  fi
+  if (( !_rc )); then
     _a=("${(@s:|:)$(_fl_locked)}")
     local _rev1="${_a[3]:-}" _id1="${_a[3]:-${_a[5]:-}}"
     # A lookup that failed still exits 0: Nix warns and re-locks to its last cached answer.

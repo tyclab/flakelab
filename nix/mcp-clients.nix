@@ -11,6 +11,8 @@ let
   # renovate: datasource=npm depName=mcp-remote
   remoteVersion = "0.18.3";
   agyEnabled = cfg.agy.enable or false;
+  agyPlugin = (cfg.questions.enable or false) || (cfg.agy.instructions or false) || agyEnabled;
+  agyHeadless = agyPlugin && cfg.mcpBrowsers.headless;
   settings = pkgs.writeText "flakelab-mcp.json" (
     builtins.toJSON {
       inherit remoteVersion;
@@ -30,7 +32,9 @@ let
       # Read only: agy's own file holds what its user added, the plugin what flakelab wrote.
       agy = {
         enable = agyEnabled;
-        pluginServers = lib.optional (cfg.questions.enable or false) "questions";
+        pluginServers =
+          lib.optional (cfg.questions.enable or false) "questions"
+          ++ lib.optional agyHeadless "playwright-headless";
       };
       nativeServers =
         lib.mapAttrs
@@ -148,7 +152,13 @@ assert lib.assertMsg (
   !(cfg.mcpBrowsers.headless && cfg.mcpShared.servers ? playwright-headless)
 ) "mcpShared.servers: playwright-headless is the name mcpBrowsers.headless registers";
 {
-  inherit launcher windowsChromePath settings;
+  inherit
+    launcher
+    windowsChromePath
+    settings
+    agyPlugin
+    agyHeadless
+    ;
   servers =
     lib.mapAttrs (name: _: {
       command = "${launcher}/bin/flakelab-mcp";

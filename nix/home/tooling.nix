@@ -23,9 +23,22 @@ let
 
   inherit (cfg) bitwardenServer;
 
-  questionServer = (import ../mcp-clients.nix { inherit pkgs cfg; }).servers.flakelab-questions;
+  mcpClients = import ../mcp-clients.nix { inherit pkgs cfg; };
+  questionServer = mcpClients.servers.flakelab-questions;
   scripts = import ../scripts.nix { inherit pkgs cfg; };
-  agyPlugin = cfg.questions.enable || cfg.agy.instructions || cfg.agy.enable;
+  inherit (mcpClients) agyPlugin;
+  # The headless browser as in Claude and Codex, flakelab_playwright-headless in agy.
+  agyServers =
+    lib.optionalAttrs cfg.questions.enable {
+      questions = questionServer // {
+        env.FLAKELAB_QUESTIONS_AGENT = "agy";
+        timeoutSeconds = 1560;
+        tools.ask_question.eager = true;
+      };
+    }
+    // lib.optionalAttrs mcpClients.agyHeadless {
+      inherit (mcpClients.servers) playwright-headless;
+    };
 
   # agy's sandbox re-executes agy, whose loader (nix-ld) is in /nix/store and whose
   # NIX_LD points into /run/current-system. agy names the plugin's server flakelab_questions.
@@ -157,14 +170,8 @@ in
       };
     };
   };
-  home.file.".gemini/config/plugins/flakelab/mcp_config.json" = lib.mkIf cfg.questions.enable {
-    text = builtins.toJSON {
-      mcpServers.questions = questionServer // {
-        env.FLAKELAB_QUESTIONS_AGENT = "agy";
-        timeoutSeconds = 1560;
-        tools.ask_question.eager = true;
-      };
-    };
+  home.file.".gemini/config/plugins/flakelab/mcp_config.json" = lib.mkIf (agyServers != { }) {
+    text = builtins.toJSON { mcpServers = agyServers; };
   };
 
   # agy updates itself in the background, as its installer says, so only a missing
