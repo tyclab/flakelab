@@ -394,12 +394,12 @@ excludes "the server never printed the token" "$(<"${BASE}/server.err")" "${TOKE
 excludes "nor the terminal session" "$(<"${BASE}/server.err")" "${SID}"
 
 print -r -- ""
-print -r -- "agent_explorer unit suite"
-if PYTHONDONTWRITEBYTECODE=1 python3 -m unittest "${SCRIPT_DIR}/lib/test_agent_explorer.py" >"${BASE}/explorer.out" 2>&1; then
-  ok "test_agent_explorer.py passed"
+print -r -- "web relay and agent_explorer unit suite"
+if PYTHONDONTWRITEBYTECODE=1 python3 -m unittest "${SCRIPT_DIR}/lib/test_web.py" "${SCRIPT_DIR}/lib/test_agent_explorer.py" >"${BASE}/web-tests.out" 2>&1; then
+  ok "web relay and agent_explorer tests passed"
 else
-  bad "test_agent_explorer.py failed"
-  cat "${BASE}/explorer.out" >&2
+  bad "web relay or agent_explorer tests failed"
+  cat "${BASE}/web-tests.out" >&2
 fi
 
 print -r -- ""
