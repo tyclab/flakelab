@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Added
 
+- `flakelab.questions.nativeDialogs` keeps the question MCP out of interactive Claude and agy sessions while their launchers add it for print mode. Codex and the existing phone hooks are unchanged.
 - `flakelab update` supports an optional plugin checker to repair missing installs and skip Claude updates when the marketplace source fails verification.
 - `flakelab update` refreshes an optional `agent-plugins` Git input alongside `flakelab` unless its revision is fixed. A failed combined refresh preserves the previous lock and stops the switch.
 - `flakelab.mcpBrowsers.headless` registers `flakelab_headless` when flakelab’s agy plugin is enabled. `flakelab mcp doctor` checks its registration when agy is enabled.

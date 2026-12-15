@@ -38,9 +38,31 @@ resume_without_model() {
   [[ -n $resume ]]
 }
 
+print_questions() {
+  local print=
+  while (( $# )); do
+    case $1 in
+      --) break ;;
+      --bare|--strict-mcp-config) return 1 ;;
+      mcp|plugin|plugins|update|doctor|auth|config|install|setup-token|agents|remote-control)
+        [[ -n $print ]] || return 1 ;;
+      --output-format|--input-format|--effort|--permission-mode|--fallback-model|--add-dir|--mcp-config|--plugin-dir|--tools|--json-schema|--system-prompt|--append-system-prompt|--system-prompt-file|--append-system-prompt-file|--settings|--agent|--model|--name)
+        (( $# > 1 )) && shift ;;
+      -p|--print) print=1 ;;
+    esac
+    shift
+  done
+  [[ -n $print ]]
+}
+
+# The = form keeps the variadic --mcp-config from consuming a positional prompt.
+if [[ -f '@printConfig@' && -z ${CLAUDE_CONFIG_DIR:-} && ${CLAUDE_CODE_SIMPLE:-0} == 0 ]] && print_questions "${@:2}"; then
+  set -- "$1" "--mcp-config=@printConfig@" "${@:2}"
+fi
+
 # Keep the preexec marker in this shell only, including for the query.
 export -n FLAKELAB_CLAUDE_PROMPT_PID
-if command -v tycswap >/dev/null 2>&1; then
+if @tycswap@ && command -v tycswap >/dev/null 2>&1; then
   if [[ ${FLAKELAB_CLAUDE_PROMPT_PID:-} == "$PPID" && -t 0 && -t 1 && -t 2 &&
         ! -v CI && ! -v CLAUDECODE && ! -v CODEX_THREAD_ID &&
         ! -v TYCSWAP_NO_PROMPT && ! -v FLAKELAB_NO_PROMPT ]]; then

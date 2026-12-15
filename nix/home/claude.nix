@@ -32,7 +32,8 @@ let
 
   # A separate PATH entry leaves the official installer's self-updating symlink
   # untouched. Direct `tycswap start` recognises the launcher's marker and skips it.
-  startLauncher = installClaude && cfg.installTycswap;
+  printQuestions = cfg.questions.enable && cfg.questions.nativeDialogs;
+  startLauncher = installClaude && (cfg.installTycswap || printQuestions);
   startLauncherDir = "$HOME/.local/share/flakelab/claude/bin";
 
   # Pins live in variables so renovate.json's customManagers can see them; an inline
@@ -338,7 +339,7 @@ let
 
   # Skipped where a marketplace plugin already provides the server: two whatsapp
   # servers that can send as the user is worse than one.
-  claudeMcpServers = builtins.removeAttrs (
+  declaredServers = builtins.removeAttrs (
     lib.optionalAttrs (cfg.sessionVariables ? GRAFANA_URL && marketplaceOf "mcp-grafana" == null) {
       grafana = grafanaServer // {
         type = "stdio";
@@ -369,6 +370,16 @@ let
     ) sharedMcp.servers
     // cfg.claudeMcpServers
   ) cfg.claudeMcpDisabledServers;
+  claudeMcpServers = builtins.removeAttrs declaredServers (
+    lib.optional printQuestions "flakelab-questions"
+  );
+  printConfig = lib.optionalString (printQuestions && declaredServers ? flakelab-questions) (
+    toString (
+      pkgs.writeText "claude-print.json" (
+        builtins.toJSON { mcpServers.flakelab-questions = declaredServers.flakelab-questions; }
+      )
+    )
+  );
   claudeMcpRecord = renderedRecord "claude-mcp-servers" "~/.claude.json mcpServers" (
     builtins.attrNames claudeMcpServers
   );
@@ -398,19 +409,23 @@ in
       executable = true;
       text =
         builtins.replaceStrings
-          [ "#!/usr/bin/env bash" "@realpath@" "@python@" "@picker@" ]
+          [ "#!/usr/bin/env bash" "@realpath@" "@python@" "@picker@" "@printConfig@" "@tycswap@" ]
           [
             "#!${pkgs.bash}/bin/bash"
             "${pkgs.coreutils}/bin/realpath"
             "${pkgs.python3}/bin/python3"
             "${../../files/scripts/lib/claude-model-picker.py}"
+            printConfig
+            (lib.boolToString cfg.installTycswap)
           ]
           (builtins.readFile ../../files/scripts/claude-start-launcher);
     };
   };
   home.sessionPath = lib.mkBefore (lib.optional startLauncher startLauncherDir);
   programs.zsh.initContent = lib.mkAfter (
-    lib.optionalString startLauncher "source ${../../files/scripts/lib/claude-model-prompt.zsh}"
+    lib.optionalString (
+      installClaude && cfg.installTycswap
+    ) "source ${../../files/scripts/lib/claude-model-prompt.zsh}"
   );
   # .zshenv also prepends npm's bin directory; the launcher must win there too.
   programs.zsh.envExtra = lib.mkAfter (

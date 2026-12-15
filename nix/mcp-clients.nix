@@ -13,6 +13,8 @@ let
   agyEnabled = cfg.agy.enable or false;
   agyPlugin = (cfg.questions.enable or false) || (cfg.agy.instructions or false) || agyEnabled;
   agyHeadless = agyPlugin && cfg.mcpBrowsers.headless;
+  agyPrintQuestions =
+    agyEnabled && (cfg.questions.enable or false) && (cfg.questions.nativeDialogs or false);
   settings = pkgs.writeText "flakelab-mcp.json" (
     builtins.toJSON {
       inherit remoteVersion;
@@ -33,7 +35,8 @@ let
       agy = {
         enable = agyEnabled;
         pluginServers =
-          lib.optional (cfg.questions.enable or false) "questions" ++ lib.optional agyHeadless "headless";
+          lib.optional ((cfg.questions.enable or false) && !agyPrintQuestions) "questions"
+          ++ lib.optional agyHeadless "headless";
       };
       nativeServers =
         lib.mapAttrs
@@ -157,7 +160,9 @@ assert lib.assertMsg (
     settings
     agyPlugin
     agyHeadless
+    agyPrintQuestions
     ;
+  agyQuestionServer = if agyPrintQuestions then "flprint_questions" else "flakelab_questions";
   servers =
     lib.mapAttrs (name: _: {
       command = "${launcher}/bin/flakelab-mcp";
