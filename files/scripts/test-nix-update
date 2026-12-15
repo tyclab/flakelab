@@ -1234,7 +1234,7 @@ rm -f "${SHIM}/nix"
 # Real lock files and Git, with the SSH transport served by a local upload-pack.
 # A private Nix store keeps this offline even inside the suite's dummy store.
 plugin_updates() {
-  local d source old new tip before
+  local d pinned source old new tip before
   local -x NIX_CONFIG="store = local?root=${BASE}/store
 experimental-features = nix-command flakes
 substituters ="
@@ -1263,7 +1263,20 @@ NIX
   check    "a cold SSH failure refuses the switch" "$(switches)" "0"
   contains "and names the SSH failure" "${OUT}" "fixture SSH failed"
   contains "SSH cannot prompt" "$(< "${SHIM}/ssh-args")" "BatchMode=yes"
+
+  print -r -- "an explicit Git revision also bootstraps the lock before switching"
+  pinned="$(mk_local pinned-overlay)"
+  sed "/inputs.agent-plugins/s|ref=main|ref=main\\&rev=${old}|" "${d}/flake.nix" > "${pinned}/flake.nix"
+  : > "${SHIM}/ssh-args"
+  run_update "${pinned}"
+  check    "a cold pinned SSH failure refuses the switch" "$(switches)" "0"
+  contains "the pinned fetch cannot prompt" "$(< "${SHIM}/ssh-args")" "BatchMode=yes"
+  check    "no lock was installed" "$(print -r -- "${pinned}"/flake.lock(N))" ""
   rm -f "${SHIM}/offline"
+  run_update "${pinned}"
+  check    "the first pinned install switches" "$(switches)" "1"
+  check    "the lock contains the requested revision" "$(jq -r '.nodes."agent-plugins".locked.rev' "${pinned}/flake.lock")" "${old}"
+
   run_update "${d}"
   check    "first install switches" "${RC}" "0"
   contains "it reports the new revision" "${OUT}" "agent-plugins input updated: none → ${old[1,7]}"
@@ -1296,7 +1309,25 @@ NIX
   contains "it reports the failed refresh" "${OUT}" "lock unchanged, no switch"
   check    "the previous lock survives intact" "$(< "${d}/flake.lock")" "${before}"
   check    "no candidate remains" "$(print -r -- "${d}"/.flake.lock.update.*(N))" ""
+
+  print -r -- "a lock alone does not supply a pinned input after a cache clear"
+  XDG_CACHE_HOME="${BASE}/cold-cache" run_update "${pinned}"
+  check    "the uncached pin cannot switch offline" "$(switches)" "0"
+
+  print -r -- "changing an explicit pin requires the requested revision"
+  before="$(< "${pinned}/flake.lock")"
+  tip="$(git -C "${source}" rev-parse HEAD)"
+  sed -i "/inputs.agent-plugins/s|${old}|${tip}|" "${pinned}/flake.nix"
+  run_update "${pinned}"
+  check    "an unavailable pin fails" "${RC}" "1"
+  check    "there is no switch" "$(switches)" "0"
+  contains "the SSH failure is reported" "${OUT}" "fixture SSH failed"
+  check    "the pinned lock survives intact" "$(< "${pinned}/flake.lock")" "${before}"
+  check    "no candidate remains" "$(print -r -- "${pinned}"/.flake.lock.update.*(N))" ""
   rm -f "${SHIM}/offline"
+  run_update "${pinned}"
+  check    "the available pin switches" "${RC}" "0"
+  check    "the new pin is locked without moving other" "$(jq -r '.nodes | ."agent-plugins".locked.rev, .other.locked.rev' "${pinned}/flake.lock")" "${tip}"$'\n'"${old}"
 
   print -r -- "an explicit plugin revision stays pinned"
   sed -i "/inputs.agent-plugins/s|ref=main|ref=main\\&rev=${old}|" "${d}/flake.nix"
