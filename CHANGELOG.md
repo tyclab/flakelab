@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Added
 
+- `flakelab update` supports an optional plugin checker to repair missing installs and skip Claude updates when the marketplace source fails verification.
 - `flakelab update` refreshes an optional `agent-plugins` Git input alongside `flakelab` unless its revision is fixed. A failed combined refresh preserves the previous lock and stops the switch.
 - `flakelab.mcpBrowsers.headless` registers `flakelab_headless` when flakelab’s agy plugin is enabled. `flakelab mcp doctor` checks its registration when agy is enabled.
 - `flakelab.openspec.enable` (default `false`) and `flakelab.openspec.profile` (`"core"` or `"all"`, default `"core"`): installs the pinned OpenSpec CLI (`github:Fission-AI/OpenSpec/v2.4.1`) on `PATH` with shell completions and `OPENSPEC_TELEMETRY=0` (across login sessions, `.zshenv` and Claude Code's `settings.json`, without touching `DO_NOT_TRACK`), and installs its version-matched global workflow skills (`core`: `openspec` router plus `explore`, `propose`, `apply`, `update`, `sync` and `archive`; `all`: all 13 skills) as regular files into `~/.claude/skills` (with `installClaude`) and `~/.agents/skills` (with `installCodex` or `agy.enable`, which both Codex and agy read). Each managed directory carries a `.flakelab-managed` marker; unmanaged or symlinked paths are refused with an activation warning and disabling removes only recorded managed directories. Flake checks `openspec`, `openspec-skills-source` and `openspec-skills`.

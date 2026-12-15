@@ -26,7 +26,6 @@ unset CLAUDECODE CODEX_THREAD_ID ANTIGRAVITY_CONVERSATION_ID
 #
 
 SCRIPT_DIR="${0:A:h}"
-UPDATE="${SCRIPT_DIR}/nix-update"
 # A shell the flakelab wrappers started carries their exports; the script under
 # test reads FLAKELAB_TARGET, and every case sets what it means to.
 unset FLAKELAB_TARGET FLAKELAB_DISPATCH_DIR FLAKELAB_STATE_ROOT
@@ -40,6 +39,14 @@ excludes() { [[ "$2" != *"$3"* ]] && ok "$1" || bad "$1 (unexpected: $3)" }
 
 BASE="$(mktemp -d)"
 trap 'rm -rf "${BASE}"' EXIT
+
+# Never run the host generation's checker, even in the own-tree and terminal cases.
+UPDATE="${BASE}/files/scripts/nix-update"
+mkdir -p "${UPDATE:h}"
+ln -s "${SCRIPT_DIR}/lib" "${UPDATE:h}/lib"
+ln -s "${SCRIPT_DIR:h:h}/templates" "${BASE}/templates"
+sed 's|/etc/flakelab/check-agent-plugins|$HOME/check-agent-plugins|g' "${SCRIPT_DIR}/nix-update" > "${UPDATE}" || exit 1
+chmod +x "${UPDATE}"
 
 TOOLS="${BASE}/tools"
 mkdir -p "${TOOLS}"
@@ -67,6 +74,10 @@ fi
 if [[ -n "${SUDO_FETCHES:-}" && "$1" == nixos-rebuild ]]; then
   mkdir -p "${HOME}/.local/state/flakelab"
   print -rl -- ${=SUDO_FETCHES} >> "${HOME}/.local/state/flakelab/marketplaces-fetched"
+fi
+if [[ "$1 $2" == "systemctl restart" && -n "${REPAIR_HELPER:-}" ]]; then
+  chmod +x "${HOME}/plugin-helper"
+  exit "${REPAIR_RC:-0}"
 fi
 exit "${SUDO_RC:-0}"
 STUB
@@ -986,6 +997,62 @@ print -r -- '["Bash"]' > "${MP}/team-tools/permissions/recommended-ask.json"
 FLAKELAB_CLAUDE_MARKETPLACES=team-tools run_update "${d}"
 check    "ask is asserted"                  "$(tier ask)" '["Bash"]'
 check    "and allow beside it"              "$(tier allow)" '["Read"]'
+
+print -r -- "an overlay can check its plugin installation after the switch"
+cat > "${HOME}/check-agent-plugins" <<'STUB'
+#!/usr/bin/env zsh
+print -r -- "$1" >> "${SUDO_LOG}"
+case "$1" in
+  check-install) [[ -x "${HOME}/plugin-helper" ]] ;;
+  check-source)  [[ ! -e "${HOME}/wrong-source" ]] ;;
+  *) exit 2 ;;
+esac
+STUB
+chmod +x "${HOME}/check-agent-plugins"
+touch "${HOME}/plugin-helper"
+REPAIR_HELPER=1 run_update "${d}"
+check    "a repaired installation succeeds" "${RC}" "0"
+contains "the missing executable triggers a restart" "$(< "${SUDO_LOG}")" "systemctl restart home-manager-"
+check    "the repair is checked" "$(grep -cx check-install "${SUDO_LOG}")" "2"
+
+# Both the marketplace and the installed plugin would refresh from this source.
+mkdir -p "${MP}/team-tools"/{.claude-plugin,helper/.claude-plugin}
+print -r -- '{"plugins":[{"name":"helper","source":"./helper"}]}' > "${MP}/team-tools/.claude-plugin/marketplace.json"
+print -r -- '{"version":"2.0.0"}' > "${MP}/team-tools/helper/.claude-plugin/plugin.json"
+print -r -- '{"plugins":{"helper@team-tools":[{"version":"1.0.0"}]}}' > "${MP:h}/installed_plugins.json"
+: > "${CLAUDE_LOG}"
+run_update "${d}"
+check    "a healthy install succeeds" "${RC}" "0"
+excludes "without restarting" "$(< "${SUDO_LOG}")" "systemctl restart"
+check    "the marketplace is refreshed" "$(refreshed team-tools)" "1"
+contains "and the installed plugin" "$(< "${CLAUDE_LOG}")" "plugin update helper@team-tools"
+
+chmod -x "${HOME}/plugin-helper"
+run_update "${d}"
+check    "a successful restart that did not repair the helper is degraded" "${RC}" "4"
+STAMP_BUMP=1 run_update "${d}"
+check    "a changed unit with a broken install is degraded" "${RC}" "4"
+excludes "without a second activation" "$(< "${SUDO_LOG}")" "systemctl restart"
+FLAKELAB_BOOT_OK=1 UNIT_STATE=activating run_update "${d}"
+check    "the switch ran before the in-progress unit check" "$(switches)" "1"
+excludes "an activation in progress is left alone" "$(< "${SUDO_LOG}")" "systemctl restart"
+REPAIR_HELPER=1 REPAIR_RC=1 run_update "${d}"
+check    "a failed restart still degrades after restoring the helper" "${RC}" "4"
+
+print -r -- "a rejected source skips every Claude update and both permission tiers"
+touch "${HOME}/wrong-source"
+reset_settings
+before="$(< "${SETTINGS}")"
+: > "${CLAUDE_LOG}"
+FLAKELAB_CLAUDE_MARKETPLACES=team-tools run_update "${d}"
+check    "it exits degraded" "${RC}" "4"
+contains "it names the skipped refresh" "${OUT}" "skipping Claude marketplace"
+check    "no Claude command ran" "$(< "${CLAUDE_LOG}")" ""
+check    "settings are unchanged" "$(< "${SETTINGS}")" "${before}"
+SUDO_RC=100 run_update "${d}"
+check    "the switch failure wins" "${RC}" "100"
+excludes "without running a checker" "$(< "${SUDO_LOG}")" "check-source"
+rm -f "${HOME}/check-agent-plugins"
 rm -f "${SHIM}/claude"
 rm -rf "${HOME}/.claude"
 rm -f "${SHIM}/systemctl"
