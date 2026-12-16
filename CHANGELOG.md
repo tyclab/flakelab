@@ -92,6 +92,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Changed
 
+- Pin tycswap and its Windows tray to v0.32.0. tycswap shows when a login's browser sign-in ends. Claude Code ends a sign-in on a fixed date that using or refreshing the login does not move, and it warns only about the login in use. From 7 days before that date the dashboard, the menu, `list`, `status` and `tycswap login --list` now name each default, Fable and Mythos login of an enabled account that is about to end, and `tycswap login` (or the dashboard's **Sign in…**) renews it. `list --json`, `login --list --json` and the dashboard state carry the date as `signInEnds`. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.32.0))
 - `flakelab.mcpBrowsers.headless` writes its snapshots and screenshots to `/tmp/flakelab-playwright-headless`. The server's default was `.playwright-mcp` in the client's working directory, so every session left files in a repository or lane folder.
 - `flakelab sessions --start agy` drops folders that no longer exist from `trustedWorkspaces` in agy's `settings.json` when it adds the lane's folder. Nothing removed a closed lane's entry before, and agy trusts whatever is created at a listed path.
 - Pin tycswap and its Windows tray to v0.31.12. **Fixed:** Dashboard login labels and move previews share the initial registry lookup per refresh even when several sessions have no saved login link. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.31.12))
