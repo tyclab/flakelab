@@ -223,6 +223,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Fixed
 
+- A new OpenSpec release now opens a pull request. Renovate moves the release tag of the `openspec` input in `flake.nix` once the release is 14 days old, and the `flake re-lock` workflow adds the matching `flake.lock` to that pull request, which a person merges. Before, Renovate re-locked the tag it found, and the pin moved only by hand.
 - Renovate now tracks the `herdr-core` and `herdr-app-windows` pins in `flake.nix`, which nothing watched: both moved only by hand. It reads the version and the sha256 from the Herdr release server's `latest.json` and opens a pull request that changes both, which a person merges. The pins hold the manifest's hex `sha256` on the line after `version` instead of an SRI `hash`.
 - `flakelab update` now checks the flakelab checkout that a `path:` input names, as it checks the overlay's: it fetches it, pulls it with `--rebase` when it is clean and behind its remote, and refuses the switch when it is dirty and behind or cannot be fetched without a terminal (`FLAKELAB_STALE_OK=1` rebuilds it as it is). Before, only the overlay was checked, so an overlay without a remote rebuilt that checkout however far behind it was.
 - The Herdr setup example uses the overlay's `mkSystem` keys. When switching to native Windows Herdr, the sync removes a stale WSLg shortcut only if its launcher, command and description match the retired desktop entry for this distro.
