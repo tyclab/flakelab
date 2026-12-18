@@ -284,6 +284,27 @@ The fix is configuration (`net.ipv4.tcp_mtu_probing = 1`, an `eth0` MTU that
 matches the tunnel, or an MSS clamp on the tunnel's far end), not a per-session
 workaround.
 
+## Containers time out beside another WSL distro's Docker
+
+Every WSL 2 distro shares one network namespace: the bridges, routes and
+firewall rules of a Docker in one distro are those of every other. A Docker
+gives a new network a subnet that no route holds yet, but it restores a saved
+network on the subnet it had. After a WSL restart two Dockers can then hold the
+same subnet (`ip -4 route` lists it on two bridges), and the kernel sends the
+traffic to the bridge listed first.
+
+The WSL target sets `net.ipv4.conf.all.ignore_routes_with_linkdown`, so the
+route of a bridge without a running container (`linkdown`) is skipped. The
+setting belongs to the WSL VM: one flakelab distro sets it for every distro,
+until WSL stops. With it, a connection to an address in an idle bridge's subnet
+leaves by the default route instead of failing in WSL.
+
+It does not help while both bridges have a running container: published ports,
+container addresses and the containers' own outbound connections time out for
+the bridge listed second. Create one of the two networks again
+(`docker compose down`, then `up`, or `docker network rm` and `create`): a new
+network takes a free subnet.
+
 ## `cc1` segfaults in a Docker build
 
 `gcc: internal compiler error: Segmentation fault … cc1`, even for an empty
