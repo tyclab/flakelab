@@ -23,7 +23,8 @@
     };
     # OpenSpec CLI and its generated global workflow skills, pinned to a release tag.
     # Keeps upstream's own nixpkgs lock so its pnpmDeps FOD hash cannot drift on our
-    # nightly nixpkgs-unstable lock bumps.
+    # nightly nixpkgs-unstable lock bumps. Renovate moves the tag (renovate.json);
+    # .github/workflows/flake-relock.yml re-locks it on that pull request.
     openspec = {
       url = "github:Fission-AI/OpenSpec/v2.4.1";
     };

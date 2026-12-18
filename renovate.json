@@ -23,6 +23,9 @@
     "schedule": ["* 0-3 * * *"],
     "minimumReleaseAge": null
   },
+  "gitIgnoredAuthors": [
+    "41898282+github-actions[bot]@users.noreply.github.com"
+  ],
   "customManagers": [
     {
       "customType": "regex",
@@ -31,6 +34,15 @@
       "matchStrings": [
         "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+?)(?:\\s+versioning=(?<versioning>\\S+))?(?:\\s+extractVersion=(?<extractVersion>\\S+))?\\s*\\n[^\\n]*?\"(?<currentValue>[^\"\\s]+)\"(?:;\\n\\s*sha256 = \"(?<currentDigest>[0-9a-f]{64})\")?"
       ]
+    },
+    {
+      "customType": "regex",
+      "description": "A github flake input in flake.nix pinned to a release tag (`v` and a digit), today OpenSpec. The nix manager moves a ref only for nixpkgs and re-locks every other input at the ref it has, so a new release opened no pull request. This moves the tag; .github/workflows/flake-relock.yml adds the matching flake.lock to the pull request, and its commits carry the author gitIgnoredAuthors names, so Renovate goes on rebasing the branch.",
+      "managerFilePatterns": ["/^flake\\.nix$/"],
+      "matchStrings": [
+        "url = \"github:(?<depName>[^/\"\\s]+/[^/\"\\s]+)/(?<currentValue>v\\d[^\"\\s]*)\""
+      ],
+      "datasourceTemplate": "github-releases"
     }
   ],
   "customDatasources": {

@@ -1,0 +1,59 @@
+---
+name: flake re-lock
+
+# Renovate's regex manager moves the release tag of a flake input in flake.nix
+# (renovate.json) but cannot re-lock it, and ci.yml's lint job fails on a
+# flake.lock that no longer matches flake.nix. This run re-locks the changed
+# input and adds flake.lock to the pull request's branch. It runs again on its
+# own push, finds nothing to re-lock and ends.
+on:
+  pull_request:
+    paths: [flake.nix]
+
+# With the tyclab-release App's token (vars.RELEASE_APP_CLIENT_ID and
+# secrets.RELEASE_APP_PRIVATE_KEY) the push starts ci.yml on the re-locked
+# commit. Without the App the workflow token pushes (contents: write), and
+# GitHub starts no run for such a push: close and reopen the pull request to
+# run ci.yml on it.
+permissions:
+  contents: write
+
+concurrency:
+  group: flake-relock-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relock:
+    # Renovate's own branches only: a pull request from a fork gets no token
+    # that can push, and a person re-locks in the commit that changes flake.nix.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && startsWith(github.head_ref, 'renovate/')
+    runs-on: ubuntu-latest
+    steps:
+      - id: app
+        if: vars.RELEASE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.head_ref }}
+          token: ${{ steps.app.outputs.token || github.token }}
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      # The author is the one renovate.json names in gitIgnoredAuthors, so
+      # Renovate keeps rebasing the branch; this run re-locks it after each.
+      - run: |
+          nix flake lock
+          if git diff --quiet -- flake.lock; then
+            echo "flake.lock already matches flake.nix"
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'chore(deps): re-lock flake.lock' -- flake.lock
+          git push
