@@ -214,21 +214,25 @@
 
       # herdr-core (`hc`): the terminal runtime the Herdr app attaches to. Upstream
       # ships one static binary per release and no source tag to build from, so
-      # this is a fixed-output fetch: `hash` is the sha256 that
+      # this is a fixed-output fetch: `sha256` is the hex value that
       # https://releases.herdr.dev/core/<version>/manifest.json names for
-      # linux-x86_64 (`nix hash convert --hash-algo sha256 --to sri <hex>`). hc
-      # leaves a copy it cannot write to whoever installed it, so a bump here is
-      # the only update a box gets; checks.herdr-core fails on a stale hash.
+      # linux-x86_64. hc leaves a copy it cannot write to whoever installed it,
+      # so a bump here is the only update a box gets; checks.herdr-core fails on
+      # a stale hash. Renovate reads version and sha256 from the release
+      # server's latest.json (renovate.json, customDatasources) and moves both
+      # lines in one pull request, so they stay next to each other.
       herdrCore =
         let
+          # renovate: datasource=custom.herdr-core depName=herdr-core
           version = "0.1.22";
+          sha256 = "3054ec3992ce80c5715d721caa9dcefa6056721d15dc113f4750afce763ba5df";
         in
         pkgs.stdenvNoCC.mkDerivation {
           pname = "herdr-core";
           inherit version;
           src = pkgs.fetchurl {
             url = "https://releases.herdr.dev/core/${version}/herdr-core-linux-x86_64.tar.gz";
-            hash = "sha256-MFTsOZLOgMVxXXIcqp3O+mBWch0V3BE/R1CvznY7pd8=";
+            inherit sha256;
           };
           # The tarball has no top-level directory.
           sourceRoot = ".";
@@ -256,22 +260,27 @@
             mainProgram = "hc";
           };
         };
+      # The Windows build of the Herdr app, pinned as herdr-core is: `sha256` is
+      # the hex value https://releases.herdr.dev/app/<version>/manifest.json
+      # names for windows-x86_64, and Renovate moves it with the version.
       herdrWindows =
         let
+          # renovate: datasource=custom.herdr-app-windows depName=herdr-app-windows
           version = "0.1.20";
+          sha256 = "f6c44134449aba6faa3c50e06abd109535eaf62af48bc5b9e96565a88aa93327";
         in
         pkgs.stdenvNoCC.mkDerivation {
           pname = "herdr-app-windows";
           inherit version;
           src = pkgs.fetchurl {
             url = "https://releases.herdr.dev/app/${version}/herdr-app-windows-x86_64.tar.gz";
-            hash = "sha256-9sRBNESaum+qPFDgar0QlTXq9ir0i8W56WVlqIqpMyc=";
+            inherit sha256;
           };
           dontConfigure = true;
           dontBuild = true;
           dontFixup = true;
           # The adjacent SVG enables upstream self-update; the exe has its own icon.
-          # A bump changes version and hash; checks.herdr-windows verifies the fetch.
+          # A bump changes version and sha256; checks.herdr-windows verifies the fetch.
           installPhase = ''
             mkdir -p "$out"
             install -m644 herdr-app.exe LICENSE THIRD-PARTY-NOTICES "$out/"
