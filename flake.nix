@@ -225,8 +225,8 @@
       herdrCore =
         let
           # renovate: datasource=custom.herdr-core depName=herdr-core
-          version = "0.1.22";
-          sha256 = "3054ec3992ce80c5715d721caa9dcefa6056721d15dc113f4750afce763ba5df";
+          version = "0.1.23";
+          sha256 = "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d";
         in
         pkgs.stdenvNoCC.mkDerivation {
           pname = "herdr-core";
