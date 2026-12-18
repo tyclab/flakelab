@@ -267,8 +267,8 @@
       herdrWindows =
         let
           # renovate: datasource=custom.herdr-app-windows depName=herdr-app-windows
-          version = "0.1.20";
-          sha256 = "f6c44134449aba6faa3c50e06abd109535eaf62af48bc5b9e96565a88aa93327";
+          version = "0.1.21";
+          sha256 = "f3aa46d831b820315c5df0a07be39cbe7e88adbc0c5fbd648ab3c357806621f1";
         in
         pkgs.stdenvNoCC.mkDerivation {
           pname = "herdr-app-windows";
