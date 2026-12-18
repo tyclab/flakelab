@@ -28,6 +28,10 @@ in
     };
   };
 
+  # Every WSL 2 distro shares one network namespace. A Docker in another distro restores its networks
+  # on the subnets this one uses, and its idle bridge, routed first, took the live one's traffic.
+  boot.kernel.sysctl."net.ipv4.conf.all.ignore_routes_with_linkdown" = 1;
+
   # A clicked file path in Claude Code is selected in Explorer.
   services.dbus.packages = [ scripts.wsl-file-manager ];
 
