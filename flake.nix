@@ -126,6 +126,22 @@
               # while doCheck drops nativeCheckInputs from the closure.
               doCheck = false;
               dontUsePytestCheck = true;
+              # nixpkgs' hook template (its hook-tmpl.patch and patchShebangs) gives
+              # every hook this build's bash and this build of pre-commit to exec. Once
+              # an update replaced the build and the garbage collection took it, git
+              # refused every commit with "cannot exec .git/hooks/pre-commit". The hook
+              # runs bash and pre-commit from PATH instead; it reads no INSTALL_PYTHON,
+              # as in nixpkgs, since a bare interpreter has no pre_commit module.
+              # checks.pre-commit-hook-path covers it.
+              postFixup = (old.postFixup or "") + ''
+                tmpl=$(echo "$out"/lib/python3*/site-packages/pre_commit/resources/hook-tmpl)
+                substituteInPlace "$tmpl" --replace-fail "exec $out/bin/pre-commit " 'exec pre-commit '
+                sed -i '1s|^#!/nix/store/[^ ]*/bin/bash$|#!/usr/bin/env bash|' "$tmpl"
+                if [ "$(head -n 1 "$tmpl")" != '#!/usr/bin/env bash' ] || grep -q /nix/store "$tmpl"; then
+                  echo "pre-commit's hook template still names a store path: $tmpl" >&2
+                  exit 1
+                fi
+              '';
             });
       };
 

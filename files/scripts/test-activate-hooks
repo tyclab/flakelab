@@ -37,7 +37,9 @@ git config --global user.email "hooks@example.invalid"
 # pre-commit.com line, an INSTALL_PYTHON line naming a live interpreter);
 # FAKE_PC_FAIL makes every call fail.
 export FAKE_PC_PYTHON="$(command -v zsh)"
-export FAKE_PC_SHELL="$(command -v bash)"
+# /bin/sh is no store path, as in a hook written by a pre-commit outside the store;
+# a case that needs a pinned hook names a store path itself.
+export FAKE_PC_SHELL=/bin/sh
 cat > "${STUBS}/pre-commit" <<'STUB'
 #!/usr/bin/env zsh
 print -r -- "pre-commit $* in ${PWD:t}" >> "${CALLS}"
@@ -174,6 +176,54 @@ for broken in python executor shebang; do
   check "the repaired pair is idempotent" "${RC}" "0"
   check "a second sweep does not reinstall" "$(calls)" ""
 done
+
+print -r -- ""
+print -r -- "a hook pinned to a store path that is still there"
+STORE_SHELL="${$(command -v zsh):A}"
+if [[ "${STORE_SHELL}" != /nix/store/* ]]; then
+  ok "zsh is in no nix store on this box, so a pinned hook cannot be staged here"
+else
+  r="$(mkrepo pinned)"; : > "${r}/.pre-commit-config.yaml"
+  FAKE_PC_SHELL="${STORE_SHELL}" shims "${r}" "${FAKE_PC_PYTHON}"
+  FAKE_PC_SHELL="${STORE_SHELL}" run --repos-dir "${r}"
+  check    "exits 0" "${RC}" "0"
+  excludes "is left alone while pre-commit pins its hooks too" "${OUT}" "SHIM_REPOINTED"
+  excludes "and the probe writes into no repo of the sweep" "$(calls)" "in pinned"
+  run --repos-dir "${r}"
+  contains "is repointed once pre-commit writes hooks that do not pin" "${OUT}" "SHIM_REPOINTED ${r}"
+  check    "and the shim names no store path" "$(head -n 1 "${r}/.git/hooks/pre-push")" "#!/bin/sh"
+  run --repos-dir "${r}"
+  check    "a second sweep calls no pre-commit" "$(calls)" ""
+fi
+
+print -r -- ""
+print -r -- "a hook that execs the pre-commit on PATH"
+r="$(mkrepo onpath)"; : > "${r}/.pre-commit-config.yaml"; shims "${r}" /nix/store/gone-python3/bin/python3
+for t in pre-commit pre-push; do print -r -- 'exec pre-commit "${ARGS[@]}"' >> "${r}/.git/hooks/${t}"; done
+run --repos-dir "${r}"
+check    "exits 0" "${RC}" "0"
+check    "is not dead for an INSTALL_PYTHON it never reads" "$(calls)" ""
+r="$(mkrepo upstream)"; : > "${r}/.pre-commit-config.yaml"; shims "${r}" /nix/store/gone-python3/bin/python3
+for t in pre-commit pre-push; do
+  print -rl -- 'if [ -x "$INSTALL_PYTHON" ]; then' '    exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"' \
+    'elif command -v pre-commit > /dev/null; then' '    exec pre-commit "${ARGS[@]}"' 'fi' >> "${r}/.git/hooks/${t}"
+done
+run --repos-dir "${r}"
+contains "one that execs its INSTALL_PYTHON first is repointed when that is gone" "${OUT}" "SHIM_REPOINTED ${r}"
+
+print -r -- ""
+print -r -- "a hook of another type that pre-commit wrote"
+r="$(mkrepo msg)"; : > "${r}/.pre-commit-config.yaml"; shims "${r}" "${FAKE_PC_PYTHON}"
+cp "${r}/.git/hooks/pre-commit" "${r}/.git/hooks/commit-msg"
+sed -i '1c\#!/nix/store/gone-bash/bin/bash' "${r}/.git/hooks/commit-msg"
+print -r -- '#!/bin/sh' > "${r}/.git/hooks/post-merge"; chmod +x "${r}/.git/hooks/post-merge"
+run --repos-dir "${r}"
+check    "exits 0" "${RC}" "0"
+contains "a dead commit-msg hook is repointed beside a healthy pair" "${OUT}" "SHIM_REPOINTED ${r}"
+contains "with its type in the install, and no type pre-commit did not write" "$(calls)" "pre-commit install --overwrite -t pre-commit -t pre-push -t commit-msg in msg"
+check    "a hook pre-commit did not write is left as it was" "$(cat "${r}/.git/hooks/post-merge")" "#!/bin/sh"
+run --repos-dir "${r}"
+check    "a second sweep calls no pre-commit" "$(calls)" ""
 
 print -r -- ""
 print -r -- "a failed install is the run's failure"

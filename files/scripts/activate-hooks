@@ -2,6 +2,8 @@
 
 set -uo pipefail
 
+source "${0:A:h}/lib/precommit-hooks.zsh" || exit 1
+
 # Activate pre-commit hooks across cloned repos, in two passes: repos shipping their
 # own hooks/ directory get core.hooksPath, repos with a .pre-commit-config.yaml get
 # the framework shims installed or repointed.
@@ -52,16 +54,34 @@ pc_missing_count=0
 hooksdir_count=0
 hooksdir_set=0
 
+# Whether the pre-commit of this run writes hooks that name no store path
+# (flake.nix's preCommitOverlay), probed once with an install into a scratch
+# repository.
+installs_unpinned=""
+precommit_installs_unpinned() {
+  local probe
+  if [[ -z "$installs_unpinned" ]]; then
+    installs_unpinned=no
+    probe="$(mktemp -d)" || return 1
+    if git init -q "$probe" 2>/dev/null \
+      && ( cd "$probe" && "$PRECOMMIT" install -t pre-commit >/dev/null 2>&1 ) \
+      && [[ "$(precommit_hook_state "$probe/.git/hooks/pre-commit")" == live ]]; then
+      installs_unpinned=yes
+    fi
+    rm -rf -- "$probe"
+  fi
+  [[ "$installs_unpinned" == yes ]]
+}
+
+# A hook pinned to a store path still runs, but dies at the garbage collection
+# after the next update: it is repointed while it runs, when this pre-commit
+# writes hooks that do not pin.
 managed_shim_live() {
-  local hook="$1" interpreter install_python executor
-  [[ -x "$hook" ]] || return 1
-  interpreter=$(sed -n '1s/^#!\([^[:space:]]*\).*/\1/p' "$hook")
-  [[ "$interpreter" != /* || -x "$interpreter" ]] || return 1
-  install_python=$(sed -n 's/^INSTALL_PYTHON=//p' "$hook" | head -1)
-  [[ -z "$install_python" || -x "${(Q)install_python}" ]] || return 1
-  # Nixpkgs keeps INSTALL_PYTHON but replaces the launcher with a store exec.
-  executor=$(sed -n 's|^exec \(/nix/store/[^[:space:]]*\).*|\1|p' "$hook" | head -1)
-  [[ -z "$executor" || -x "$executor" ]]
+  case "$(precommit_hook_state "$1")" in
+    live) return 0 ;;
+    pinned) [[ -z "$PRECOMMIT" ]] || ! precommit_installs_unpinned ;;
+    *) return 1 ;;
+  esac
 }
 
 # Pass 1: repos shipping their own hooks/ directory.
@@ -119,19 +139,30 @@ while IFS= read -r config; do
     push_shim_exists=1
   fi
 
+  # The two this script installs, and any other type pre-commit wrote here (a
+  # commit-msg hook, …): that one pins and dies the same way.
+  hook_types=(pre-commit pre-push)
+  for hook_type in ${precommit_hook_types:|hook_types}; do
+    [[ "$(precommit_hook_state "$repo/.git/hooks/$hook_type")" == foreign ]] || hook_types+=("$hook_type")
+  done
+  type_args=()
+  for hook_type in $hook_types; do type_args+=(-t "$hook_type"); done
+
   # Both types must be in place, or a `stages: [pre-push]` hook silently never runs.
   # Check each hook's recorded executables, not pre-commit's current wrapper:
   # comparing paths would repoint healthy hooks on every update.
   if [[ $shim_exists -eq 1 && $push_shim_exists -eq 1 && -z "$current_hooks_path" ]]; then
-    if managed_shim_live "$repo/.git/hooks/pre-commit" && managed_shim_live "$repo/.git/hooks/pre-push"; then
-      continue
-    fi
+    shims_live=1
+    for hook_type in $hook_types; do
+      managed_shim_live "$repo/.git/hooks/$hook_type" || { shims_live=0; break }
+    done
+    (( shims_live )) && continue
     if [[ -z "$PRECOMMIT" ]]; then
       pc_missing_count=$((pc_missing_count + 1))
       print -r -- "PRECOMMIT_NOT_FOUND cannot repoint dead shim in $repo"
       continue
     fi
-    if ( cd "$repo" && "$PRECOMMIT" install --overwrite -t pre-commit -t pre-push >/dev/null ); then
+    if ( cd "$repo" && "$PRECOMMIT" install --overwrite "${type_args[@]}" >/dev/null ); then
       shim_installed=$((shim_installed + 1))
       print -r -- "SHIM_REPOINTED $repo"
     else
@@ -163,7 +194,7 @@ while IFS= read -r config; do
       install_rc=$?
     fi
   else
-    ( cd "$repo" && "$PRECOMMIT" install -t pre-commit -t pre-push >/dev/null )
+    ( cd "$repo" && "$PRECOMMIT" install "${type_args[@]}" >/dev/null )
     install_rc=$?
   fi
 
