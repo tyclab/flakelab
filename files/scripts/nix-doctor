@@ -1173,8 +1173,8 @@ if (( count > 0 )) && source "${0:A:h}/lib/precommit-hooks.zsh"; then
   for gitDir in "${gitDirs[@]}"; do
     clone="${gitDir:h}"
     [[ -n "$(git -C "${clone}" config --local --get core.hooksPath 2>/dev/null)" ]] && continue
-    for hook in "${gitDir}"/hooks/{pre-commit,pre-push}(N.); do
-      hookState="$(precommit_hook_state "${hook}")"
+    for hookType in "${precommit_hook_types[@]}"; do
+      hookState="$(precommit_hook_state "${gitDir}/hooks/${hookType}")"
       [[ "${hookState}" == foreign ]] && continue
       if [[ ! -f "${clone}/.pre-commit-config.yaml" ]]; then
         hooksOrphan+=("${clone}")
@@ -1195,7 +1195,7 @@ if (( count > 0 )) && source "${0:A:h}/lib/precommit-hooks.zsh"; then
   fi
   if (( ${#hooksOrphan} )); then
     log_warn "${#hooksOrphan} clone(s) with a pre-commit hook but no .pre-commit-config.yaml: git refuses every commit there (first: ${hooksOrphan[1]/#${HOME}/~})"
-    log_hint "in each: pre-commit uninstall -t pre-commit -t pre-push   (activate-hooks installs them again once a config is back)"
+    log_hint "in each: pre-commit uninstall -t pre-commit -t pre-push, with -t <type> for any other hook it wrote   (activate-hooks installs them again once a config is back)"
   fi
   (( ${#hooksDead} + ${#hooksPinned} + ${#hooksOrphan} )) || log_ok "pre-commit hooks under ~/git run the pre-commit on PATH"
 fi

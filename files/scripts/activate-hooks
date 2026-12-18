@@ -139,19 +139,30 @@ while IFS= read -r config; do
     push_shim_exists=1
   fi
 
+  # The two this script installs, and any other type pre-commit wrote here (a
+  # commit-msg hook, …): that one pins and dies the same way.
+  hook_types=(pre-commit pre-push)
+  for hook_type in ${precommit_hook_types:|hook_types}; do
+    [[ "$(precommit_hook_state "$repo/.git/hooks/$hook_type")" == foreign ]] || hook_types+=("$hook_type")
+  done
+  type_args=()
+  for hook_type in $hook_types; do type_args+=(-t "$hook_type"); done
+
   # Both types must be in place, or a `stages: [pre-push]` hook silently never runs.
   # Check each hook's recorded executables, not pre-commit's current wrapper:
   # comparing paths would repoint healthy hooks on every update.
   if [[ $shim_exists -eq 1 && $push_shim_exists -eq 1 && -z "$current_hooks_path" ]]; then
-    if managed_shim_live "$repo/.git/hooks/pre-commit" && managed_shim_live "$repo/.git/hooks/pre-push"; then
-      continue
-    fi
+    shims_live=1
+    for hook_type in $hook_types; do
+      managed_shim_live "$repo/.git/hooks/$hook_type" || { shims_live=0; break }
+    done
+    (( shims_live )) && continue
     if [[ -z "$PRECOMMIT" ]]; then
       pc_missing_count=$((pc_missing_count + 1))
       print -r -- "PRECOMMIT_NOT_FOUND cannot repoint dead shim in $repo"
       continue
     fi
-    if ( cd "$repo" && "$PRECOMMIT" install --overwrite -t pre-commit -t pre-push >/dev/null ); then
+    if ( cd "$repo" && "$PRECOMMIT" install --overwrite "${type_args[@]}" >/dev/null ); then
       shim_installed=$((shim_installed + 1))
       print -r -- "SHIM_REPOINTED $repo"
     else
@@ -183,7 +194,7 @@ while IFS= read -r config; do
       install_rc=$?
     fi
   else
-    ( cd "$repo" && "$PRECOMMIT" install -t pre-commit -t pre-push >/dev/null )
+    ( cd "$repo" && "$PRECOMMIT" install "${type_args[@]}" >/dev/null )
     install_rc=$?
   fi
 

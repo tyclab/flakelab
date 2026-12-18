@@ -29,3 +29,7 @@ precommit_hook_state() {
     print -r -- live
   fi
 }
+
+# The hook types `pre-commit install -t` takes; each names the file it writes.
+precommit_hook_types=(pre-commit pre-push commit-msg prepare-commit-msg pre-rebase
+                      pre-merge-commit post-checkout post-merge post-commit post-rewrite)
