@@ -1155,12 +1155,49 @@ log_head "Repos"
 # -prune stops the descent at each .git: without it find walks the internals of
 # every clone to a depth it can never match anything at. No -maxdepth: repos nest
 # as deep as the GitLab group structure goes, and a cap silently undercounts.
-count=$(find "${HOME}/git" -type d -name .git -prune -printf '.' 2>/dev/null | wc -c)
+gitDirs=(${(f)"$(find "${HOME}/git" -type d -name .git -prune 2>/dev/null)"})
+count=${#gitDirs}
 if (( count > 0 )); then
   log_ok "${count} clone(s) under ~/git"
 else
   log_fail "no clones under ~/git"
   log_hint "flakelab clone   (needs GITLAB_TOKEN, a 600 glab config and a loaded key)"
+fi
+
+# Hooks pre-commit wrote into the clones. git refuses every commit through a dead
+# one, and through one in a clone with no .pre-commit-config.yaml; a hook pinned to
+# a store path dies at the garbage collection after the update that replaced it.
+# A clone whose core.hooksPath is set does not run .git/hooks.
+if (( count > 0 )) && source "${0:A:h}/lib/precommit-hooks.zsh"; then
+  typeset -aU hooksDead hooksPinned hooksOrphan
+  for gitDir in "${gitDirs[@]}"; do
+    clone="${gitDir:h}"
+    [[ -n "$(git -C "${clone}" config --local --get core.hooksPath 2>/dev/null)" ]] && continue
+    for hook in "${gitDir}"/hooks/{pre-commit,pre-push}(N.); do
+      hookState="$(precommit_hook_state "${hook}")"
+      [[ "${hookState}" == foreign ]] && continue
+      if [[ ! -f "${clone}/.pre-commit-config.yaml" ]]; then
+        hooksOrphan+=("${clone}")
+      elif [[ "${hookState}" == dead ]]; then
+        hooksDead+=("${clone}")
+      elif [[ "${hookState}" == pinned ]]; then
+        hooksPinned+=("${clone}")
+      fi
+    done
+  done
+  if (( ${#hooksDead} )); then
+    log_warn "${#hooksDead} clone(s) with a dead pre-commit hook: git refuses every commit there (first: ${hooksDead[1]/#${HOME}/~})"
+    log_hint "flakelab activate-hooks --repos-dir ~/git"
+  fi
+  if (( ${#hooksPinned} )); then
+    log_warn "${#hooksPinned} clone(s) with a pre-commit hook pinned to a store path: it dies at the garbage collection after the next update (first: ${hooksPinned[1]/#${HOME}/~})"
+    log_hint "flakelab activate-hooks --repos-dir ~/git   (reinstalls them to run the pre-commit on PATH)"
+  fi
+  if (( ${#hooksOrphan} )); then
+    log_warn "${#hooksOrphan} clone(s) with a pre-commit hook but no .pre-commit-config.yaml: git refuses every commit there (first: ${hooksOrphan[1]/#${HOME}/~})"
+    log_hint "in each: pre-commit uninstall -t pre-commit -t pre-push   (activate-hooks installs them again once a config is back)"
+  fi
+  (( ${#hooksDead} + ${#hooksPinned} + ${#hooksOrphan} )) || log_ok "pre-commit hooks under ~/git run the pre-commit on PATH"
 fi
 
 # The overlay itself. A repository with no remote is the shape the generators

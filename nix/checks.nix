@@ -112,6 +112,43 @@ in
       '
       touch $out
     '';
+  # A hook the distro's pre-commit installs names no store path: one that did died
+  # with the build it named, and git refused every commit (flake.nix's
+  # preCommitOverlay). It runs the pre-commit on PATH, and fails without one.
+  pre-commit-hook-path =
+    let
+      pc = pkgsDev.pre-commit;
+    in
+    pkgs.runCommandLocal "flakelab-check-pre-commit-hook-path"
+      {
+        nativeBuildInputs = [
+          pkgs.git
+          pc
+        ];
+      }
+      ''
+        export HOME="$TMPDIR/home"
+        mkdir -p "$HOME"
+        git init -q "$TMPDIR/repo"
+        cd "$TMPDIR/repo"
+        pre-commit install -t pre-commit -t pre-push > /dev/null
+        for t in pre-commit pre-push; do
+          hook=".git/hooks/$t"
+          test "$(head -n 1 "$hook")" = '#!/usr/bin/env bash'
+          if grep -v '^INSTALL_PYTHON=' "$hook" | grep -q /nix/store; then
+            echo "$hook names a store path" >&2
+            exit 1
+          fi
+        done
+        printf 'repos: []\n' > .pre-commit-config.yaml
+        git add .pre-commit-config.yaml
+        ${pkgs.bash}/bin/bash .git/hooks/pre-commit
+        if PATH=${pkgs.coreutils}/bin:${pkgs.git}/bin ${pkgs.bash}/bin/bash .git/hooks/pre-commit 2> /dev/null; then
+          echo "the hook ran without a pre-commit on PATH" >&2
+          exit 1
+        fi
+        touch $out
+      '';
   # The virtualenv binary pre-commit runs for every python hook must create an
   # environment: nixpkgs' virtualenv 21.14.12 lacks the `packaging` it imports at
   # startup, so a cold hook cache died before pip ran (flake.nix's
