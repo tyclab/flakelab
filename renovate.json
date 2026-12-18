@@ -26,13 +26,27 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Track version pins in the Nix let bindings annotated with `# renovate: ...` comments: the MCP server and npm pins under nix/, and the box's Node major in nix/node.nix. Not tyclab/tycswap in flake.nix: .github/workflows/tycswap-pin.yml moves that pin with the hashes Renovate cannot compute.",
-      "managerFilePatterns": ["/^nix/.*\\.nix$/"],
+      "description": "Track version pins in the Nix let bindings annotated with `# renovate: ...` comments: the MCP server and npm pins under nix/, the box's Node major in nix/node.nix, and the herdr-core and herdr-app-windows pins in flake.nix. A hex `sha256 = \"<hex>\";` on the line after a pin is its digest and moves with the version. Not tyclab/tycswap in flake.nix: .github/workflows/tycswap-pin.yml moves that pin with the hashes Renovate cannot compute.",
+      "managerFilePatterns": ["/^flake\\.nix$/", "/^nix/.*\\.nix$/"],
       "matchStrings": [
-        "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+?)(?:\\s+versioning=(?<versioning>\\S+))?(?:\\s+extractVersion=(?<extractVersion>\\S+))?\\s*\\n[^\\n]*?\"(?<currentValue>[^\"\\s]+)\""
+        "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+?)(?:\\s+versioning=(?<versioning>\\S+))?(?:\\s+extractVersion=(?<extractVersion>\\S+))?\\s*\\n[^\\n]*?\"(?<currentValue>[^\"\\s]+)\"(?:;\\n\\s*sha256 = \"(?<currentDigest>[0-9a-f]{64})\")?"
       ]
     }
   ],
+  "customDatasources": {
+    "herdr-core": {
+      "defaultRegistryUrlTemplate": "https://releases.herdr.dev/core/latest.json",
+      "transformTemplates": [
+        "{\"releases\": [{\"version\": version, \"digest\": targets.`linux-x86_64`.sha256}]}"
+      ]
+    },
+    "herdr-app-windows": {
+      "defaultRegistryUrlTemplate": "https://releases.herdr.dev/app/latest.json",
+      "transformTemplates": [
+        "{\"releases\": [{\"version\": version, \"digest\": targets.`windows-x86_64`.sha256}]}"
+      ]
+    }
+  },
   "packageRules": [
     {
       "description": "Digest, pin, patch and minor updates merge themselves once the branch is green and up to date with main, after the 3-day minimumReleaseAge, as in the sibling repos. Majors stay PRs. platformAutomerge arms GitHub auto-merge, which main's ruleset holds until lint, test and gitleaks pass on an up-to-date branch.",
@@ -44,6 +58,12 @@
       "matchDatasources": ["github-releases"],
       "automerge": false,
       "minimumReleaseAge": "14 days"
+    },
+    {
+      "description": "The Herdr pins in flake.nix, read from the release server's latest.json: the newest version and the sha256 of the one build each pin fetches. Third-party like the release pins above, so never automerged. latest.json carries no release date, so a release age could never pass and would hold the pull request back for good.",
+      "matchDatasources": ["custom.herdr-core", "custom.herdr-app-windows"],
+      "automerge": false,
+      "minimumReleaseAge": null
     }
   ]
 }
