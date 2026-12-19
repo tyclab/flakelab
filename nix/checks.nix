@@ -1266,6 +1266,23 @@ in
           jq -e '.agentMode == "auto"' "$settings" > /dev/null
         done
 
+        echo "agy.agentDefaults removes toolPermission overrides (strict, always-proceed) and leaves non-overriding values alone"
+        for override in strict always-proceed; do
+          echo "{\"toolPermission\":\"$override\",\"colorScheme\":\"tokyo night\"}" > "$settings"
+          bash -euo pipefail ${entryLater}
+          jq -e --arg v "$override" '.toolPermission == $v' "$settings" > /dev/null
+          bash -euo pipefail ${entryAuto}
+          jq -e '(has("toolPermission") | not) and .colorScheme == "tokyo night"' "$settings" > /dev/null
+        done
+        for benign in request-review proceed-in-sandbox; do
+          echo "{\"toolPermission\":\"$benign\",\"colorScheme\":\"tokyo night\"}" > "$settings"
+          bash -euo pipefail ${entryAuto}
+          jq -e --arg v "$benign" '.toolPermission == $v' "$settings" > /dev/null
+          inode="$(stat -c %i "$settings")"
+          bash -euo pipefail ${entryAuto}
+          test "$(stat -c %i "$settings")" = "$inode"
+        done
+
         echo "unset is auto to agy, which drops an explicit auto at its start: the file as agy saves it is not rewritten"
         fresh auto-unset
         bash -euo pipefail ${entryAuto}

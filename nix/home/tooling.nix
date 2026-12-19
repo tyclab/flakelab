@@ -370,7 +370,7 @@ in
              else
                "del(.allowNonWorkspaceAccess)"
            }
-           ${lib.optionalString cfg.agy.agentDefaults ''| if has("agentMode") and .agentMode != "auto" then .agentMode = "auto" else . end''}
+           ${lib.optionalString cfg.agy.agentDefaults ''| if has("agentMode") and .agentMode != "auto" then .agentMode = "auto" else . end | if .toolPermission == "strict" or .toolPermission == "always-proceed" then del(.toolPermission) else . end''}
            ${lib.optionalString (
              cfg.agy.artifactReviewPolicy != null
            ) "| .artifactReviewPolicy = ${builtins.toJSON cfg.agy.artifactReviewPolicy}"}

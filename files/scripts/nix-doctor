@@ -127,6 +127,8 @@ CLAUDE_NATIVE="${HOME}/.local/bin/claude"
 AGY_NATIVE="${HOME}/.local/bin/agy"
 # Whether the overlay writes agy's flakelab plugin (questions.enable, agy.instructions or agy.enable); unset, it is not required.
 AGY_PLUGIN="${FLAKELAB_AGY_PLUGIN:-false}"
+# Whether the overlay converges agy to auto mode (agy.agentDefaults).
+AGY_AGENT_DEFAULTS="${FLAKELAB_AGY_AGENT_DEFAULTS:-false}"
 # The one competing install a box makes itself: ~/.npmrc's prefix.
 CLAUDE_NPM_GLOBAL="${HOME}/.npm-global/bin/claude"
 CLAUDE_REMOTE_CONTROL="${FLAKELAB_CLAUDE_REMOTE_CONTROL:-false}"
@@ -424,7 +426,7 @@ agy_native() {
 # The login token beside settings.json is never read.
 _check_agy() {
   local plugin="${HOME}/.gemini/config/plugins/flakelab" settings="${HOME}/.gemini/antigravity-cli/settings.json"
-  local rendered="${HOME}/.local/state/flakelab/activation-rendered" out err errFile rc findings line mode name key skip missing
+  local rendered="${HOME}/.local/state/flakelab/activation-rendered" out err errFile rc findings line mode name key skip missing agentMode toolPerm modeOk
   local sandbox='["read_file(/nix)","read_file(/run/current-system)"]' sandboxMissing sandboxRc
   if [[ ! -d "${plugin}" ]]; then
     if [[ "${AGY_PLUGIN}" == true ]]; then
@@ -494,6 +496,22 @@ _check_agy() {
       log_hint "flakelab update adds both (agy.enable)"
     else
       log_ok "agy's terminal sandbox may read /nix and /run/current-system, which its re-executed binary needs"
+    fi
+    if [[ "${AGY_AGENT_DEFAULTS}" == true ]]; then
+      modeOk=1
+      agentMode="$(jq -r 'if has("agentMode") | not then "auto" elif .agentMode == "auto" then "auto" else (.agentMode | tojson) end' "${settings}" 2> /dev/null)"
+      if [[ -n "${agentMode}" && "${agentMode}" != auto ]]; then
+        modeOk=0
+        log_warn "${settings} agentMode is ${agentMode}, not auto"
+        log_hint "flakelab update resets it (agy.agentDefaults)"
+      fi
+      toolPerm="$(jq -r 'if .toolPermission == "strict" or .toolPermission == "always-proceed" then .toolPermission else "" end' "${settings}" 2> /dev/null)"
+      if [[ -n "${toolPerm}" ]]; then
+        modeOk=0
+        log_warn "${settings} toolPermission is ${toolPerm}, which overrides auto mode"
+        log_hint "flakelab update removes it (agy.agentDefaults)"
+      fi
+      (( modeOk )) && log_ok "agy auto mode is active (agentMode unset or auto, no overriding toolPermission)"
     fi
   fi
   if unshare -U true > /dev/null 2>&1; then

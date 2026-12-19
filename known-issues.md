@@ -597,9 +597,11 @@ google-antigravity/antigravity-cli, read 2026-12-12 on agy 1.5.30:
   (`nix/home/tooling.nix`).
 - **#2488** (open): the terminal question dialog is reported to hang with
   Remote Control on. Not reproduced on 1.5.30 with no device connected.
-- **#2395** (open): agy's own question dialog hangs under
-  `toolPermission = always-proceed`, and through `agy acp` on 1.5.30.
-  flakelab sets neither.
+- **#2395, #2457** (open): agy's own question dialog hangs when a wildcard
+  `PreToolUse` hook returns `{"decision":"ask"}` (1.5.27–1.6.0), and through
+  `agy acp` on 1.5.30; bare `toolPermission = always-proceed` without such a
+  hook does not trigger the hang (verified on 1.6.0). flakelab writes no
+  wildcard `PreToolUse` ask hook and does not set `always-proceed`.
 
 ## Known limitations
 
