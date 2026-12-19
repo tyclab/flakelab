@@ -510,6 +510,32 @@ out="$(agy_section "${h}" FAKE_UNSHARE_RC=1)"
 contains "it warns with the cost"    "${out}" "[WARN] unshare -U true fails: agy runs without its terminal sandbox, and without auto mode"
 contains "and still says what proves it" "${out}" "only a real agy session proves its sandbox runs a command"
 
+print -r -- "agy: agy.agentDefaults checks auto mode and overriding toolPermission"
+h="$(agy_home agy-defaults)"
+settings="${h}/.gemini/antigravity-cli/settings.json"
+lacks    "off, no auto-mode line"    "$(agy_section "${h}")" "agy auto mode is active"
+out="$(agy_section "${h}" FLAKELAB_AGY_AGENT_DEFAULTS=true)"
+contains "clean settings pass"       "${out}" "[ OK ] agy auto mode is active (agentMode unset or auto, no overriding toolPermission)"
+lacks    "clean settings have no warn" "${out}" "[WARN]"
+print -r -- '{"agentMode":"plan","permissions":{"allow":["command(git status)","read_file(/nix)","read_file(/run/current-system)"],"ask":["command(git push --force)"]},"trustedWorkspaces":["/work/a"]}' > "${settings}"
+out="$(agy_section "${h}" FLAKELAB_AGY_AGENT_DEFAULTS=true)"
+contains "non-auto agentMode warns"  "${out}" "[WARN] ${settings} agentMode is \"plan\", not auto"
+contains "with the update hint"      "${out}" "flakelab update resets it (agy.agentDefaults)"
+lacks    "and no active OK line"     "${out}" "agy auto mode is active"
+print -r -- '{"agentMode":"","permissions":{"allow":["command(git status)","read_file(/nix)","read_file(/run/current-system)"],"ask":["command(git push --force)"]},"trustedWorkspaces":["/work/a"]}' > "${settings}"
+contains "empty agentMode warns"     "$(agy_section "${h}" FLAKELAB_AGY_AGENT_DEFAULTS=true)" "[WARN] ${settings} agentMode is \"\", not auto"
+for override in strict always-proceed; do
+  print -r -- "{\"toolPermission\":\"${override}\",\"permissions\":{\"allow\":[\"command(git status)\",\"read_file(/nix)\",\"read_file(/run/current-system)\"],\"ask\":[\"command(git push --force)\"]},\"trustedWorkspaces\":[\"/work/a\"]}" > "${settings}"
+  out="$(agy_section "${h}" FLAKELAB_AGY_AGENT_DEFAULTS=true)"
+  contains "${override} toolPermission warns" "${out}" "[WARN] ${settings} toolPermission is ${override}, which overrides auto mode"
+  contains "${override} gives update hint"    "${out}" "flakelab update removes it (agy.agentDefaults)"
+  lacks    "${override} has no active OK"     "${out}" "agy auto mode is active"
+done
+print -r -- '{"agentMode":"auto","toolPermission":"request-review","permissions":{"allow":["command(git status)","read_file(/nix)","read_file(/run/current-system)"],"ask":["command(git push --force)"]},"trustedWorkspaces":["/work/a"]}' > "${settings}"
+out="$(agy_section "${h}" FLAKELAB_AGY_AGENT_DEFAULTS=true)"
+contains "explicit auto + request-review passes" "${out}" "[ OK ] agy auto mode is active (agentMode unset or auto, no overriding toolPermission)"
+lacks    "with no warning"                       "${out}" "[WARN]"
+
 print -r -- "a usage error exits 2, not 1 like a failed check"
 rc=0
 env -i __ETC_ZSHENV_SOURCED=1 PATH="${TOOLS}" HOME="${BASE}/home" zsh "${DOCTOR}" --strct > /dev/null 2>&1 || rc=$?
