@@ -1,0 +1,89 @@
+# Spec Delta
+
+## Purpose
+
+Defines how the transcript secret gate preserves verified exact assistant `message.model` metadata,
+redacts every non-exempt literal and encoded occurrence without bypasses, and governs fail-closed
+one-shot archive repair.
+
+## ADDED Requirements
+
+### Requirement: Verified assistant model metadata is preserved without relaxing scanner rules
+
+`files/config/gitleaks-state.toml` SHALL stay free of model-ID allowlists. `state-gate.zsh` SHALL
+preserve an exact allowlisted model ID (`claude-mythos-5-2`) ONLY at verified Claude assistant
+`.message.model` JSON paths when flagged solely by `generic-api-key` with no overlapping
+non-exempt finding. All other occurrences—including non-model assignments, other keys, same-line
+duplicates, and shell history—SHALL remain redacted, honoring prior explicit decisions.
+
+#### Scenario: Trigger assignment redacts while assistant message.model survives intact
+
+- **WHEN** a synthetic Claude JSONL transcript contains both a non-model assignment triggering
+  `generic-api-key` on `claude-mythos-5-2` and assistant turns carrying `"model":"claude-mythos-5-2"`
+  at `.message.model`
+- **THEN** the non-model assignment is redacted with `[REDACTED:generic-api-key]` while every
+  verified assistant `.message.model` value remains `"claude-mythos-5-2"` and valid JSON
+
+#### Scenario: Same line holds verified assistant model and a second non-exempt finding
+
+- **WHEN** one assistant JSONL line holds `"model":"claude-mythos-5-2"` at `.message.model` AND an
+  identical non-metadata assignment or another real secret inside message content or tool output
+- **THEN** the non-metadata secret is redacted, `.message.model` stays `"claude-mythos-5-2"`, and
+  the resulting line parses as valid JSON
+
+#### Scenario: Suffixed model-shaped credential and other secret rules remain redacted
+
+- **WHEN** a transcript line contains a synthetic credential extending `claude-mythos-5-2` with an
+  extra high-entropy suffix (constructed at test runtime) or a non-`generic-api-key` token such as
+  a GitHub PAT
+- **THEN** `gitleaks` flags the credential and the gate redacts it before staging
+
+#### Scenario: History gating and explicit prior decisions remain unaffected
+
+- **WHEN** `gate_history_candidate` scans a shell command containing a `generic-api-key` assignment
+  with `claude-mythos-5-2`, or an explicit prior delete/keep fingerprint decision exists
+- **THEN** history redacts the finding unchanged and prior explicit decisions are honored
+
+### Requirement: Every reported literal and encoded finding fails closed
+
+`gate_scan` and `gate_redact_transcript` SHALL account for every reported finding location,
+including mixed literal and encoded (Base64, hex, percent-encoded) occurrences sharing a
+fingerprint, SHALL fail closed when any finding is unmapped (`matched != total`), when
+`gate_fingerprint` fails, or when `FLAKELAB_STATE_GATE_CONFIG` is missing, and SHALL verify that
+no non-exempt finding remains after redaction.
+
+#### Scenario: Mixed literal and Base64-encoded secret redacts both locations
+
+- **WHEN** a transcript contains a synthetic secret literally on one line and a Base64-encoded copy
+  of the same secret on another line (in either line order)
+- **THEN** `gate_redact_transcript` redacts both lines and an independent `gitleaks` rescan reports
+  zero remaining non-exempt findings
+
+#### Scenario: Partial unmapped findings refuse publication
+
+- **WHEN** `gitleaks` emits findings where at least one finding does not map to a staged source
+  file (`matched != total`)
+- **THEN** `gate_scan` fails closed and refuses to stage or publish the batch
+
+### Requirement: Archive repair is explicit, locked, preimage-checked, and restricted to assistant message.model
+
+Normal sync SHALL keep rejecting equal-line overwrites. A separate one-shot repair helper SHALL
+hold the exclusive `nix-backup` lock fatally, stage inputs and private preimages outside
+`stateRoot`, support `--dry-run`, patch ONLY verified assistant `.message.model` positions matching
+an independently re-gated original plus residual rescan, check the destination unchanged before
+same-FS atomic rename, and refuse any other delta.
+
+#### Scenario: Controlled repair restores only verified assistant message.model fields and is idempotent
+
+- **WHEN** the one-shot repair helper runs against an intact local transcript and a previously
+  redacted archive copy whose only eligible diffs are verified assistant `.message.model` fields
+- **THEN** `--dry-run` reports exact counts without writing, the live run saves a private preimage
+  outside `stateRoot` and atomically replaces only the verified `.message.model` fields, and a
+  second run is a clean no-op
+
+#### Scenario: Controlled repair refuses unrelated model fields or concurrent destination changes
+
+- **WHEN** the local original and archive copy differ on `requestedModel` (or any field outside
+  verified `.message.model`), or the destination archive changes before final rename
+- **THEN** the repair helper aborts without overwriting the archive copy, leaves the preimage
+  intact, and exits non-zero
