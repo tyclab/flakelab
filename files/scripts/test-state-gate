@@ -1,0 +1,362 @@
+#!/usr/bin/env zsh
+
+set -uo pipefail
+
+# Offline suite for the transcript secret gate and transcript-model-repair
+# against the REAL gitleaks (test-nix-backup fakes the scanner): what the gate
+# keeps and redacts depends on gitleaks' own rules, so those cases run here.
+# Every secret-shaped value is built at runtime; nothing in this file is one.
+#
+# Usage: files/scripts/test-state-gate
+
+SCRIPT_DIR="${0:A:h}"
+BACKUP="${SCRIPT_DIR}/nix-backup"
+REPAIR="${SCRIPT_DIR}/transcript-model-repair"
+GATE_CONFIG="${SCRIPT_DIR:h}/config/gitleaks-state.toml"
+typeset -i PASS=0 FAIL=0
+
+ok()   { print -r -- "  ok   $1"; (( PASS++ )); return 0 }
+bad()  { print -r -u2 -- "  FAIL $1"; (( FAIL++ )); return 0 }
+check() { [[ "$2" == "$3" ]] && ok "$1" || { bad "$1"; print -r -u2 -- "       expected: $3"; print -r -u2 -- "       actual:   $2" } }
+contains() { [[ "$2" == *"$3"* ]] && ok "$1" || { bad "$1"; print -r -u2 -- "       missing: $3" } }
+excludes() { [[ "$2" != *"$3"* ]] && ok "$1" || bad "$1 (unexpected value)" }
+same()     { cmp -s "$2" "$3" && ok "$1" || bad "$1" }
+absent()   { [[ ! -e "$2" ]] && ok "$1" || bad "$1" }
+
+print -r -- "test-state-gate"
+for tool in gitleaks jq flock; do
+  if ! command -v "${tool}" > /dev/null 2>&1; then
+    print -r -- "  skip (${tool} is not on PATH)"
+    exit 0
+  fi
+done
+
+BASE="$(mktemp -d)"
+trap 'rm -rf "${BASE}"' EXIT
+
+M="claude-mythos-5-2"
+PH="[REDACTED:generic-api-key]"
+rnd() { head -c 96 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c "$1" }
+SUFFIX="$(rnd 20)"
+PAT="gh""p_$(rnd 36)"
+OTHER="$(rnd 28)"
+
+# fixture <name>: payload root, home, state root; one Claude project in the
+# home (SLUG_HOME) and its state-root twin (SLUG_STATE); LIVE the transcript.
+fixture() {
+  FIX_ROOT="${BASE}/$1/config"
+  FIX_HOME="${BASE}/$1/home"
+  FIX_STATE="${BASE}/$1/state"
+  SLUG_HOME="${FIX_HOME}/.claude/projects/some-slug"
+  SLUG_STATE="${FIX_STATE}/claude/projects/some-slug"
+  LIVE="${SLUG_HOME}/abc.jsonl"
+  PUSHED="${SLUG_STATE}/abc.jsonl"
+  FIX_HELD="${FIX_HOME}/.local/state/flakelab/state-gate/held.jsonl"
+  WORK="${FIX_HOME}/.local/state/flakelab/transcript-model-repair"
+  rm -rf "${BASE}/$1"
+  mkdir -p "${FIX_ROOT}/instances/TestDistro/shell" "${FIX_ROOT}/shared/shell" "${SLUG_HOME}" "${FIX_STATE}"
+  print -r -- ": 1000:0;ls" > "${FIX_HOME}/.zsh_history"
+}
+
+typeset -i RC=0
+OUT=""
+run_backup() {
+  OUT="$(FLAKELAB_BACKUP_ROOT="${FIX_ROOT}" FLAKELAB_HOME_DIR="${FIX_HOME}" \
+    FLAKELAB_STATE_ROOT="${FIX_STATE}" FLAKELAB_STATE_TRANSCRIPTS=1 \
+    FLAKELAB_STATE_GATE_CONFIG="${GATE_CONFIG}" FLAKELAB_BOX_NAME=test-box \
+    WSL_DISTRO_NAME=TestDistro XDG_STATE_HOME="${BASE}/xdg-state" \
+    "${BACKUP}" "$@" < /dev/null 2>&1)"
+  RC=$?
+}
+# REPAIR_PATH: directories put before PATH for this run.
+REPAIR_PATH=""
+run_repair() {
+  OUT="$(FLAKELAB_BACKUP_ROOT="${FIX_ROOT}" FLAKELAB_HOME_DIR="${FIX_HOME}" \
+    FLAKELAB_STATE_ROOT="${FIX_STATE}" FLAKELAB_STATE_GATE_CONFIG="${GATE_CONFIG}" \
+    FLAKELAB_BOX_NAME=test-box PATH="${REPAIR_PATH:+${REPAIR_PATH}:}${PATH}" \
+    "${REPAIR}" "$@" < /dev/null 2>&1)"
+  RC=$?
+}
+
+held_count() { [[ -f "${FIX_HELD}" ]] && grep -c . "${FIX_HELD}" || print -r -- 0 }
+# The real scanner over <dir>: its finding count.
+rescan() {
+  gitleaks dir --no-banner --log-level error --config "${GATE_CONFIG}" \
+    --report-format json --report-path "${BASE}/rescan.json" --exit-code 0 "$1" > /dev/null 2>&1 \
+    || { print -r -- "scanner failed"; return 0 }
+  jq 'length' "${BASE}/rescan.json"
+}
+field() { jq -r --arg u "$1" "select(.uuid == \$u) | $2" "$3" }
+models() { jq -r 'select(.type == "assistant") | .message.model' "$1" | paste -sd, }
+
+# The transcript of a session in which a prompt and a tool output set the model
+# ID as a token, beside the lines that only carry it as metadata.
+model_transcript() {
+  {
+    jq -c -n --arg m "${M}" '{type:"assistant",uuid:"a1",requestId:"r1",message:{id:"m1",role:"assistant",model:$m,content:[{type:"text",text:"hi ✓"}]}}'
+    jq -c -n --arg m "${M}" '{type:"user",uuid:"u1",message:{role:"user",content:("set token=" + $m + " please")}}'
+    jq -c -n --arg m "${M}" '{type:"assistant",uuid:"a2",requestId:"r2",message:{id:"m2",role:"assistant",model:$m,content:[{type:"text",text:("token=" + $m)}]}}'
+    jq -c -n --arg m "${M}" '{type:"assistant",uuid:"a3",requestId:"r3",requestedModel:$m,params:{model:$m},message:{id:"m3",role:"assistant",model:$m,content:[]}}'
+    jq -c -n --arg m "${M}" '{type:"user",uuid:"u2",toolUseResult:{resolvedModel:$m,stdout:({cmd:("token=" + $m)} | tojson)},attachment:{identity:{modelId:$m}}}'
+    jq -c -n --arg m "${M}" '{type:"assistant",uuid:"a4",requestId:"r4",message:{id:"m4",role:"assistant",model:$m,content:[{type:"text",text:"done"}]}}'
+  } > "${LIVE}"
+}
+
+# ===========================================================================
+# The gate
+# ===========================================================================
+
+print -r -- "a transcript whose model ID is only assistant metadata is pushed unchanged"
+fixture plain
+model_transcript
+jq -c 'select(.uuid == "a1" or .uuid == "a4")' "${LIVE}" > "${LIVE}.only" && mv "${LIVE}.only" "${LIVE}"
+run_backup --state-only --force
+check "the sync exits clean"                       "${RC}" "0"
+same  "the pushed copy is byte for byte the original" "${LIVE}" "${PUSHED}"
+check "nothing is held"                            "$(held_count)" "0"
+
+print -r -- "a model ID set as a token is redacted everywhere but the assistant's .message.model"
+fixture model
+model_transcript
+run_backup --state-only --force
+check "the sync exits clean"                       "${RC}" "0"
+check "every line is valid JSON"                   "$(jq -r '.uuid' "${PUSHED}" | paste -sd,)" "a1,u1,a2,a3,u2,a4"
+check "each assistant .message.model is kept"      "$(models "${PUSHED}")" "${M},${M},${M},${M}"
+check "the prompt's assignment is redacted"        "$(field u1 .message.content "${PUSHED}")" "set token=${PH} please"
+check "so is the same line's content"              "$(field a2 '.message.content[0].text' "${PUSHED}")" "token=${PH}"
+check "and requestedModel"                         "$(field a3 .requestedModel "${PUSHED}")" "${PH}"
+check "and params.model"                           "$(field a3 .params.model "${PUSHED}")" "${PH}"
+check "and toolUseResult.resolvedModel"            "$(field u2 .toolUseResult.resolvedModel "${PUSHED}")" "${PH}"
+check "and attachment.identity.modelId"            "$(field u2 .attachment.identity.modelId "${PUSHED}")" "${PH}"
+check "and escaped JSON inside a string"           "$(field u2 '.toolUseResult.stdout | fromjson | .cmd' "${PUSHED}")" "token=${PH}"
+check "the scanner finds nothing in the pushed copy" "$(rescan "${SLUG_STATE}")" "0"
+contains "the local transcript still holds the assignment" "$(< "${LIVE}")" "set token=${M} please"
+
+print -r -- "a credential extending the model ID and another rule's token are redacted"
+fixture other-rules
+model_transcript
+jq -c -n --arg s "${M}${SUFFIX}" '{type:"user",uuid:"u3",message:{role:"user",content:("api_key=" + $s)}}' >> "${LIVE}"
+jq -c -n --arg s "${PAT}" '{type:"user",uuid:"u4",message:{role:"user",content:("push with " + $s)}}' >> "${LIVE}"
+run_backup --state-only --force
+check    "the sync exits clean"                    "${RC}" "0"
+excludes "the suffixed credential is gone"         "$(< "${PUSHED}")" "${SUFFIX}"
+excludes "the token is gone"                       "$(< "${PUSHED}")" "${PAT}"
+contains "under github-pat's placeholder"          "$(field u4 .message.content "${PUSHED}")" "[REDACTED:github-pat]"
+check    "the assistant .message.model fields are kept" "$(models "${PUSHED}")" "${M},${M},${M},${M}"
+check    "the scanner finds nothing in the pushed copy" "$(rescan "${SLUG_STATE}")" "0"
+
+print -r -- "a secret literal on one line and encoded on another is redacted on both"
+for kind in base64 hex percent; do
+  for order in literal-first encoded-first; do
+    fixture "mixed-${kind}-${order}"
+    lit="api_key=${OTHER}"
+    case "${kind}" in
+      base64) enc="$(print -rn -- "${lit}" | base64 -w0)" ;;
+      hex) enc="$(print -rn -- "${lit}" | od -An -tx1 | tr -d ' \n')" ;;
+      percent) enc="$(print -rn -- "${lit}" | jq -sRr @uri)" ;;
+    esac
+    l1="$(jq -c -n --arg t "${lit}" '{type:"user",uuid:"l",message:{role:"user",content:$t}}')"
+    l2="$(jq -c -n --arg t "blob ${enc} end" '{type:"user",uuid:"e",message:{role:"user",content:$t}}')"
+    if [[ "${order}" == literal-first ]]; then
+      print -r -- "${l1}"$'\n'"${l2}" > "${LIVE}"
+    else
+      print -r -- "${l2}"$'\n'"${l1}" > "${LIVE}"
+    fi
+    run_backup --state-only --force
+    check    "the sync exits clean (${kind}, ${order})" "${RC}" "0"
+    excludes "the literal is gone"                 "$(cat "${PUSHED}" 2> /dev/null)" "${OTHER}"
+    excludes "and the encoded run"                 "$(cat "${PUSHED}" 2> /dev/null)" "${enc}"
+    check    "the scanner finds nothing in the pushed copy" "$(rescan "${SLUG_STATE}")" "0"
+  done
+done
+
+print -r -- "the full backup runs the same gate"
+fixture full
+model_transcript
+run_backup --force
+check "the backup exits clean"                     "${RC}" "0"
+check "each assistant .message.model is kept"      "$(models "${PUSHED}")" "${M},${M},${M},${M}"
+check "the prompt's assignment is redacted"        "$(field u1 .message.content "${PUSHED}")" "set token=${PH} please"
+
+print -r -- "a model ID assignment in the shell history is held back"
+fixture history
+{
+  print -r -- ": 1000:0;export TOKEN=${M}"
+  print -r -- ": 2000:0;ls"
+} > "${FIX_HOME}/.zsh_history"
+run_backup --state-only --force
+merged="$(cat "${FIX_STATE}/shell/.zsh_history_merged" 2> /dev/null)"
+check    "the sync exits clean"                    "${RC}" "0"
+contains "the clean record syncs"                  "${merged}" "ls"
+excludes "the assignment does not"                 "${merged}" "${M}"
+check    "and is held"                             "$(held_count)" "1"
+
+# ===========================================================================
+# transcript-model-repair
+# ===========================================================================
+
+# An archived copy as the earlier gate wrote it: every occurrence of the model
+# ID redacted, .message.model included. ARCHIVED keeps it; GOOD is what the
+# current gate pushes.
+repair_fixture() {
+  fixture "$1"
+  model_transcript
+  run_backup --state-only --force
+  GOOD="${BASE}/$1/good.jsonl"
+  ARCHIVED="${BASE}/$1/archived.jsonl"
+  cp "${PUSHED}" "${GOOD}"
+  sed "s/${M}/${PH}/g" "${GOOD}" > "${ARCHIVED}"
+  cp "${ARCHIVED}" "${PUSHED}"
+  # The session went on after the copy was made.
+  jq -c -n --arg m "${M}" '{type:"assistant",uuid:"a9",requestId:"r9",message:{id:"m9",role:"assistant",model:$m,content:[]}}' >> "${LIVE}"
+}
+run_dirs() { print -rl -- "${WORK}"/run-*(N/) }
+
+print -r -- "repair: a dry run counts and writes nothing"
+repair_fixture repair
+run_repair --dry-run
+check    "the dry run exits clean"                 "${RC}" "0"
+contains "and counts the fields"                   "${OUT}" "Would restore 4 .message.model field(s) of 6 line(s) in some-slug/abc.jsonl"
+same     "the archived copy is unchanged"          "${ARCHIVED}" "${PUSHED}"
+check    "no preimage is kept"                     "$(print -rl -- "${WORK}"/run-*/preimage(N) | grep -c .)" "0"
+check    "the run folder is private"               "$(stat -c %a "$(run_dirs | tail -1)")" "700"
+
+print -r -- "repair: the live run restores only .message.model, and a second run does nothing"
+run_repair
+check    "the repair exits clean"                  "${RC}" "0"
+contains "and says what it restored"               "${OUT}" "Restored 4 .message.model field(s) in some-slug/abc.jsonl"
+same     "the copy is now what the current gate pushes" "${GOOD}" "${PUSHED}"
+check    "requestedModel stays redacted"           "$(field a3 .requestedModel "${PUSHED}")" "${PH}"
+live_run="$(print -rl -- "${WORK}"/run-*/manifest.tsv(N) | tail -1)"
+live_run="${live_run:h}"
+same     "the preimage is the copy as it was"      "${ARCHIVED}" "${live_run}/preimage/some-slug/abc.jsonl"
+check    "and private"                             "$(stat -c %a "${live_run}/preimage/some-slug/abc.jsonl")" "600"
+check    "the stage is gone"                       "$(print -rl -- "${WORK}"/run-*/stage(N) | grep -c .)" "0"
+check    "nothing of the run is in the state root" "$(find "${FIX_STATE}" -name '*.flakelab-tmp.*' -o -name 'run-*' | grep -c .)" "0"
+run_repair
+check    "a second run exits clean"                "${RC}" "0"
+contains "with nothing to do"                      "${OUT}" "0 replaced. 1 candidate(s): 0 repairable"
+same     "and the copy unchanged"                  "${GOOD}" "${PUSHED}"
+run_backup --state-only --force
+check    "a sync after it exits clean"             "${RC}" "0"
+check    "and keeps the restored fields"           "$(models "${PUSHED}")" "${M},${M},${M},${M},${M}"
+
+print -r -- "repair: --rollback puts the preimage back, once"
+fixture_copy="$(cat "${PUSHED}")"
+run_repair --rollback "${live_run}"
+check    "the rollback reports the copy changed since" "${RC}" "1"
+check    "and leaves the newer copy alone"         "$(cat "${PUSHED}")" "${fixture_copy}"
+head -n 6 "${GOOD}" > "${PUSHED}"
+run_repair --rollback "${live_run}"
+check    "a rollback of the repaired copy exits clean" "${RC}" "0"
+same     "and puts the preimage back"              "${ARCHIVED}" "${PUSHED}"
+run_repair --rollback "${live_run}"
+check    "a second rollback exits clean"           "${RC}" "0"
+contains "and has nothing to put back"             "${OUT}" "1 already the preimage"
+
+print -r -- "repair: a field the current gate keeps as it is refuses the file"
+fixture refuse-requested
+jq -c -n --arg m "${M}" '{type:"assistant",uuid:"a1",requestId:"r1",requestedModel:$m,message:{id:"m1",role:"assistant",model:$m,content:[]}}' > "${LIVE}"
+run_backup --state-only --force
+sed "s/${M}/${PH}/g" "${PUSHED}" > "${BASE}/refuse-requested/archived.jsonl"
+cp "${BASE}/refuse-requested/archived.jsonl" "${PUSHED}"
+run_repair
+check    "the repair reports failure"              "${RC}" "1"
+contains "and names the line and why"              "${OUT}" "line 1: differs from the current gate outside .message.model"
+same     "the copy is unchanged"                   "${BASE}/refuse-requested/archived.jsonl" "${PUSHED}"
+check    "no preimage is kept"                     "$(print -rl -- "${WORK}"/run-*/preimage(N) | grep -c .)" "0"
+
+print -r -- "repair: a copy that changes before the rename is left alone"
+repair_fixture repair-race
+mkdir -p "${BASE}/race-bin"
+# cmp runs right before the destination's last digest: a sync client's write lands there.
+# An absolute shebang: the check's sandbox has no /usr/bin/env.
+print -r -- "#!${commands[zsh]}" > "${BASE}/race-bin/cmp"
+cat >> "${BASE}/race-bin/cmp" <<'RACE'
+[[ "${@[-1]}" == *.flakelab-tmp.* && -n "${RACE_DEST:-}" ]] && print -r -- '{"type":"user","uuid":"late"}' >> "${RACE_DEST}"
+PATH="${PATH#*race-bin:}" exec cmp "$@"
+RACE
+chmod +x "${BASE}/race-bin/cmp"
+REPAIR_PATH="${BASE}/race-bin"
+export RACE_DEST="${PUSHED}"
+run_repair
+unset RACE_DEST
+REPAIR_PATH=""
+check    "the repair reports failure"              "${RC}" "1"
+contains "and says the copy changed"               "${OUT}" "changed since it was read; it was not replaced (preimage kept)"
+check    "the copy keeps the late line"            "$(tail -n 1 "${PUSHED}")" '{"type":"user","uuid":"late"}'
+check    "and nothing else of it changed"          "$(head -n 6 "${PUSHED}" | cmp -s - "${ARCHIVED}" && print same)" "same"
+same     "the preimage is kept"                    "${ARCHIVED}" "$(print -rl -- "${WORK}"/run-*/preimage/some-slug/abc.jsonl(N) | tail -1)"
+check    "no temp is left beside the copy"         "$(find "${SLUG_STATE}" -name '*.flakelab-tmp.*' | grep -c .)" "0"
+
+print -r -- "repair: what it refuses"
+repair_fixture repair-refusals
+mv "${PUSHED}" "${SLUG_STATE}/real.jsonl"
+ln -s real.jsonl "${PUSHED}"
+run_repair some-slug/abc.jsonl
+check    "a link is refused"                       "${RC}" "1"
+contains "and named"                               "${OUT}" "a link on its path"
+rm "${PUSHED}" && mv "${SLUG_STATE}/real.jsonl" "${PUSHED}"
+
+cp "${PUSHED}" "${SLUG_STATE}/abc_other-box_Jan-09-003137-2026_Conflict.jsonl"
+run_repair
+check    "a copy with conflict copies beside it is refused" "${RC}" "1"
+contains "and named"                               "${OUT}" "conflict copies beside the archived copy"
+rm "${SLUG_STATE}/abc_other-box_Jan-09-003137-2026_Conflict.jsonl"
+
+print -rn -- '{"type":"user","uuid":"half' >> "${PUSHED}"
+run_repair
+check    "a partial last line is refused"          "${RC}" "1"
+contains "and named"                               "${OUT}" "ends in a partial line"
+cp "${ARCHIVED}" "${PUSHED}"
+
+sed -i '1s/"uuid":"a1"/"uuid":"zz"/' "${PUSHED}"
+run_repair
+check    "a line whose uuid differs is refused"    "${RC}" "1"
+contains "and named"                               "${OUT}" "uuid, message.id or requestId differ"
+cp "${ARCHIVED}" "${PUSHED}"
+
+sed -i '1s/"type":"assistant",/"type":"assistant","type":"assistant",/' "${PUSHED}"
+run_repair
+check    "duplicate keys are refused"              "${RC}" "1"
+contains "and named"                               "${OUT}" "duplicate JSON keys"
+cp "${ARCHIVED}" "${PUSHED}"
+
+head -n 3 "${LIVE}" > "${LIVE}.short" && cp "${LIVE}" "${BASE}/repair-refusals/live.jsonl" && mv "${LIVE}.short" "${LIVE}"
+run_repair
+check    "an original shorter than the copy is refused" "${RC}" "1"
+contains "and named"                               "${OUT}" "fewer complete lines"
+cp "${BASE}/repair-refusals/live.jsonl" "${LIVE}"
+same     "none of it touched the copy"             "${ARCHIVED}" "${PUSHED}"
+
+print -r -- "repair: the lock, the work folder and the environment"
+exec {lockfd}> "${FIX_ROOT}/.backup.lock"
+flock "${lockfd}"
+run_repair --dry-run
+check    "a held nix-backup lock stops it"         "${RC}" "1"
+contains "and says so"                             "${OUT}" "A nix-backup run holds"
+exec {lockfd}>&-
+run_repair --work "${FIX_STATE}/repair-work" --dry-run
+check    "a work folder in the state root is refused" "${RC}" "1"
+contains "and says why"                            "${OUT}" "must lie outside the state root"
+absent   "and nothing is created there"            "${FIX_STATE}/repair-work"
+OUT="$(FLAKELAB_HOME_DIR="${FIX_HOME}" FLAKELAB_STATE_ROOT="${FIX_STATE}" \
+  FLAKELAB_STATE_GATE_CONFIG="${GATE_CONFIG}" "${REPAIR}" --dry-run < /dev/null 2>&1)"
+RC=$?
+check    "no payload root (no lock) stops it"      "${RC}" "1"
+contains "and says so"                             "${OUT}" "FLAKELAB_BACKUP_ROOT"
+run_repair --dry-run --original "${BASE}/elsewhere"
+check    "an originals folder that is not there stops it" "${RC}" "1"
+run_repair --dry-run --rollback "${BASE}"
+check    "--rollback with other options is a usage error" "${RC}" "2"
+OUT="$(FLAKELAB_BACKUP_ROOT="${FIX_ROOT}" FLAKELAB_HOME_DIR="${FIX_HOME}" FLAKELAB_STATE_ROOT="${FIX_STATE}" \
+  FLAKELAB_STATE_GATE_CONFIG="${BASE}/no-such.toml" FLAKELAB_BOX_NAME=test-box \
+  "${REPAIR}" --dry-run < /dev/null 2>&1)"
+RC=$?
+check    "a missing gate config stops it"          "${RC}" "1"
+contains "and says so"                             "${OUT}" "missing or unreadable"
+same     "the copy is still untouched"             "${ARCHIVED}" "${PUSHED}"
+
+print -r -- ""
+print -r -- "${PASS} passed, ${FAIL} failed"
+(( FAIL == 0 ))

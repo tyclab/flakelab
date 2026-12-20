@@ -357,6 +357,39 @@ same folders stay. To confirm that no deletion went out, count
 `<stateRoot>/claude/projects/*/*.jsonl` on a box that keeps transcripts before
 and after: the number does not drop.
 
+## Synced transcripts lost their assistant model
+
+When a prompt or a tool output set a model ID as a token (`token=<model ID>`),
+the secret gate redacted every occurrence of that ID in the transcript's synced
+copy, each assistant turn's `message.model` included. The gate now keeps that
+field, but a synced copy is rewritten only when its session grows, so copies
+made before stay redacted. `files/scripts/transcript-model-repair` restores the
+field from the local originals while they exist (Claude deletes them after
+`claudeCleanupPeriodDays`). Run it with `nix-backup`'s environment and the copy
+deployed beside it:
+
+```sh
+nb="$(systemctl --user show -p ExecStart --value flakelab-state-sync.service \
+  | grep -oE '/nix/store/[^ ;]+/bin/nix-backup' | head -n 1)"
+repair() (
+  eval "$(grep '^export ' "${nb}")"
+  exec zsh "$(dirname "$(awk '$1 == "exec" { print $3 }' "${nb}")")/transcript-model-repair" "$@"
+)
+repair --dry-run   # counts per file, writes only its report
+repair             # replaces what it can verify, keeps each preimage
+repair             # a second run replaces nothing
+```
+
+`--original <dir>` reads a preserved copy of `~/.claude/projects` instead. A
+file is refused when its copy differs from what the current gate makes of the
+original anywhere but an assistant `.message.model`; a running backup or sync
+stops the repair. Each run writes a folder under
+`~/.local/state/flakelab/transcript-model-repair/`: `report.tsv` (status, path,
+lines, fields, reason per file) and, after a live run, the preimages with
+`manifest.tsv`. `repair --rollback <run folder>` puts the preimages back where a
+copy is still the one that run wrote. Delete the folder once the repair is
+confirmed.
+
 ## A tycswap release did not reach `main`
 
 The `tycswap pin` workflow (`.github/workflows/tycswap-pin.yml`) turns a new

@@ -209,6 +209,12 @@ in
     self.nixosConfigurations.default.pkgs.flakelab-rsync
     pkgs.sqlite
   ] "nix-backup";
+  # The gitleaks the nix-backup wrapper runs, not test-nix-backup's fake: what
+  # the transcript gate keeps and redacts depends on its rules.
+  state-gate = suiteCheckWith (with self.nixosConfigurations.default.pkgs; [
+    flakelab-rsync
+    gitleaks
+  ]) "state-gate";
   # No overlay may change what the kernel is built from: a plain NixOS host then
   # compiles its kernel on every update instead of fetching it. An override of
   # rsync did (the kernel build takes rsync), and such a host ran out of disk

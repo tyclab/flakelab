@@ -1,0 +1,433 @@
+#!/usr/bin/env zsh
+
+set -euo pipefail
+
+# One-shot repair of Claude transcript copies in the state root whose assistant
+# `.message.model` an earlier secret gate replaced with
+# [REDACTED:generic-api-key]: one generic-api-key finding of a model ID (an
+# assignment in a prompt or a tool output) was expanded to every line holding
+# that ID. Normal sync never rewrites such a copy — an equal line count is a
+# no-op — and never runs this.
+#
+# Per archived copy holding such a field, against the intact local original:
+#   - refuses links, sync conflict copies, partial lines, a file that changes
+#     while it is read, an original shorter than the copy, a line whose uuid,
+#     message.id or requestId differ, and duplicate JSON keys
+#   - re-gates the original's first <copy lines> lines with the current gate:
+#     every copy line must agree with it, except an assistant `.message.model`
+#     holding the placeholder where the gate keeps a model ID; any other
+#     difference (requestedModel, params.model, ...) refuses the file
+#   - patches only those fields, in the copy's own bytes, then re-checks the
+#     agreement, every other placeholder and the scanner
+#   - without --dry-run: keeps the copy as read (its preimage), and replaces it
+#     by a rename in its own folder only while its digest is still the one read
+# Under nix-backup's lock, failing when it cannot take it. Staging, reports and
+# preimages go to a 0700 run folder outside the state root.
+
+usage() {
+  cat <<'EOF'
+Usage: transcript-model-repair [--dry-run] [--original <dir>] [--archive <dir>] [--work <dir>] [<path>...]
+       transcript-model-repair --rollback <run folder>
+
+  <path>           a transcript relative to both roots; default: every archived
+                   copy with a redacted assistant .message.model
+  --dry-run        check and count everything; write nothing but the report
+  --original <d>   the intact originals (default ~/.claude/projects); a preserved
+                   copy of them serves the same
+  --archive <d>    the gated copies (default $FLAKELAB_STATE_ROOT/claude/projects)
+  --work <d>       where the run folder is made (default
+                   ~/.local/state/flakelab/transcript-model-repair), outside the state root
+  --rollback <r>   put back the preimages run folder <r> kept, each only where the
+                   copy is still the one that run wrote
+
+Environment, as the nix-backup wrapper exports it: FLAKELAB_BACKUP_ROOT (the
+lock), FLAKELAB_STATE_ROOT, FLAKELAB_STATE_GATE_CONFIG, FLAKELAB_BOX_NAME.
+Exit: 0 done or nothing to do, 1 a file refused or a step failed, 2 usage.
+EOF
+}
+
+HOME_DIR="${FLAKELAB_HOME_DIR:-/home/${SUDO_USER:-${USER:-$(id -un)}}}"
+STATE_ROOT="${FLAKELAB_STATE_ROOT:-}"
+BACKUP_ROOT="${FLAKELAB_BACKUP_ROOT:-}"
+ORIG_ROOT="${HOME_DIR}/.claude/projects"
+ARCH_ROOT=""
+WORK_PARENT="${HOME_DIR}/.local/state/flakelab/transcript-model-repair"
+REPAIR_DRY=false
+ROLLBACK=""
+typeset -a ONLY=()
+
+_need() { (( $# > 1 )) || { print -r -u2 -- "$1 needs a value"; exit 2 } }
+while (( $# > 0 )); do
+  case "$1" in
+    --dry-run) REPAIR_DRY=true ;;
+    --original) _need "$@"; ORIG_ROOT="$2"; shift ;;
+    --archive) _need "$@"; ARCH_ROOT="$2"; shift ;;
+    --work) _need "$@"; WORK_PARENT="$2"; shift ;;
+    --rollback) _need "$@"; ROLLBACK="$2"; shift ;;
+    --help|-h) usage; exit 0 ;;
+    --) shift; ONLY+=("$@"); break ;;
+    -*) print -r -u2 -- "Unknown option: $1"; exit 2 ;;
+    *) ONLY+=("$1") ;;
+  esac
+  shift
+done
+if [[ -n "${ROLLBACK}" ]] && { ${REPAIR_DRY} || (( ${#ONLY} )) }; then
+  print -r -u2 -- "--rollback takes its run folder and nothing else"
+  exit 2
+fi
+
+# What the libraries read. The gate records nothing here: no held list, no
+# decision, no pre-scrub copy.
+FAILURES=0
+DRY_RUN=false
+TRANSCRIPT_SECRETS=redact
+REVISIT_KEEPS=false
+STATE_CONFIGURED=false
+STATE_USABLE=false
+state_enabled() { ${STATE_CONFIGURED} && ${STATE_USABLE} }
+log_info()  { print -r -- "[INFO]  $1" }
+log_ok()    { print -r -- "[OK]    $1" }
+log_warn()  { print -r -- "[WARN]  $1" }
+log_error() { print -r -- "[ERROR] $1" }
+log_dry()   { print -r -- "[DRY]   $1" }
+record_failure() { log_error "$1"; FAILURES=$(( FAILURES + 1 )) }
+die() { log_error "$1"; exit 1 }
+
+source "${0:A:h}/lib/state-sync.zsh" || exit 1
+source "${0:A:h}/lib/state-gate.zsh" || exit 1
+
+PH="[REDACTED:${GATE_KEPT_MODEL_RULE}]"
+TOK="\"model\":\"${PH}\""
+
+digest() {
+  local s
+  s="$(sha256sum < "$1")" || return 1
+  print -r -- "${s%% *}"
+}
+
+# <path> outside <root>, both resolved through their links.
+outside() { [[ "${1:A}" != "${2:A}" && "${1:A}" != "${2:A}/"* ]] }
+
+# nix-backup's lock (its acquire_lock), held until this process exits. Fatal
+# where nix-backup warns and goes on: no flock, no lock file, a run holding it.
+take_lock() {
+  local lock="${BACKUP_ROOT}/.backup.lock" fd
+  command -v flock > /dev/null 2>&1 || die "flock is not on PATH; nothing was read or written"
+  [[ -n "${BACKUP_ROOT}" && -d "${BACKUP_ROOT}" ]] \
+    || die "FLAKELAB_BACKUP_ROOT must name nix-backup's payload root, where its lock is"
+  touch "${lock}" 2> /dev/null || die "Cannot create ${lock}; nothing was read or written"
+  exec {fd}> "${lock}"
+  flock -n "${fd}" || die "A nix-backup run holds ${lock}; run this again once it has finished"
+}
+
+# Copy <src> to <dst>; non-zero when <src> changed while it was read. REPLY: the copy's digest.
+snapshot() {
+  local before after copy
+  before="$(digest "$1")" || return 1
+  mkdir -p "${2:h}" && cp "$1" "$2" || return 1
+  after="$(digest "$1")" || return 1
+  copy="$(digest "$2")" || return 1
+  [[ "${before}" == "${after}" && "${after}" == "${copy}" ]] || return 1
+  REPLY="${copy}"
+}
+
+# <src> over <dest> by a rename in <dest>'s folder, only while <dest> is still
+# the regular file with digest <expect>. 2: it is not (left alone), 1: failed.
+place_checked() {
+  local src="$1" dest="$2" expect="$3" tmp
+  tmp="$(mktemp "${dest:h}/.${dest:t}.flakelab-tmp.XXXXXX")" || return 1
+  if ! cp "${src}" "${tmp}" || ! cmp -s "${src}" "${tmp}"; then
+    rm -f "${tmp}"
+    return 1
+  fi
+  # Last, right before the rename: a sync client's write since the read wins.
+  if [[ -L "${dest}" || ! -f "${dest}" || "$(digest "${dest}")" != "${expect}" ]]; then
+    rm -f "${tmp}"
+    return 2
+  fi
+  mv -T "${tmp}" "${dest}" || { rm -f "${tmp}"; return 1 }
+}
+
+# Occurrences of the placeholder in <file>.
+placeholders() { { LC_ALL=C grep -o -F -- "${PH}" "$1" || true } | wc -l }
+
+# One leaf count per line (empty containers counted), as streamed and as
+# parsed: a duplicate key is dropped by the parse, so the counts differ. A
+# file jq cannot read counts as one with duplicates.
+duplicate_keys() {
+  local streamed parsed
+  streamed="$(jq -c -n --stream 'foreach inputs as $e ({n: 0, out: null};
+      if ($e | length) == 2 then
+        (if ($e[0] | length) == 0 then {n: 0, out: 1} else {n: (.n + 1), out: null} end)
+      elif ($e[0] | length) == 1 then {n: 0, out: .n}
+      else {n: .n, out: null} end;
+      select(.out != null) | .out)' "$1" 2> /dev/null)" || return 0
+  parsed="$(jq -c 'if (type == "object" or type == "array") and length > 0
+      then [paths(if type == "object" or type == "array" then length == 0 else true end)] | length
+      else 1 end' "$1" 2> /dev/null)" || return 0
+  [[ "${streamed}" != "${parsed}" ]]
+}
+
+# ---------------------------------------------------------------------------
+# --rollback
+# ---------------------------------------------------------------------------
+
+if [[ -n "${ROLLBACK}" ]]; then
+  manifest="${ROLLBACK}/manifest.tsv"
+  [[ -f "${manifest}" ]] || die "No manifest in ${ROLLBACK}: that run replaced nothing"
+  take_lock
+  typeset -i back=0 kept=0 already=0
+  while IFS=$'\t' read -r dest before after pre; do
+    [[ -n "${dest}" ]] || continue
+    if [[ -f "${dest}" && ! -L "${dest}" && "$(digest "${dest}")" == "${before}" ]]; then
+      already=$(( already + 1 ))
+      continue
+    fi
+    if [[ ! -f "${pre}" || "$(digest "${pre}")" != "${before}" ]]; then
+      record_failure "The preimage of ${dest} is missing or changed; ${dest} left as it is"
+      continue
+    fi
+    rc=0
+    place_checked "${pre}" "${dest}" "${after}" || rc=$?
+    case "${rc}" in
+      0) back=$(( back + 1 )); log_ok "Put back ${dest}" ;;
+      2) kept=$(( kept + 1 )); record_failure "${dest} changed since the repair; left as it is" ;;
+      *) record_failure "Could not put back ${dest}" ;;
+    esac
+  done < "${manifest}"
+  log_info "Rollback: ${back} put back, ${already} already the preimage, ${kept} changed since and left alone"
+  (( FAILURES == 0 )) || exit 1
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Repair
+# ---------------------------------------------------------------------------
+
+for tool in gitleaks jq sha256sum; do
+  command -v "${tool}" > /dev/null 2>&1 || die "${tool} is not on PATH; nothing was read or written"
+done
+[[ -n "${STATE_ROOT}" && -d "${STATE_ROOT}" ]] || die "FLAKELAB_STATE_ROOT must name the state root"
+[[ -n "${ARCH_ROOT}" ]] || ARCH_ROOT="${STATE_ROOT}/claude/projects"
+[[ -d "${ARCH_ROOT}" ]] || die "No archive folder ${ARCH_ROOT}"
+[[ -d "${ORIG_ROOT}" ]] || die "No originals folder ${ORIG_ROOT}"
+[[ ! -L "${WORK_PARENT}" ]] || die "The work folder ${WORK_PARENT} is a link"
+outside "${WORK_PARENT}" "${STATE_ROOT}" && outside "${WORK_PARENT}" "${ARCH_ROOT}" \
+  || die "The work folder ${WORK_PARENT} must lie outside the state root, which a sync client replicates"
+STATE_CONFIGURED=true
+STATE_USABLE=true
+
+take_lock
+
+umask 077
+mkdir -p "${WORK_PARENT}" && chmod 700 "${WORK_PARENT}" || die "Cannot create ${WORK_PARENT}"
+RUN_DIR="${WORK_PARENT}/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+mkdir -m 700 "${RUN_DIR}" "${RUN_DIR}/stage" "${RUN_DIR}/tmp" || die "Cannot create ${RUN_DIR}"
+STAGE="${RUN_DIR}/stage"
+# The stage holds raw originals: it goes with the run, a signal included.
+export TMPDIR="${RUN_DIR}/tmp"
+trap 'rm -rf -- "${STAGE}" "${TMPDIR}"' EXIT
+trap 'rm -rf -- "${STAGE}" "${TMPDIR}"; exit 129' HUP
+trap 'rm -rf -- "${STAGE}" "${TMPDIR}"; exit 130' INT
+trap 'rm -rf -- "${STAGE}" "${TMPDIR}"; exit 143' TERM
+REPORT="${RUN_DIR}/report.tsv"
+MANIFEST="${RUN_DIR}/manifest.tsv"
+: > "${REPORT}"
+# The rulings the gate applies; one it cannot read makes every comparison moot.
+gate_decisions_load
+(( FAILURES == 0 )) || die "The secret gate's decisions cannot be read; nothing was written"
+
+# Candidates: the archived copies holding the placeholder as a model field.
+typeset -a RELS=()
+if (( ${#ONLY} )); then
+  RELS=("${ONLY[@]}")
+else
+  typeset -a files=()
+  for f in "${ARCH_ROOT}"/**/*.jsonl(N.); do
+    rel_path_is_sync_artifact "${f#${ARCH_ROOT}/}" || files+=("${f}")
+  done
+  if (( ${#files} )); then
+    for f in ${(f)"$(print -rN -- "${files[@]}" | LC_ALL=C xargs -0 grep -l -F -- "${TOK}" || true)"}; do
+      RELS+=("${f#${ARCH_ROOT}/}")
+    done
+  fi
+fi
+
+typeset -a F_STATUS=() F_REASON=() F_DIGEST=() F_LINES=() F_PATCHED=()
+typeset -i n i
+refuse() { F_STATUS[n]=refused; F_REASON[n]="$1" }
+
+for (( n = 1; n <= ${#RELS}; n++ )); do
+  rel="${RELS[n]}"
+  F_STATUS[n]=ok; F_REASON[n]=""; F_DIGEST[n]=""; F_LINES[n]=0; F_PATCHED[n]=0
+  a="${ARCH_ROOT}/${rel}" o="${ORIG_ROOT}/${rel}"
+  sa="${STAGE}/arch/${n}/${rel:t}" so="${STAGE}/orig/${n}/${rel:t}" si="${STAGE}/in/${n}/${rel:t}"
+  if [[ "${rel}" == (/*|*$'\t'*|*$'\n'*) || "/${rel}/" == */../* || "${rel}" != *.jsonl ]]; then
+    refuse "not a transcript path relative to the roots"; continue
+  fi
+  if rel_path_is_sync_artifact "${rel}"; then refuse "a sync conflict copy or artifact"; continue; fi
+  if path_linked "${ARCH_ROOT}" "${rel}" || path_linked "${ORIG_ROOT}" "${rel}"; then
+    refuse "a link on its path"; continue
+  fi
+  [[ -f "${a}" ]] || { refuse "no archived copy"; continue }
+  [[ -f "${o}" ]] || { refuse "no local original, and a model is never inferred"; continue }
+  sync_conflict_copies "${a}"
+  (( ${#reply} == 0 )) || { refuse "conflict copies beside the archived copy"; continue }
+  snapshot "${a}" "${sa}" || { refuse "the archived copy changed while it was read"; continue }
+  F_DIGEST[n]="${REPLY}"
+  snapshot "${o}" "${so}" || { refuse "the original changed while it was read"; continue }
+  [[ "$(tail -c 1 "${sa}" | od -An -tx1 | tr -d ' ')" == 0a ]] \
+    || { refuse "the archived copy ends in a partial line"; continue }
+  F_LINES[n]="$(wc -l < "${sa}")"
+  (( $(wc -l < "${so}") >= F_LINES[n] )) \
+    || { refuse "the original has fewer complete lines than the archived copy"; continue }
+  mkdir -p "${si:h}" && head -n "${F_LINES[n]}" "${so}" > "${si}" \
+    || { refuse "could not stage the original"; continue }
+  if duplicate_keys "${sa}" || duplicate_keys "${si}"; then refuse "duplicate JSON keys, or a line that is not JSON"; continue; fi
+  jq -e -n --arg ph "${PH}" 'any(inputs; .type == "assistant" and (.message | type) == "object" and .message.model == $ph)' \
+    "${sa}" > /dev/null 2>&1 || { F_STATUS[n]=nothing; continue }
+done
+
+# One scan of every staged original, then the current gate per file.
+findings="${RUN_DIR}/tmp/findings.json"
+if (( ${F_STATUS[(I)ok]} )); then
+  gate_guard || die "The secret gate cannot run; nothing was written"
+  gate_scan "${STAGE}/in" "${findings}" || die "The secret gate's scan failed; nothing was written"
+fi
+
+for (( n = 1; n <= ${#RELS}; n++ )); do
+  [[ "${F_STATUS[n]}" == ok ]] || continue
+  rel="${RELS[n]}"
+  sa="${STAGE}/arch/${n}/${rel:t}" si="${STAGE}/in/${n}/${rel:t}"
+  sg="${STAGE}/gated/${n}/${rel:t}" sr="${STAGE}/repaired/${n}/${rel:t}" plan="${STAGE}/plan.${n}"
+  mkdir -p "${sg:h}" "${sr:h}"
+  if ! gate_redact_transcript "${si}" "${findings}" "${sg}" "" "" "${ORIG_ROOT}/${rel}" "${rel}"; then
+    refuse "the current gate cannot verify its redaction of the original"; continue
+  fi
+  # Per line: nothing (agrees), "<n>\tpatch\t<k>\t<id>" (the k-th placeholder
+  # model field is the verified .message.model, <id> what the gate keeps), or
+  # "<n>\trefuse\t<why>".
+  if ! jq -n -r --rawfile a "${sa}" --rawfile o "${si}" --rawfile g "${sg}" \
+    --arg ph "${PH}" --arg tok "${TOK}" --args '
+    def lines: rtrimstr("\n") | split("\n");
+    def ids: [.uuid, (if (.message | type) == "object" then .message.id else null end), .requestId];
+    def asst: type == "object" and .type == "assistant" and (.message | type) == "object";
+    $ARGS.positional as $kept
+    | ($a | lines) as $A | ($o | lines) as $O | ($g | lines) as $G
+    | if ($A | length) != ($O | length) or ($A | length) != ($G | length) then "0\trefuse\tline counts differ"
+      else range(0; $A | length) as $i
+      | $A[$i] as $ar | $G[$i] as $gr
+      | ($ar | try fromjson catch null) as $av
+      | ($O[$i] | try fromjson catch null) as $ov
+      | if ($av | type) != "object" or ($ov | type) != "object" then "\($i + 1)\trefuse\tnot a JSON object"
+        elif ($av | ids) != ($ov | ids) then "\($i + 1)\trefuse\tuuid, message.id or requestId differ"
+        elif $ar == $gr then empty
+        else ($gr | try fromjson catch null) as $gv
+        | if $av == $gv then empty
+          elif ($av | asst) and $av.message.model == $ph and ($gv | asst)
+            and any($kept[]; . == $gv.message.model) and (($gv | .message.model = $ph) == $av)
+          then $gv.message.model as $id
+          | ($ar | [indices($tok)[]]) as $at
+          | [range(0; $at | length) as $j
+              | ($ar[:$at[$j]] + "\"model\":\"" + $id + "\"" + $ar[($at[$j] + ($tok | length)):])
+              | select((try fromjson catch null) == $gv) | $j] as $hits
+          | if ($hits | length) == 1 then "\($i + 1)\tpatch\t\($hits[0] + 1)\t\($id)"
+            else "\($i + 1)\trefuse\tits .message.model is not one unambiguous field" end
+          else "\($i + 1)\trefuse\tdiffers from the current gate outside .message.model" end
+        end
+      end' -- "${GATE_KEPT_MODEL_IDS[@]}" > "${plan}" 2> /dev/null; then
+    refuse "could not compare it with the current gate"; continue
+  fi
+  first="$(awk -F '\t' '$2 == "refuse" { print; exit }' "${plan}")"
+  if [[ -n "${first}" ]]; then
+    refuse "line ${first%%$'\t'*}: ${first##*$'\t'}"; continue
+  fi
+  F_PATCHED[n]="$(awk -F '\t' '$2 == "patch" { k++ } END { print k + 0 }' "${plan}")"
+  if (( F_PATCHED[n] == 0 )); then F_STATUS[n]=nothing; continue; fi
+  # The k-th placeholder field on each planned line, in the copy's own bytes.
+  if ! LC_ALL=C awk -v plan="${plan}" -v tok="${TOK}" '
+    BEGIN {
+      while ((getline l < plan) > 0) { split(l, f, "\t"); ord[f[1] + 0] = f[3] + 0; id[f[1] + 0] = f[4] }
+      close(plan)
+    }
+    (NR in ord) {
+      s = $0; acc = ""; k = 0
+      while ((p = index(s, tok)) > 0) {
+        k++
+        if (k == ord[NR]) { acc = acc substr(s, 1, p - 1) "\"model\":\"" id[NR] "\""; s = substr(s, p + length(tok)); break }
+        acc = acc substr(s, 1, p - 1 + length(tok)); s = substr(s, p + length(tok))
+      }
+      print acc s; next
+    }
+    { print }' "${sa}" > "${sr}"; then
+    refuse "could not build the repaired copy"; continue
+  fi
+  # The repaired copy: the archived one's lines, changed only where planned,
+  # agreeing with the current gate on every line, every other placeholder
+  # still there, and nothing the scanner still reports.
+  changed="$(LC_ALL=C awk 'NR == FNR { a[FNR] = $0; next } a[FNR] != $0 { print FNR }' "${sa}" "${sr}" | paste -sd, -)"
+  planned="$(cut -f1 "${plan}" | paste -sd, -)"
+  if (( $(wc -l < "${sr}") != F_LINES[n] )) || [[ "${changed}" != "${planned}" ]]; then
+    refuse "the repaired copy changed more than the planned fields"; continue
+  fi
+  if (( $(placeholders "${sa}") - F_PATCHED[n] != $(placeholders "${sr}") )); then
+    refuse "the repaired copy lost another placeholder"; continue
+  fi
+  disagree="$(jq -n -r --rawfile r "${sr}" --rawfile g "${sg}" '
+    def lines: rtrimstr("\n") | split("\n");
+    ($r | lines) as $R | ($g | lines) as $G
+    | first(range(0; [($R | length), ($G | length)] | max)
+      | select(($R[.] // "" | try fromjson catch "unparsed r") != ($G[.] // "" | try fromjson catch "unparsed g")) | . + 1) // empty
+    ' 2> /dev/null)" || disagree="?"
+  [[ -z "${disagree}" ]] || { refuse "the repaired copy disagrees with the current gate at line ${disagree}"; continue }
+  gate_verify_redacted "${sr}" "${rel:t}" "" || { refuse "the scanner still reports a finding in the repaired copy"; continue }
+done
+
+# Report, then (without --dry-run) the replacements.
+typeset -i ok=0 refused=0 nothing=0 fields=0 placed=0
+for (( n = 1; n <= ${#RELS}; n++ )); do
+  rel="${RELS[n]}"
+  print -r -- "${F_STATUS[n]}"$'\t'"${rel}"$'\t'"${F_LINES[n]}"$'\t'"${F_PATCHED[n]}"$'\t'"${F_REASON[n]}" >> "${REPORT}"
+  case "${F_STATUS[n]}" in
+    ok) ok=$(( ok + 1 )); fields=$(( fields + F_PATCHED[n] )) ;;
+    refused) refused=$(( refused + 1 )); log_warn "Refused ${rel}: ${F_REASON[n]}" ;;
+    *) nothing=$(( nothing + 1 )) ;;
+  esac
+done
+
+if ${REPAIR_DRY}; then
+  for (( n = 1; n <= ${#RELS}; n++ )); do
+    [[ "${F_STATUS[n]}" == ok ]] && log_dry "Would restore ${F_PATCHED[n]} .message.model field(s) of ${F_LINES[n]} line(s) in ${RELS[n]}"
+  done
+else
+  for (( n = 1; n <= ${#RELS}; n++ )); do
+    [[ "${F_STATUS[n]}" == ok ]] || continue
+    rel="${RELS[n]}"
+    dest="${ARCH_ROOT}/${rel}" pre="${RUN_DIR}/preimage/${rel}"
+    sa="${STAGE}/arch/${n}/${rel:t}" sr="${STAGE}/repaired/${n}/${rel:t}"
+    if ! mkdir -p "${pre:h}" || ! cp "${sa}" "${pre}" || [[ "$(digest "${pre}")" != "${F_DIGEST[n]}" ]]; then
+      record_failure "Could not keep the preimage of ${rel}; it was not replaced"
+      continue
+    fi
+    rc=0
+    place_checked "${sr}" "${dest}" "${F_DIGEST[n]}" || rc=$?
+    case "${rc}" in
+      0)
+        print -r -- "${dest}"$'\t'"${F_DIGEST[n]}"$'\t'"$(digest "${sr}")"$'\t'"${pre}" >> "${MANIFEST}"
+        placed=$(( placed + 1 ))
+        log_ok "Restored ${F_PATCHED[n]} .message.model field(s) in ${rel}"
+        ;;
+      2) record_failure "${rel} changed since it was read; it was not replaced (preimage kept)" ;;
+      *) record_failure "Could not replace ${rel}" ;;
+    esac
+  done
+fi
+
+summary="${#RELS} candidate(s): ${ok} repairable with ${fields} field(s), ${refused} refused, ${nothing} with nothing to repair"
+if ${REPAIR_DRY}; then
+  log_info "Dry run, nothing replaced. ${summary}. Report: ${REPORT}"
+else
+  log_info "${placed} replaced. ${summary}. Report: ${REPORT}"
+fi
+(( refused == 0 && FAILURES == 0 )) || exit 1
+exit 0

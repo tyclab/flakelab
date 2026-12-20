@@ -36,6 +36,48 @@ history_merge_ok() {
   merge_history_records < "${candidate}" | cmp -s - "${candidate}"
 }
 
+# Sync-client conflict copies and metadata litter, plus place_atomically's own
+# temps: excluded from mirrors, verification and restore. The merged history,
+# MEMORY.md and the decisions file read their conflict copies before removing them.
+SYNC_ARTIFACT_GLOBS=(
+  '*_Conflict'
+  '*_Conflict.*'
+  '*.sync-conflict-*'
+  '*conflicted copy*'
+  '.*.flakelab-tmp.*'
+  # Syncthing: its in-flight temps (Unix and Windows spelling) and its folder
+  # metadata — marker, version store, ignore file — none of which is state.
+  '.syncthing.*.tmp'
+  '~syncthing~*.tmp'
+  '.stfolder'
+  '.stversions'
+  '.stignore'
+  '@eaDir'
+  '.DS_Store'
+  'Thumbs.db'
+  'desktop.ini'
+)
+
+is_sync_artifact() {
+  local name="$1" g
+  for g in "${SYNC_ARTIFACT_GLOBS[@]}"; do
+    [[ "${name}" == ${~g} ]] && return 0
+  done
+  return 1
+}
+
+# find(1) arguments that prune every artifact name: `-name a -o -name b ...`
+# wrapped so the caller can `\( "${reply[@]}" \) -prune -o <real test>`.
+sync_artifact_find_args() {
+  reply=()
+  local g first=true
+  for g in "${SYNC_ARTIFACT_GLOBS[@]}"; do
+    ${first} || reply+=(-o)
+    reply+=(-name "${g}")
+    first=false
+  done
+}
+
 # Conflict copies a sync client left beside one file — the other machine's
 # write that lost the race. Two naming shapes exist: most clients append their
 # marker after the full name (MEMORY.md_<host>_<date>_Conflict), but Synology
@@ -1448,8 +1490,9 @@ side_file_rel() {
 # reported secret is replaced literally with [REDACTED:<rule>], longest first so
 # a shorter variant cannot leave the tail of a longer one behind. A file with a
 # secret that cannot be found literally (the scanner reported it across a line
-# break) is held back and recorded in side_held_file. The local file is never
-# modified.
+# break, or decoded it from an encoded run, even one whose secret is literal
+# elsewhere in the file) is held back and recorded in side_held_file. The local
+# file is never modified.
 backup_side_files() {
   local f rel line held_file
   local -a srcs=() rels=()
@@ -1495,24 +1538,25 @@ backup_side_files() {
     return 0
   fi
 
-  local staged candidate content dst start end rule desc match secret k clear
+  local staged candidate content dst start end rule desc match secret decoded k clear
   local -a secrets=() rules=() by_len=()
   for (( i = 1; i <= ${#srcs}; i++ )); do
     staged="${stage}/in/${i}/${srcs[i]:t}"
     candidate="${staged}"
     secrets=()
     rules=()
-    while IFS=$'\x01' read -r start end rule desc match secret; do
+    clear=true
+    while IFS=$'\x01' read -r start end rule desc match secret decoded; do
       [[ -n "${start}" ]] || continue
       [[ -n "${secret}" ]] || secret="${match}"
       secrets+=("${secret}")
       rules+=("${rule}")
+      [[ "${decoded}" == 1 ]] && clear=false
     done < <(gate_findings_for_file "${findings}" "${staged}")
     if (( ${#secrets} > 0 )); then
       # $(cat; print x): a command substitution strips trailing newlines, the x keeps them.
       content="$(cat "${staged}"; print -n x)"
       content="${content%x}"
-      clear=true
       for secret in "${secrets[@]}"; do
         [[ -n "${secret}" && "${content}" == *"${secret}"* ]] || clear=false
       done
