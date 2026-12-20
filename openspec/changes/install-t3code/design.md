@@ -22,9 +22,10 @@ packaging facts:
    Windows desktop process env from WSL CLI env. A raw `.lnk` pointing directly at `T3 Code (Beta).exe`
    supplies no per-launch environment policy. The process environment wins over what the app reads
    from the Windows profile or a login shell.
-5. At its first start the desktop app writes `<T3CODE_HOME or %USERPROFILE%\.t3>\bin\t3.cmd` and adds
-   that folder to the user's Windows PATH (`DesktopCliCommand.ts`); Settings → About → t3 command
-   removes it. A marker file in `<T3CODE_HOME>\userdata` skips that step. The app's WSL backend is a
+5. At every start the desktop app writes `<T3CODE_HOME or %USERPROFILE%\.t3>\bin\t3.cmd`
+   (`DesktopApp.ts`); at its first start it also adds that folder to the user's Windows PATH
+   (`DesktopCliCommand.ts`); Settings → About → t3 command removes it. The marker
+   `<T3CODE_HOME>\userdata\cli-command-first-launch` skips the PATH step. The app's WSL backend is a
    user choice (Settings → Sharing & access → WSL backend); it stages its own runtime in the distro's
    `~/.t3`. Upstream's own installers (`t3 install`, the app's t3 command in WSL) write
    `~/.local/bin/t3`.
@@ -124,3 +125,7 @@ packaging facts:
   does.
 - **First start changes the Windows PATH:** upstream behavior, documented in `README.md` with the
   setting that removes it. The disposable launch test pre-creates the marker so it does not.
+- **Off is not offline:** with telemetry and auto-update off, the app still reaches its sign-in
+  service (`clerk.t3.codes`) and the server fetches its model list from `raw.githubusercontent.com`
+  (`ModelManifest.ts`). Neither is an update or telemetry; the launch test saw no update check and
+  no telemetry batch.
