@@ -1,0 +1,129 @@
+# Spec Delta
+
+## Purpose
+
+Defines the `tmux`-backed multi-vendor session host (`flakelab sessions`) covering CLI controls,
+cross-vendor spawning, unique targeting, native messaging/steering/compaction, wake safety,
+mapping, save/resume, and optional Windows Terminal views without requiring Herdr.
+
+## ADDED Requirements
+
+### Requirement: Multi-vendor session controls operate on tmux with zero Herdr imports
+
+Under `FLAKELAB_SESSIONS_BACKEND=tmux`, `claude-sessions`, `claude-wake-parked`, `session_map.py`,
+`agy_lane.py`, `claude_lane.py`, and `web.py` SHALL execute the full bridge-compatible CLI
+(`--start claude|codex|agy`, list/`--json`, `--state`, `--read`, `--wait`, `--send`, `--steer`,
+`--compact`, `--close [--force] [--archive]`, `--attach`, `--here`, `--recent`, `--save`,
+`--resume`, `--open`, `--autosave`, `--map`, `--prompt-file`) without importing `herdr_*` or `hc`.
+
+#### Scenario: Running session map and web agents API with no Herdr installation
+
+- **WHEN** `FLAKELAB_SESSIONS_BACKEND=tmux` and neither `hc` nor any `herdr_*` module is available
+- **THEN** `flakelab sessions --map --json` returns the live dependency graph with `tmux` host
+  metadata and content-free delivery counts, and `GET /api/agents` renders its fleet projection
+  cleanly without importing `herdr_*`
+
+#### Scenario: Launching an agy lane on tmux without Herdr modules
+
+- **WHEN** `flakelab sessions --start agy` runs under `FLAKELAB_SESSIONS_BACKEND=tmux`
+- **THEN** `agy_lane.py` imports `Refusal` and `clean_agent_env` from `session_common.py`, creates
+  a managed tmux window with `@flakelab_session` metadata, and records zero `herdr_*` entries in
+  `sys.modules`
+
+### Requirement: Cross-vendor spawning enforces unique targeting, profile isolation, and close safety
+
+Any running vendor session (Claude, Codex, `agy`) or non-interactive caller SHALL be able to start,
+inspect, message, compact, and close child sessions of any vendor on `tmux` with unique verified
+targeting (server/socket, window/pane, PID/start, current native conversation), serialized
+wake/send/compact/close operations, sanitized parent environment, and preserved per-tool
+`--close --force`/`--archive` rules.
+
+#### Scenario: Nested Claude parent spawns a child without inheriting managed profile as explicit
+
+- **WHEN** a Claude session with inherited `CLAUDE_SECURESTORAGE_CONFIG_DIR`, `TMUX`, `TMUX_PANE`,
+  or start-return variables runs `flakelab sessions --start claude` without explicit profile flags
+- **THEN** `claude_lane.py` captures caller identity, sanitizes parent/stale server context before
+  placement, resolves the managed launcher and placement broker, and starts the child cleanly
+  without disturbing sibling windows
+
+#### Scenario: Ambiguous target or unsupported force close is refused safely
+
+- **WHEN** a control targets an ambiguous/missing handle or invokes `--close --force` / `--archive`
+  on Claude or `agy` (versus Codex interrupt + background cleanup + revalidation)
+- **THEN** the command returns an explicit refusal without typing into or killing an unintended
+  pane or sibling window
+
+#### Scenario: Launch via web dashboard sets managed tmux markers and passes launch checks
+
+- **WHEN** a session starts via `flakelab web` or plain `flakelab sessions --start` on `tmux`
+- **THEN** the window carries complete `@flakelab_session` metadata passing launch-command checks
+  and exposes a valid handle even while native session ID discovery is still pending
+
+### Requirement: Claude and Codex use verified native transports on tmux
+
+On `tmux`, Claude `--send`/`--steer` SHALL prefer the verified Unix inbox socket (checking registry
+row, direct socket ownership, peer UID/PID, start, and state; `next`/`now` priorities; NEVER
+keyboard-retrying uncertain post-submit errors; guarded faint-SGR idle fallback) plus idle
+`/compact`. Codex SHALL use `codex_threads.py` RPC (`turn/start`, `turn/steer` with single
+`expectedTurnId`, `thread/compact/start`, `--wait`) with cold daemon start and pre-window trust.
+
+#### Scenario: Steering a busy Codex session uses expectedTurnId without raw keystrokes
+
+- **WHEN** `flakelab sessions --steer` targets a working Codex session on `tmux`
+- **THEN** `codex_threads.py` invokes `turn/steer` with the single active `expectedTurnId` (or
+  refuses on blocked/ambiguous turn) without injecting keystrokes, and a post-submit timeout does
+  not replay the turn
+
+#### Scenario: Delivering to Claude with faint placeholder text or uncertain inbox outcome
+
+- **WHEN** a Claude session shows faint SGR placeholder text, `--send` ignores the placeholder and
+  delivers cleanly; when an inbox send fails ambiguously after submission or target awaits approval
+- **THEN** the command reports the explicit refusal/unknown outcome and never retries via tmux
+  `send-keys`
+
+### Requirement: Antigravity uses guarded two-phase start, idle compaction, and explicit busy refusal
+
+On `tmux`, `agy` lanes SHALL perform a two-phase prompted start (handling raw conflicting
+`--remote-control` flags, binding exact process identity, awaiting an empty safe prompt, preventing
+duplicate first sends before session ID creation, re-verifying after paste and before Enter, and
+rolling back only unchanged markers), SHALL support guarded idle `--send` and `/compact`, and SHALL
+refuse `--steer` while mid-turn.
+
+#### Scenario: Starting an agy session with an initial prompt preserves Remote Control and guards input
+
+- **WHEN** `flakelab sessions --start agy` runs with `--prompt` or `--prompt-file` on `tmux`
+- **THEN** `agy` launches once, waits for prompt readiness, delivers Unicode/wrapped text safely
+  after pre-Enter re-verification, and refuses mid-turn `--steer` explicitly
+
+### Requirement: Parked-session wake, WT views, and transcript discovery work safely on tmux
+
+`claude-wake-parked` SHALL bind wakes to verified session+process identity (guarding pane reuse,
+newer turns, restore holds, login/reset changes, and manual races). Optional WT views
+(`open_tab.py`) SHALL propagate custom tmux sockets and exact grouped targets detachably, degrading
+cleanly on headless hosts. `claude-sessions` SHALL retain standard, `sessions/*/projects`, and
+group profile discovery and `--save`/`--resume`.
+
+#### Scenario: Closing a Windows Terminal view or running on a headless host preserves sessions
+
+- **WHEN** a WT view opened via `open_tab.py` (with custom socket and special-char title) is closed,
+  or `flakelab sessions` runs on a headless host lacking `wt.exe` and managed `agy`
+- **THEN** the underlying `tmux` session survives intact, headless Claude/Codex controls succeed,
+  and missing `agy` is reported gracefully without crashing `--json`, `--map`, or `/api/agents`
+
+#### Scenario: Resuming a Claude session from a legacy tycswap profile store
+
+- **WHEN** a resumable Claude transcript exists only under `~/.local/share/tycswap/sessions/*/projects`
+  or a group profile directory and not under `~/.claude/projects`
+- **THEN** `claude-sessions` discovers and resumes it cleanly on `tmux` without duplicate wake of
+  held restores
+
+### Requirement: Bridge compatibility preserves selectable Herdr backend
+
+During the cross-host migration bridge, `FLAKELAB_SESSIONS_BACKEND=herdr` SHALL remain selectable
+and dispatch to the existing Herdr implementation until downstream overlays withdraw Herdr and
+`remove-herdr` deletes it.
+
+#### Scenario: Explicitly selecting the Herdr backend during migration bridge
+
+- **WHEN** `FLAKELAB_SESSIONS_BACKEND=herdr` is configured before overlay withdrawal completes
+- **THEN** `claude-sessions` continues dispatching to `herdr_sessions.py` unchanged
