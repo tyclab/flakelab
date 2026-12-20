@@ -42,7 +42,9 @@ duplicates, and shell history—SHALL remain redacted, honoring prior explicit d
 
 - **WHEN** `gate_history_candidate` scans a shell command containing a `generic-api-key` assignment
   with `claude-mythos-5-2`, or an explicit prior delete/keep fingerprint decision exists
-- **THEN** history redacts the finding unchanged and prior explicit decisions are honored
+- **THEN** history holds the record back unchanged, prior explicit decisions are honored for
+  every position outside the verified `.message.model`, and a finding reported only on lines whose
+  sole occurrence is the verified `.message.model` is neither redacted nor held
 
 ### Requirement: Every reported literal and encoded finding fails closed
 
@@ -59,11 +61,23 @@ no non-exempt finding remains after redaction.
 - **THEN** `gate_redact_transcript` redacts both lines and an independent `gitleaks` rescan reports
   zero remaining non-exempt findings
 
+#### Scenario: Session side file with a decoded finding stays local
+
+- **WHEN** a session side file holds a synthetic secret literally and a Base64-encoded copy of it
+- **THEN** the side file is held back on this box and never written to the state root
+
 #### Scenario: Partial unmapped findings refuse publication
 
 - **WHEN** `gitleaks` emits findings where at least one finding does not map to a staged source
   file (`matched != total`)
 - **THEN** `gate_scan` fails closed and refuses to stage or publish the batch
+
+#### Scenario: Missing gate config refuses publication
+
+- **WHEN** `FLAKELAB_STATE_GATE_CONFIG` (or, unset, the checkout's `gitleaks-state.toml`) is
+  missing or unreadable
+- **THEN** `gate_scan` fails without falling back to gitleaks' built-in rules and nothing is
+  written to the state root
 
 ### Requirement: Archive repair is explicit, locked, preimage-checked, and restricted to assistant message.model
 
@@ -87,3 +101,10 @@ same-FS atomic rename, and refuse any other delta.
   verified `.message.model`), or the destination archive changes before final rename
 - **THEN** the repair helper aborts without overwriting the archive copy, leaves the preimage
   intact, and exits non-zero
+
+#### Scenario: Rollback restores the preimage only over the copy the repair wrote
+
+- **WHEN** `--rollback <run folder>` runs after a repair
+- **THEN** each preimage is put back only where the archive copy still has the digest that run
+  wrote, a copy changed since is left alone and reported, and a copy already back to its preimage
+  counts as done

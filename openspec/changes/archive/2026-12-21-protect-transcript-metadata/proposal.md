@@ -51,9 +51,11 @@ None.
 ## Impact
 
 - Scripts and config: `files/scripts/lib/state-gate.zsh`, `files/scripts/lib/state-sync.zsh`,
-  `files/scripts/nix-backup`, `nix/scripts.nix` (`FLAKELAB_STATE_GATE_CONFIG` wiring).
+  `files/scripts/nix-backup`, new `files/scripts/transcript-model-repair`. `nix/scripts.nix`
+  already exports `FLAKELAB_STATE_GATE_CONFIG` and stays unchanged;
   `files/config/gitleaks-state.toml` stays intact with no global allowlist bypass.
-- Tests and checks: `files/scripts/test-nix-backup`, new pinned-`pkgs.gitleaks` integration check in
-  `nix/checks.nix`.
+- Tests and checks: `files/scripts/test-nix-backup`, new real-gitleaks suite
+  `files/scripts/test-state-gate` registered in `Makefile` and `nix/checks.nix` (`state-gate`).
+- Docs: `known-issues.md` (the repair run and its rollback), `ARCHITECTURE.md` (held findings).
 - Downstream: restores accurate model attribution for spend ingestion and establishes a sound,
   fail-closed reference oracle before `reduce-state-sync-cpu`.

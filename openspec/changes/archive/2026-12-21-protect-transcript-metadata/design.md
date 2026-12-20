@@ -83,7 +83,59 @@ Empirical testing against the pinned `gitleaks 8.30.1` binary established three 
      redaction and runs a residual `gitleaks` scan, re-verifies the destination preimage digest is
      unchanged right before atomic same-filesystem rename, and requires a clean no-op second run.
 
-4. **Construct test secret strings dynamically at runtime.**
+4. **Kept-field rules as built.** A carrier line of a kept model ID is classified once per
+   finding by one `jq` pass: `spare` (its only occurrence of the ID is the verified
+   `.message.model`), `struct` (the verified field plus other occurrences: every string and key
+   holding the ID is redacted, then `.message.model` set back, and the line must hold the ID exactly
+   once), or `plain` (no verified field: literal redaction as before). A finding reported only on
+   `spare` lines is the scanner flagging the metadata itself: nothing is redacted, counted or held
+   for it. Rulings on the model ID's fingerprint govern every other position: `allow` leaves them
+   all, `keep` and an undecided finding redact them in the synced copy, a `delete` scrubs them in
+   the local file and spares the verified field there too. Other secrets on the same line are
+   redacted by their own findings first.
+
+5. **Residual re-scan for every caller.** `gate_redact_transcript` ends with `gate_verify_redacted`:
+   the redacted copy is scanned again (one `gitleaks` run per transcript that had findings, about
+   40 ms) and any finding that had to go, other than a kept ID on `spare` lines, fails the file.
+   `gate_scrub_transcript`'s own re-scan moved there. A decoded finding (`decoded:*` tag) always
+   resolves the encoded runs on its reported lines, beside the once-per-fingerprint literal pass.
+   Session side files (`backup_side_files`, plain text, literal replacement) had the same bypass;
+   a decoded finding now holds the side file back under that path's existing rule that a secret
+   not matched literally keeps the file on this box.
+
+6. **Config.** `gate_config` takes `FLAKELAB_STATE_GATE_CONFIG`, else the checkout's
+   `files/config/gitleaks-state.toml` resolved when the library is sourced (the old in-function
+   `$0` fallback named the function under zsh and never resolved); either one missing or
+   unreadable fails the scan, never gitleaks' built-in rules. `nix/scripts.nix` already exports the
+   store path and is unchanged.
+
+7. **Repair helper as built: `files/scripts/transcript-model-repair`.** Not a `flakelab` command
+   and not wrapped in `nix/scripts.nix`: it is a one-shot tool, and the deployed store copy of
+   `files/scripts` holds it beside `nix-backup`, run under that wrapper's environment.
+   - Lock: `nix-backup`'s `${FLAKELAB_BACKUP_ROOT}/.backup.lock` with `flock -n`; no `flock`, no
+     lock file or a held lock stops it before anything is read. `SYNC_ARTIFACT_GLOBS` and
+     `is_sync_artifact` moved from `nix-backup` into `lib/state-sync.zsh` for it.
+   - Work folder: `~/.local/state/flakelab/transcript-model-repair/run-<UTC>-<pid>` (0700),
+     refused inside the state root or the archive root or behind a link; the stage of raw originals
+     is removed on exit, `report.tsv` (counts and reasons, no content), `manifest.tsv` and the
+     preimages stay for rollback.
+   - Candidates: archived copies holding `"model":"[REDACTED:generic-api-key]"` with an assistant
+     `.message.model` placeholder. The original's first N lines (N = the copy's lines; the session
+     may have grown) are scanned and gated with the current gate and decisions. Each line must
+     carry the same `uuid`, `message.id` and `requestId` and parse to the same value as the gated
+     line, except an assistant `.message.model` placeholder where the gate keeps a model ID and the
+     lines are otherwise equal; that field is replaced in the copy's own bytes (the one placeholder
+     occurrence whose replacement yields the gated value). Duplicate keys are found by comparing
+     `jq --stream` leaf counts with the parsed ones; an unknown-key list is not needed, as every key
+     must agree with the gated original.
+   - Before the rename: changed lines must equal the planned ones, every other placeholder must
+     remain, the result must parse equal to the gated original, and the residual scan must pass.
+     The preimage is saved and checked first; the destination digest is checked last, right before
+     `mv -T` from a temp in the same folder.
+   - `--rollback <run>` puts each preimage back only where the copy still has the digest that run
+     wrote; a copy already back to its preimage counts as done.
+
+8. **Construct test secret strings dynamically at runtime.**
    Never embed literal `key=secret` assignments in OpenSpec docs or test source files that could
    trip `.pre-commit-config.yaml` or CI's `gitleaks` scan; concatenate synthetic fixtures at
    runtime and verify `gitleaks dir` passes on all added files.
@@ -96,5 +148,7 @@ Empirical testing against the pinned `gitleaks 8.30.1` binary established three 
 - **Residual archive repair scope:** Other keys like `requestedModel` or `params.model` that were
   redacted in past runs stay redacted by design rather than risking unverified broad restoration;
   downstream spend accounting reads assistant `message.model` only.
+- **Residual re-scan cost:** one extra `gitleaks` run per transcript with findings, measured at
+  about 40 ms each; a transcript without findings is not re-scanned.
 - **7-day local retention window:** Land this PR and run the audited repair promptly so intact
   local originals are still available.
