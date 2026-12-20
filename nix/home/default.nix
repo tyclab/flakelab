@@ -182,6 +182,7 @@ in
     ./agy-cleanup.nix
     ./lane-cleanup.nix
     ./tycswap.nix
+    ./t3code.nix
     ./web.nix
     ./openspec.nix
     ./tooling.nix

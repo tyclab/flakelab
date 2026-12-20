@@ -7,19 +7,28 @@ packaging facts:
 
 1. `T3-Code-0.1.17-x64.zip` (236 MB) is the **macOS** application (`T3 Code (Beta).app/Contents/MacOS/`),
    NOT a Windows build.
-2. `T3-Code-0.1.17-x64.exe` (438 MB) is the actual Windows x64 NSIS installer carrying an embedded
-   7z payload (126 entries including `T3 Code (Beta).exe`, `app.asar`, `server.asar`,
-   `resources/app-update.yml`, and `resources/wsl-runtime.tar.gz`, whose SHA-256 equals
-   `t3-0.1.17-linux-x64.tar.gz`).
+2. `T3-Code-0.1.17-x64.exe` (438 MB) is the actual Windows x64 NSIS installer carrying the 7z
+   payload `$PLUGINSDIR/app-64.7z` (126 entries, 71 files, 944 MB unpacked, including
+   `T3 Code (Beta).exe`, `app.asar`, `server.asar`, `resources/app-update.yml`, and
+   `resources/wsl-runtime.tar.gz`, whose SHA-256 equals `t3-0.1.17-linux-x64.tar.gz`).
 3. `t3-0.1.17-linux-x64.tar.gz` (200 MB, listed in `SHA256SUMS`) contains `t3`, `node_modules/`,
    `resource-monitor/`, `client/`, and `lib/libatomic.so.1`. `readelf` shows main interpreter
-   `/lib64/ld-linux-x86-64.so.2`, `$ORIGIN/lib`, an unused musl `ffi-rs` addon
-   (`libc.musl-x86_64.so.1`), and an optional transcription Vulkan lib (`libvulkan.so.1`).
+   `/lib64/ld-linux-x86-64.so.2`, `$ORIGIN/lib`, two unused musl addons (`ffi-rs-linux-x64-musl`,
+   koffi `musl_x64`, needing `libc.musl-x86_64.so.1`), and a transcription Vulkan lib
+   (`libvulkan.so.1`). `t3` is a Node single-executable application: its payload is an ELF note
+   that stripping would remove.
 4. Upstream `apps/desktop/src/app/DesktopConfig.ts:62` and `DesktopUpdates.ts:378-394,524-538`
    implement `T3CODE_DISABLE_AUTO_UPDATE=true`, while `docs/user/telemetry.md:11-13` distinguishes
    Windows desktop process env from WSL CLI env. A raw `.lnk` pointing directly at `T3 Code (Beta).exe`
-   supplies no per-launch environment policy.
-5. `flake.nix:343` evaluates `nix/options.nix` without `config`, so assertions MUST live in
+   supplies no per-launch environment policy. The process environment wins over what the app reads
+   from the Windows profile or a login shell.
+5. At its first start the desktop app writes `<T3CODE_HOME or %USERPROFILE%\.t3>\bin\t3.cmd` and adds
+   that folder to the user's Windows PATH (`DesktopCliCommand.ts`); Settings → About → t3 command
+   removes it. A marker file in `<T3CODE_HOME>\userdata` skips that step. The app's WSL backend is a
+   user choice (Settings → Sharing & access → WSL backend); it stages its own runtime in the distro's
+   `~/.t3`. Upstream's own installers (`t3 install`, the app's t3 command in WSL) write
+   `~/.local/bin/t3`.
+6. `flake.nix:343` evaluates `nix/options.nix` without `config`, so assertions MUST live in
    `nix/home/t3code.nix` (matching `nix/home/tycswap.nix:40-48`), never `nix/options.nix`.
    `flake.nix:521-537` passes un-overlaid `pkgs` to `nix/checks.nix`, where `pkgs.t3code` resolves
    to `nixpkgs` `v0.0.24` — so `t3code` and `t3codeWindows` derivations MUST be passed explicitly
@@ -34,10 +43,10 @@ packaging facts:
   upstream `v0.1.17+` with explicit check inputs (`checks.t3code`, `checks.t3code-windows`).
 - Enforce `T3CODE_TELEMETRY_ENABLED=false` (unless `t3codeTelemetry = true`) and
   `T3CODE_DISABLE_AUTO_UPDATE=true` on managed Windows launches via a tracked launcher wrapper, plus
-  `T3CODE_TELEMETRY_ENABLED=false` in both `home.sessionVariables` and `programs.zsh.envExtra`
-  (`nix/home/zsh.nix`).
-- Keep `nix-t3code-windows` fast and memory-safe over WSL2 9P (streaming extraction, fast version +
-  key-artifact digest `--dry-run`, zero 600 MB RAM buffering or full-tree 9P re-hashing on every
+  `T3CODE_TELEMETRY_ENABLED=false` in both `home.sessionVariables` and `programs.zsh.envExtra`,
+  set from `nix/home/t3code.nix` as `claude.nix` and `tooling.nix` set theirs.
+- Keep `nix-t3code-windows` fast and memory-safe over WSL2 9P (streaming copy, a `--dry-run` that
+  reads no app file's contents, no 944 MB RAM buffering or full-tree re-hashing on every
   `flakelab doctor`).
 - Wire all CLI, menu, update, and doctor entry points cleanly and guard unconfigured checkout runs
   from accidentally uninstalling.
@@ -54,36 +63,44 @@ packaging facts:
 
 1. **Reproducible build-time payload extraction of `T3-Code-<version>-x64.exe`.**
    In `flake.nix`, `t3codeWindows` fetches `T3-Code-${version}-x64.exe` by fixed SHA-256 and uses a
-   format-aware extractor (`p7zip` / `7zz` — never magic byte offsets, never executing NSIS) to
-   extract the x64 application payload into `$out/`. Build-time checks fail on unexpected layout and
-   verify PE x64 header on `T3 Code (Beta).exe`, presence of `app.asar`/`server.asar`, matching
-   version, and `resources/wsl-runtime.tar.gz` SHA-256 parity with `t3-${version}-linux-x64.tar.gz`.
-   Require a disposable live Windows launch test before enabling in any private overlay.
+   format-aware extractor (`7zz` — never magic byte offsets, never executing NSIS) to extract
+   `$PLUGINSDIR/app-64.7z` and then its contents into `$out/`. Build-time checks fail on unexpected
+   layout and verify PE32+ x64 header on `T3 Code (Beta).exe`, presence of `app.asar`/`server.asar`,
+   `FileVersion` equal to the pin, `app-update.yml` naming `pingdotgg/t3code` on GitHub, and
+   `resources/wsl-runtime.tar.gz` SHA-256 parity with `t3-${version}-linux-x64.tar.gz`. Both pins
+   are the hex SHA-256 digests upstream publishes. Require a disposable live Windows launch test
+   before enabling in any private overlay.
 
 2. **Linux runtime tree under `$out/libexec/t3code` with scoped `autoPatchelfHook`.**
    Preserve the full directory layout (`t3`, `node_modules/`, `resource-monitor/`, `client/`, `lib/`)
-   under `$out/libexec/t3code` and expose `$out/bin/t3`. Exclude/remove non-target musl `.node`
-   binaries and explicitly scope optional `libvulkan.so.1` so `autoPatchelfHook` succeeds cleanly
-   without breaking optional features. Verify isolated-HOME `t3 --version`, loopback `t3 serve`
-   readiness, and a real PTY command in `doInstallCheck` (mirroring upstream `smoke-cli-archive.ts`).
+   under `$out/libexec/t3code` and expose `$out/bin/t3`. Remove the two musl addons, provide
+   `vulkan-loader` for `libvulkan.so.1`, and keep `dontStrip` for the single-executable payload, so
+   `autoPatchelfHook` leaves no dependency unsatisfied. Verify isolated-HOME `t3 --version`, loopback
+   `t3 serve` readiness, and a real PTY command (node-pty spawning a shell whose stdin and stdout are
+   terminals, loaded into `t3 serve` with `NODE_OPTIONS=--require`) in `doInstallCheck`.
 
 3. **Tracked Windows launcher wrapper for scoped telemetry & auto-update policy.**
    Rather than modifying global Windows user environment variables (which affect unrelated sessions)
    or pointing a raw `.lnk` directly at `T3 Code (Beta).exe` (which cannot set env vars),
-   `nix-t3code-windows` writes a small manifest-tracked launcher script (e.g. headless VBScript /
-   PowerShell or compiled shim / `.cmd` invoked via `conhost --headless` or equivalent clean no-flash
-   launcher) inside `%LOCALAPPDATA%\Programs\t3code-flakelab\` that sets
-   `T3CODE_TELEMETRY_ENABLED=false` (when `!t3codeTelemetry`) and `T3CODE_DISABLE_AUTO_UPDATE=true`
-   in the child process before starting `T3 Code (Beta).exe`, and points `T3 Code (flakelab).lnk`
-   at that launcher (with `T3 Code (Beta).exe,0` as the shortcut icon). Document that launching the
-   bare `.exe` directly bypasses the wrapper env.
+   `nix-t3code-windows` writes the manifest-tracked `t3code-flakelab.cmd` inside
+   `%LOCALAPPDATA%\Programs\t3code-flakelab\` that sets `T3CODE_DISABLE_AUTO_UPDATE=true` and, when
+   `!t3codeTelemetry`, `T3CODE_TELEMETRY_ENABLED=false`, then `start`s `T3 Code (Beta).exe`.
+   `T3 Code (flakelab).lnk` runs it as `conhost.exe --headless "<launcher>"` (as the tycswap tray
+   does), so no console shows, with `T3 Code (Beta).exe,0` as its icon. Document that launching the
+   bare `.exe` directly bypasses the launcher's environment.
 
 4. **Streaming sync + fast manifest drift detection + checkout safety.**
-   Because the unpacked Electron tree is ~600+ MB across 126+ entries, `nix-t3code-windows` uses
-   streaming file copy into a sibling staging dir with safe swap (never buffering whole files with
-   `read_bytes()`), checks drift via pinned version + key artifact digests (`T3 Code (Beta).exe`,
-   `app.asar`, `server.asar`, launcher wrapper, Start Menu shortcut) + relative file-list integrity
-   so `flakelab doctor` completes in <1s over 9P. Pass an explicit `FLAKELAB_T3CODE_WINDOWS_CONFIGURED=1`
+   The unpacked Electron tree is 944 MB in 71 files; hashing `app.asar` and the executables alone
+   would read about 535 MB over 9P on every `flakelab doctor`. So `nix-t3code-windows` records, per
+   file it writes, the source digest and the written file's size and mtime. `--dry-run` compares the
+   package store path and each file's size and mtime, and hashes only the small launcher and
+   shortcut. A real run hashes the new package only to skip files a release did not change. Each
+   file is copied as a stream (`shutil.copyfile`) to `<name>.flakelab-new` and renamed over the old
+   one, the executable first; the paths are recorded as pending before the first byte is written, so
+   a killed run leaves them owned and the next run finishes or removes them. A whole-tree staging
+   swap was not used: it needs twice the space and a running app's locked executable stops it the
+   same way. Before any change, the existing executable is opened for writing; a running app fails
+   that, and the run stops untouched. Pass an explicit `FLAKELAB_T3CODE_WINDOWS_CONFIGURED=1`
    sentinel from the Nix wrapper so running the script directly from an unconfigured git checkout
    never misinterprets an empty `FLAKELAB_T3CODE_WINDOWS_PACKAGE` as an uninstall command.
 
@@ -98,10 +115,12 @@ packaging facts:
 - **Upstream installer packaging changes:** If a future `t3code` release changes its NSIS payload
   structure or publishes a genuine Windows portable zip, the build-time layout/PE/hash check fails
   loudly rather than shipping broken files.
-- **User-installed `~/.local/bin/t3` shadowing Nix `t3`:** `nix/home/packages.nix:110-111` puts
-  `~/.local/bin` on PATH; `flakelab doctor` explicitly warns if `~/.local/bin/t3` shadows the
-  managed Nix `t3`.
+- **User-installed `~/.local/bin/t3` shadowing Nix `t3`:** login shells append `~/.local/bin`
+  (`nix/home/packages.nix:111`), but the `flakelab sessions` and doctor wrappers put it first
+  (`nix/scripts.nix`). With `installT3Code`, `flakelab doctor` warns when `~/.local/bin/t3` exists.
 - **Two distinct WSL runtimes:** Windows `T3 Code (Beta).exe` stages its own `wsl-runtime.tar.gz`
-  inside WSL (`DesktopBackendConfiguration.ts`) independently of the Nix-patched `/bin/t3` (falling
-  back to distro Node 26 + `node-pty` if needed). Both must be tested on an actual WSL host before
-  private enablement.
+  in the distro's `~/.t3`, independently of the Nix-patched `t3`. It is an unpatched glibc binary;
+  on NixOS it runs through nix-ld (`nix/configuration.nix`), started from a login shell as the app
+  does.
+- **First start changes the Windows PATH:** upstream behavior, documented in `README.md` with the
+  setting that removes it. The disposable launch test pre-creates the marker so it does not.

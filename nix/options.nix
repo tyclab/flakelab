@@ -254,6 +254,24 @@ in
       description = "Extra agents for the Windows Herdr start menu. With installHerdrWindowsApp enabled, flakelab writes each command to the program's `run` field in programs.json and syncs it to Windows. With sessionsBackend = herdr, flakelab's entries for `claude`, `codex` and `agy` (when agy.enable is set) take precedence. A program leaving both lists loses its run field. Other fields stay the user's.";
     };
 
+    installT3Code = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Install T3 Code's `t3` CLI and server (https://github.com/pingdotgg/t3code), pinned to a release in flake.nix, not nixpkgs' older `t3code`. Nothing starts `t3 serve`. With t3codeTelemetry off, shells export T3CODE_TELEMETRY_ENABLED=false. Independent of flakelab sessions and tycswap: its Claude and Codex providers run the `claude` and `codex` the server finds on PATH, flakelab's launchers included.";
+    };
+
+    installT3CodeWindowsApp = mkOption {
+      type = types.bool;
+      default = false;
+      description = "wsl target only. Sync T3 Code's Windows x64 desktop app from the release installT3Code pins, taken out of its installer at build time, to %LOCALAPPDATA%\\Programs\\t3code-flakelab on flakelab update, with the Start menu entry T3 Code (flakelab). That entry starts the app with T3CODE_DISABLE_AUTO_UPDATE=true and, with t3codeTelemetry off, T3CODE_TELEMETRY_ENABLED=false; starting `T3 Code (Beta).exe` directly skips both. Nothing starts the app. Turning it off removes the files flakelab wrote and leaves T3 Code's own data.";
+    };
+
+    t3codeTelemetry = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Let T3 Code send its usage telemetry. false (the default) exports T3CODE_TELEMETRY_ENABLED=false in shells (installT3Code) and in the Windows Start menu entry (installT3CodeWindowsApp); true sets nothing, so upstream's default and a DO_NOT_TRACK=1, which T3 Code puts first, apply.";
+    };
+
     # The tiering is the whole point, and it is easy to get backwards:
     #   hard_deny  cannot be cleared by anything, including a direct operator
     #              instruction. Reserve it for boundaries that are never legitimate.

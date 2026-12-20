@@ -14,7 +14,8 @@ When `flakelab.installT3Code = true`, `flakelab` SHALL install the pinned upstre
 runtime (`t3-<version>-linux-x64.tar.gz`, `v0.1.17+`) under `$out/libexec/t3code` with
 `$out/bin/t3`, passing offline isolated-HOME version, loopback serve, and PTY checks without host
 Node downloads. When `t3codeTelemetry = false` (default), `T3CODE_TELEMETRY_ENABLED=false` SHALL
-export in `home.sessionVariables` and `programs.zsh.envExtra` (`nix/home/zsh.nix`).
+export in `home.sessionVariables` and `programs.zsh.envExtra` (`nix/home/t3code.nix`); when `true`,
+neither SHALL set it.
 
 #### Scenario: Enabling installT3Code provides working t3 CLI and disables telemetry
 
