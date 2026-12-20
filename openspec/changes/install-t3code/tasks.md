@@ -1,0 +1,20 @@
+# Tasks
+
+## 1. Package Pinned Linux Runtime and Extracted Windows x64 Payload
+
+- [ ] 1.1 Add `t3code` derivation in `flake.nix` fetching `t3-<version>-linux-x64.tar.gz` (`0.1.17+` with verified SHA-256), preserving the full runtime tree under `$out/libexec/t3code` with `$out/bin/t3`, scoping `autoPatchelfHook` cleanly around non-target musl `.node` addons and optional `libvulkan.so.1`, and running isolated-HOME `doInstallCheck` (`t3 --version`, loopback `t3 serve` readiness, and a PTY test).
+- [ ] 1.2 Add `t3codeWindows` derivation in `flake.nix` fetching `T3-Code-<version>-x64.exe` by fixed SHA-256 and reproducibly extracting its embedded 7z x64 payload via a format-aware extractor (no NSIS execution, no magic byte offsets), validating PE x64 header on `T3 Code (Beta).exe`, presence of `app.asar`/`server.asar`, version, updater metadata, and `resources/wsl-runtime.tar.gz` SHA-256 parity with `t3-<version>-linux-x64.tar.gz`.
+- [ ] 1.3 Pass `t3code` and `t3codeWindows` explicitly via `t3codeOverlay` and check args (`flake.nix` -> `nix/checks.nix`) so `checks.t3code` and `checks.t3code-windows` verify the pinned derivations rather than `nixpkgs`'s `v0.0.24`.
+- [ ] 1.4 Declare `flakelab.installT3Code` (default `false`), `flakelab.installT3CodeWindowsApp` (default `false`), and `flakelab.t3codeTelemetry` (default `false`; `true` = explicit opt-in) in `nix/options.nix` (options only — zero `config` assertions in `nix/options.nix`).
+
+## 2. Wire Home Manager, Shell Env, Windows Sync, and All CLI Entry Points
+
+- [ ] 2.1 Add `nix/home/t3code.nix` (imported in `nix/home/default.nix`) with the `target == "wsl"` assertion for `installT3CodeWindowsApp`, installing `pkgs.t3code` when `installT3Code = true`, setting `T3CODE_TELEMETRY_ENABLED=false` in `home.sessionVariables` when `!t3codeTelemetry` (honoring `DO_NOT_TRACK=1`), and wiring `nix/home/zsh.nix` (`programs.zsh.envExtra`) identically without auto-starting `t3 serve`.
+- [ ] 2.2 Implement `files/scripts/nix-t3code-windows` and standalone `files/scripts/t3code-windows-shortcut.ps1`: streaming sync (no RAM buffering), tracked scoped launcher wrapper setting `T3CODE_TELEMETRY_ENABLED=false` (unless opted in) and `T3CODE_DISABLE_AUTO_UPDATE=true` before starting `T3 Code (Beta).exe`, fast `--dry-run` manifest/key-digest check (exit 1 on drift), explicit `FLAKELAB_T3CODE_WINDOWS_CONFIGURED` checkout guard, locked-file/unreachable-mount refusal retaining the manifest, and safe `true -> false` cleanup preserving user data and unowned files.
+- [ ] 2.3 Wire `flakelab t3code-windows` across ALL entry points: `nix/scripts.nix`, `nix/cli.nix`, `files/scripts/flakelab:47,72,98,121,136`, `files/scripts/flakelab-menu`, `files/scripts/nix-update` (post-switch sync + retry guidance), and `files/scripts/nix-doctor` (drift check when enabled + `~/.local/bin/t3` shadowing warning).
+
+## 3. Tests, Docs, and Live Windows Pre-Enablement Proof
+
+- [ ] 3.1 Add offline suite `files/scripts/test-nix-t3code-windows` (registered in `Makefile` and `nix/checks.nix`) covering: fresh install, idempotent `--dry-run`, version upgrade, changed shortcut, locked exe, missing drive, pre-existing unowned file, invalid path/symlink, interrupted swap + retry, unconfigured checkout refusal, and `true -> false` uninstall + retry.
+- [ ] 3.2 Update `files/scripts/test-flakelab-cli`, `files/scripts/test-nix-update`, and `nix/checks.nix` to test: default (`false`) realized closures contain zero `t3code`/`t3codeWindows` refs; forced `proxmox-vm` eval rejects `installT3CodeWindowsApp = true`; enabled CLI-only, desktop-only, both, and `t3codeTelemetry = true` configs; and unchanged `claude`/`codex`/`agy`/`tycswap` wrappers.
+- [ ] 3.3 Document T3 Code setup, WSL distro selection, bare-exe launcher caveat, and installation vs runtime relationship with `tycswap` in `docs/`, perform a disposable Windows launch check proving extracted `T3 Code (Beta).exe` starts with telemetry and auto-update off and connects to WSL cleanly, and run `make lint`, `nix fmt`, `nix flake check`, `gitleaks dir openspec/`, and `openspec validate install-t3code --strict`.
