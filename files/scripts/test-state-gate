@@ -1131,6 +1131,219 @@ chmod 700 "${FIX_STATE}/claude/projects/locked"
 check    "the run fails"                           "${RC}" "1"
 contains "and says so"                             "${OUT}" "Could not read the archive"
 
+# ===========================================================================
+# Claude's beta names
+# ===========================================================================
+
+# The beta names Claude Code lists in an api-request record's .params.betas.
+BETAS=(
+  thinking-token-count-2026-05-13 thinking-display-updates-2026-08-18
+  thinking-binding-controls-2026-08-01 prompt-caching-scope-2026-01-05
+  per-turn-control-2026-07-01 oauth-2025-04-20 mid-conversation-tool-changes-2026-07-01
+  mid-conversation-system-clear-at-2026-08-21 inline-tools-2026-09-15 effort-2025-11-24
+  context-management-2025-06-27 claude-code-20250219 cache-diagnosis-2026-04-07
+  advisor-tool-2026-03-01 afk-mode-2026-01-31 interleaved-thinking-2025-05-14
+  advanced-tool-use-2025-11-20 message-threads-2026-12-01 dangerous-tool-use-2026-09-03
+  extended-cache-ttl-2025-04-11 dangerous-tool-use-2026-10-15 message-threads-2026-08-12
+)
+B="interleaved-thinking-2025-05-14"
+# req <uuid> <params-json>: an api-request record with these params.
+req() { jq -c -n --arg u "$1" --argjson p "$2" '{type:"api-request",uuid:$u,requestId:("r" + $u),params:$p}' }
+betas_of() { jq -c --arg u "$1" 'select(.uuid == $u) | .params.betas' "$2" }
+# The real scanner's findings in <dir>: "<line> <secret>", one per finding.
+rescan_list() {
+  gitleaks dir --no-banner --log-level error --config "${GATE_CONFIG}" \
+    --report-format json --report-path "${BASE}/rescan.json" --exit-code 0 "$1" > /dev/null 2>&1 \
+    || { print -r -- "scanner failed"; return 0 }
+  jq -r 'sort_by(.StartLine) | .[] | "\(.StartLine) \(.Secret)"' "${BASE}/rescan.json"
+}
+
+print -r -- "of Claude's beta names the scanner reports only ${B}, and the gate keeps exactly that"
+mkdir -p "${BASE}/betas"
+# Each name alone, every ordered pair, and the whole list both ways round.
+jq -c -n '$ARGS.positional as $l
+  | (($l[] | [.]), ($l[] as $a | $l[] as $b | select($a != $b) | [$a, $b]), $l, ($l | reverse))
+  | {type:"api-request",params:{betas:.}}' --args "${BETAS[@]}" > "${BASE}/betas/req.jsonl"
+check    "every case is written"                   "$(grep -c . "${BASE}/betas/req.jsonl")" "486"
+gitleaks dir --no-banner --log-level error --config "${GATE_CONFIG}" --report-format json \
+  --report-path "${BASE}/betas/rep.json" --exit-code 0 "${BASE}/betas" > /dev/null 2>&1
+check    "the scanner reports one name"            "$(jq -r '[.[].Secret] | unique | join(",")' "${BASE}/betas/rep.json")" "${B}"
+check    "under generic-api-key"                   "$(jq -r '[.[].RuleID] | unique | join(",")' "${BASE}/betas/rep.json")" "generic-api-key"
+check    "the gate keeps that name and no other" \
+  "$(HOME_DIR="${BASE}" zsh -c 'record_failure() { :; }; log_warn() { :; }; source "$1"; print -r -- "${(j:,:)GATE_KEPT_BETA_NAMES}"' \
+    _ "${SCRIPT_DIR}/lib/state-gate.zsh")" "${B}"
+
+print -r -- "a transcript whose beta names are only in api-request .params.betas is pushed unchanged"
+fixture betas-plain
+{
+  req q1 "$(jq -c -n --args '{model:"x",betas:$ARGS.positional}' "${BETAS[@]}")"
+  req q2 "$(jq -c -n --arg b "${B}" '{betas:["oauth-2025-04-20",$b]}')"
+  asst_rec a1 "hi"
+} > "${LIVE}"
+check    "the scanner reports the name"            "$(rescan_list "${SLUG_HOME}" | cut -d' ' -f2 | sort -u)" "${B}"
+run_backup --state-only --force
+check    "the sync exits clean"                    "${RC}" "0"
+same     "the pushed copy is byte for byte the original" "${LIVE}" "${PUSHED}"
+check    "nothing is held"                         "$(held_count)" "0"
+
+print -r -- "a beta name is redacted everywhere but an api-request record's .params.betas"
+fixture betas-mixed
+{
+  req q1 "$(jq -c -n --arg b "${B}" '{betas:["thinking-token-count-2026-05-13",$b,"effort-2025-11-24"]}')"
+  user_rec u1 "token=${B}"
+  req q2 "$(jq -c -n --arg b "${B}" '{betas:["oauth-2025-04-20",$b],metadata:{note:("token=" + $b)}}')"
+  jq -c -n --arg b "${B}" '{type:"user",uuid:"u2",params:{betas:["oauth-2025-04-20",$b]}}'
+  req q3 "$(jq -c -n --arg b "${B}" '{betas:("oauth-2025-04-20\",\"" + $b)}')"
+  jq -c -n --arg b "${B}" '{type:"api-request",uuid:"q4",betas:["oauth-2025-04-20",$b],params:{extra:{betas:["oauth-2025-04-20",$b]}}}'
+  asst_rec a1 "hi"
+} > "${LIVE}"
+run_backup --state-only --force
+check    "the sync exits clean"                    "${RC}" "0"
+check    "every line is valid JSON"                "$(jq -r '.uuid' "${PUSHED}" | paste -sd,)" "q1,u1,q2,u2,q3,q4,a1"
+check    "the verified field is kept"              "$(betas_of q1 "${PUSHED}")" "[\"thinking-token-count-2026-05-13\",\"${B}\",\"effort-2025-11-24\"]"
+check    "the assignment in a prompt is redacted"  "$(field u1 .message.content "${PUSHED}")" "token=${PH}"
+check    "the field is kept on a line that holds the name elsewhere too" \
+  "$(betas_of q2 "${PUSHED}")" "[\"oauth-2025-04-20\",\"${B}\"]"
+check    "where the rest of that line is redacted" "$(field q2 .params.metadata.note "${PUSHED}")" "token=${PH}"
+check    "params.betas outside an api-request record is redacted" \
+  "$(field u2 '.params.betas[1]' "${PUSHED}")" "${PH}"
+contains "so is a .params.betas that is no list"   "$(field q3 .params.betas "${PUSHED}")" "${PH}"
+check    "and betas at any other path"             "$(field q4 '[.betas[1], .params.extra.betas[1]] | join(",")' "${PUSHED}")" "${PH},${PH}"
+check    "the name survives in the verified fields only" "$(grep -o -F -- "${B}" "${PUSHED}" | wc -l)" "2"
+check    "the scanner finds it there and nowhere else" "$(rescan_list "${SLUG_STATE}")" "1 ${B}"$'\n'"3 ${B}"
+contains "the local transcript is left alone"      "$(< "${LIVE}")" "token=${B}"
+
+print -r -- "a copy in a duplicate key jq drops is no verified field, nor is it balanced by an escaped one"
+fixture dup-keys
+{
+  print -r -- '{"type":"api-request","uuid":"q1","requestId":"rq1","params":{"betas":["'"${B//-/\\u002d}"'"]},"note":"token='"${B}"'","note":"x"}'
+  print -r -- '{"type":"assistant","uuid":"a1","requestId":"ra1","message":{"id":"ma1","role":"assistant","model":"'"${M//-/\\u002d}"'","content":[{"type":"text","text":"hi"}]},"note":"token='"${M}"'","note":"x"}'
+} > "${LIVE}"
+run_backup --state-only --force
+check    "the sync exits clean"                    "${RC}" "0"
+check    "no assignment of the beta name survives" "$(grep -c -F -- "token=${B}" "${PUSHED}")" "0"
+check    "no assignment of the model ID survives"  "$(grep -c -F -- "token=${M}" "${PUSHED}")" "0"
+check    "the escaped beta name is kept"           "$(betas_of q1 "${PUSHED}")" "[\"${B}\"]"
+check    "the escaped model ID is kept"            "$(models "${PUSHED}")" "${M}"
+
+print -r -- "a kept beta name beside a redacted secret and the model ID on one api-request line"
+fixture betas-same-line
+{
+  user_rec u1 "set token=${M} please"
+  req q1 "$(jq -c -n --arg b "${B}" --arg m "${M}" --arg s "${PAT}" '{model:$m,betas:["oauth-2025-04-20",$b],metadata:{user:$s}}')"
+  asst_rec a1 "hi"
+} > "${LIVE}"
+run_backup --state-only --force
+check    "the sync exits clean"                    "${RC}" "0"
+check    "the beta names are kept"                 "$(betas_of q1 "${PUSHED}")" "[\"oauth-2025-04-20\",\"${B}\"]"
+check    "the token beside them is redacted"       "$(field q1 .params.metadata.user "${PUSHED}")" "[REDACTED:github-pat]"
+check    "and so is the model ID outside .message.model" "$(field q1 .params.model "${PUSHED}")" "${PH}"
+check    "the assistant .message.model is kept"    "$(models "${PUSHED}")" "${M}"
+check    "the scanner finds the beta name alone"   "$(rescan_list "${SLUG_STATE}" | cut -d' ' -f2 | sort -u)" "${B}"
+
+# ===========================================================================
+# Writers during a sync
+# ===========================================================================
+
+print -r -- "a transcript that grows during the scan is pushed as staged, and the next run catches up"
+fixture grow-during-scan
+{
+  user_rec u1 "api_key=${OTHER}"
+  asst_rec a1 "hi"
+  user_rec u2 "ok"
+} > "${LIVE}"
+# A writer mid-append: the last line has no newline yet.
+part="$(user_rec u3 "the rest")"
+print -rn -- "${part[1,20]}" >> "${LIVE}"
+cp -- "${LIVE}" "${BASE}/grow-during-scan/staged"
+# The writer finishes that line and adds one more while the scanner runs.
+wrapper "${BASE}/grow-bin" gitleaks <<'WRAP'
+if [[ "$2" == */in && ! -e "${GROW_MARK}" ]]; then
+  : > "${GROW_MARK}"
+  print -r -- "${GROW_REST}" >> "${GROW_LIVE}"
+  print -r -- "${GROW_MORE}" >> "${GROW_LIVE}"
+fi
+WRAP
+export GROW_MARK="${BASE}/grow-during-scan/mark" GROW_LIVE="${LIVE}" GROW_REST="${part[21,-1]}" \
+  GROW_MORE="$(asst_rec a2 "token api_key=${OTHER} again")"
+BACKUP_PATH="${BASE}/grow-bin"
+run_backup --state-only --force
+BACKUP_PATH=""
+unset GROW_MARK GROW_LIVE GROW_REST GROW_MORE
+check    "the sync exits clean"                    "${RC}" "0"
+check    "the copy holds the complete lines staged" "$(wc -l < "${PUSHED}")" "3"
+check    "and ends on the half line as it was staged" "$(tail -c 20 "${PUSHED}")" "${part[1,20]}"
+check    "which is the staged prefix, redacted"     "$(sed "s/${OTHER}/${PH}/g" "${BASE}/grow-during-scan/staged" | cmp -s - "${PUSHED}" && print same)" "same"
+check    "the local transcript kept growing"       "$(wc -l < "${LIVE}")" "5"
+run_backup --state-only --force
+check    "the next sync exits clean"               "${RC}" "0"
+check    "and the copy catches up"                 "$(jq -r '.uuid' "${PUSHED}" | paste -sd,)" "u1,a1,u2,u3,a2"
+excludes "with the secret redacted in every line"  "$(< "${PUSHED}")" "${OTHER}"
+check    "nothing was parked as a fork"            "$(find "${FIX_STATE}" -path '*diverged*' -type f | grep -c .)" "0"
+
+print -r -- "a sync started while another run holds the lock waits, then pushes what grew meanwhile"
+fixture lock-wait
+user_rec u1 "first" > "${LIVE}"
+run_backup --state-only --force
+check    "the first sync exits clean"              "${RC}" "0"
+# Another run (the daily pass, or one a session's end started) holds the lock.
+mkdir -p "${FIX_ROOT}"
+flock "${FIX_ROOT}/.backup.lock" zsh -fc 'touch "$1"; sleep 3' _ "${BASE}/lock-wait/held" &
+holder=$!
+for (( i = 0; i < 100; i++ )); do [[ -e "${BASE}/lock-wait/held" ]] && break; sleep 0.1; done
+user_rec u2 "second" >> "${LIVE}"
+zmodload -F zsh/datetime p:EPOCHREALTIME
+started=${EPOCHREALTIME}
+run_backup --state-only --force
+waited=$(( EPOCHREALTIME - started ))
+wait "${holder}"
+check    "the waiting sync exits clean"            "${RC}" "0"
+check    "it ran after the holder let go"          "$(( waited >= 1.5 ))" "1"
+check    "and pushed the line written meanwhile"   "$(jq -r '.uuid' "${PUSHED}" | paste -sd,)" "u1,u2"
+
+# ===========================================================================
+# The cost of a sync
+# ===========================================================================
+
+# How many times the gate runs each tool for a transcript with <n> lines that
+# hold one secret and <n> api-request lines with a kept beta name.
+count_calls() {
+  local n="$1" i
+  fixture "calls-${n}"
+  {
+    for (( i = 1; i <= n; i++ )); do
+      user_rec "u${i}" "api_key=${OTHER}"
+      req "q${i}" "$(jq -c -n --arg b "${B}" '{betas:["oauth-2025-04-20",$b]}')"
+    done
+    asst_rec a1 "hi"
+  } > "${LIVE}"
+  export SPY_LOG="${BASE}/calls-${n}.log"
+  : > "${SPY_LOG}"
+  BACKUP_PATH="${BASE}/count-bin"
+  run_backup --state-only --force
+  BACKUP_PATH=""
+  unset SPY_LOG
+}
+for cmd in jq awk sed grep sha256sum; do
+  wrapper "${BASE}/count-bin" "${cmd}" <<'WRAP'
+print -r -- "${0:t}" >> "${SPY_LOG}"
+WRAP
+done
+
+print -r -- "the gate's tool calls do not grow with the lines that hold a finding"
+count_calls 20
+check    "20 lines: the sync exits clean"          "${RC}" "0"
+check    "every secret is redacted"                "$(grep -c -F -- "api_key=${PH}" "${PUSHED}")" "20"
+check    "every beta name kept"                    "$(grep -c -F -- "\"${B}\"" "${PUSHED}")" "20"
+small="$(sort "${BASE}/calls-20.log" | uniq -c | awk '{ print $2 "=" $1 }' | paste -sd' ')"
+count_calls 200
+check    "200 lines: the sync exits clean"         "${RC}" "0"
+check    "every secret is redacted"                "$(grep -c -F -- "api_key=${PH}" "${PUSHED}")" "200"
+check    "every beta name kept"                    "$(grep -c -F -- "\"${B}\"" "${PUSHED}")" "200"
+large="$(sort "${BASE}/calls-200.log" | uniq -c | awk '{ print $2 "=" $1 }' | paste -sd' ')"
+contains "the spies counted the calls"            "${small}" "jq="
+check    "the same calls of each tool for ten times the lines" "${large}" "${small}"
+
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"
 (( FAIL == 0 ))
