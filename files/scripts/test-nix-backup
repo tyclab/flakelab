@@ -1896,6 +1896,150 @@ check    "one held entry for the one secret"      "$(grep_c_held)" "1"
 (( SECONDS - started < 60 )) && ok "200 findings take well under a minute" \
   || bad "200 findings took $(( SECONDS - started ))s"
 
+# The literal pass as protect-transcript-metadata left it (round 2, 1978271):
+# every line held against every needle. gate_literal_redact replaced it and
+# must print the same bytes and exit the same on any spec.
+cat > "${BASE}/ref-literal.awk" <<'REFAWK'
+BEGIN {
+  n = 0
+  while ((getline line < spec) > 0) {
+    split(line, a, "\001")
+    key = a[1] "\001" a[2] "\001" a[4]
+    if (key in seen) continue
+    seen[key] = 1
+    lo[n] = a[1] + 0; hi[n] = a[2] + 0; rule[n] = a[3]; sec[n] = a[4]; n++
+  }
+  close(spec)
+  for (i = 1; i < n; i++) {
+    tl = lo[i]; th = hi[i]; tr = rule[i]; ts = sec[i]
+    for (j = i - 1; j >= 0 && length(sec[j]) < length(ts); j--) {
+      lo[j+1] = lo[j]; hi[j+1] = hi[j]; rule[j+1] = rule[j]; sec[j+1] = sec[j]
+    }
+    lo[j+1] = tl; hi[j+1] = th; rule[j+1] = tr; sec[j+1] = ts
+  }
+  bad = 0
+}
+function redact(s, needle, repl,   p, acc) {
+  acc = ""
+  while ((p = index(s, needle)) > 0) {
+    acc = acc substr(s, 1, p - 1) repl
+    s = substr(s, p + length(needle))
+  }
+  return acc s
+}
+{
+  line = $0
+  for (i = 0; i < n; i++) applied[i] = 0
+  for (i = 0; i < n; i++) {
+    if (NR < lo[i] || NR > hi[i]) continue
+    if (index(line, sec[i]) > 0) {
+      line = redact(line, sec[i], "[REDACTED:" rule[i] "]")
+      applied[i] = 1
+      continue
+    }
+    covered = 0
+    for (j = 0; j < n; j++) {
+      if (j == i || !applied[j]) continue
+      if (NR < lo[j] || NR > hi[j]) continue
+      if (index(sec[j], sec[i]) > 0) { covered = 1; break }
+    }
+    if (!covered) bad = 1
+  }
+  print line
+}
+END { exit (bad ? 3 : 0) }
+REFAWK
+# literal_diff <dir>: each case <dir>/<k>.spec + <dir>/<k>.in through both
+# passes; prints "<k> <reason>" for every case where they differ.
+literal_diff() {
+  HOME_DIR="${BASE}" zsh -c '
+    record_failure() { :; }; log_warn() { :; }
+    source "$1" || exit 1
+    for spec in "$2"/*.spec(N); do
+      k="${spec:t:r}"
+      LC_ALL=C awk -v spec="${spec}" -f "$3" "${spec:r}.in" > "${spec:r}.ref"; rr=$?
+      gate_literal_redact "${spec}" "${spec:r}.in" > "${spec:r}.new"; nr=$?
+      (( rr == nr )) || print -r -- "${k} status ${rr} != ${nr}"
+      cmp -s "${spec:r}.ref" "${spec:r}.new" || print -r -- "${k} bytes"
+    done' _ "${SCRIPT_DIR}/lib/state-gate.zsh" "$1" "${BASE}/ref-literal.awk"
+}
+# spec_line <lo> <hi> <rule> <needle>
+spec_line() { print -r -- "$1"$'\x01'"$2"$'\x01'"$3"$'\x01'"$4" }
+
+print -r -- "the indexed literal pass matches the one it replaced, byte for byte and in its status"
+LD="${BASE}/literal-diff"
+mkdir -p "${LD}"
+# Unaffected lines around two that hold a needle, and a needle on a line past the end.
+for (( i = 1; i <= 40; i++ )); do print -r -- "{\"n\":${i},\"t\":\"plain line ${i}\"}"; done > "${LD}/unaffected.in"
+sed -i '7s/plain/xTOKENx plain/; 21s/plain/TOKEN TOKEN/' "${LD}/unaffected.in"
+{ spec_line 7 7 r1 TOKEN; spec_line 21 21 r1 TOKEN; spec_line 99 99 r1 TOKEN } > "${LD}/unaffected.spec"
+# Exact duplicates, and the same needle and span under another rule: the first stands.
+cp "${LD}/unaffected.in" "${LD}/duplicates.in"
+{ spec_line 7 7 r1 TOKEN; spec_line 7 7 r1 TOKEN; spec_line 7 7 r2 TOKEN; spec_line 21 21 r2 TOKEN } > "${LD}/duplicates.spec"
+# Spans of 32, 33 and 34 lines: every line inside holds the needle, then one does not.
+for n in 32 33 34; do
+  for (( i = 1; i <= 40; i++ )); do print -r -- "line ${i} WIDE-${n} end"; done > "${LD}/span-${n}.in"
+  spec_line 3 $(( n + 2 )) r1 "WIDE-${n}" > "${LD}/span-${n}.spec"
+  sed "$(( n + 2 ))s/WIDE-${n}/gone/" "${LD}/span-${n}.in" > "${LD}/span-${n}-miss.in"
+  cp "${LD}/span-${n}.spec" "${LD}/span-${n}-miss.spec"
+done
+# A short needle on one line inside a long one's wide span: the long one goes
+# first and covers it; where the long one is missing, the short one applies.
+for (( i = 1; i <= 50; i++ )); do print -r -- "row ${i} xxTOKENyy"; done > "${LD}/nested.in"
+sed -i '10s/xxTOKENyy/TOKEN only/' "${LD}/nested.in"
+{ spec_line 10 10 r2 TOKEN; spec_line 20 20 r2 TOKEN; spec_line 1 50 r1 xxTOKENyy } > "${LD}/nested.spec"
+# Equal lengths, different rules and spans: the spec's order decides.
+print -rl -- "AAAA BBBB" "AAAA" "BBBB AAAA" > "${LD}/equal.in"
+{ spec_line 1 3 r3 AAAA; spec_line 1 1 r1 BBBB; spec_line 1 1 r2 AAAA; spec_line 3 3 r2 BBBB } > "${LD}/equal.spec"
+# Repeated and self-overlapping literals.
+print -rl -- "abab ababab abab" "aaaa" > "${LD}/repeated.in"
+{ spec_line 1 1 r1 abab; spec_line 2 2 r1 aa; spec_line 2 2 r2 aaa } > "${LD}/repeated.spec"
+# Pseudo-random cases (a fixed linear congruential sequence, so every run is
+# the same): short needles over a small alphabet, overlapping spans up to 60
+# lines, misses, quotes and backslashes.
+LC_ALL=C awk -v dir="${LD}" '
+  function rnd(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return int(seed / 65536) % n }
+  function word(n,   s, i) { s = ""; for (i = 0; i < n; i++) s = s substr(alpha, rnd(length(alpha)) + 1, 1); return s }
+  BEGIN {
+    seed = 20261221; alpha = "abc\"\\x"
+    for (t = 1; t <= 120; t++) {
+      f = sprintf("%s/random-%03d", dir, t); lines = 20 + rnd(60)
+      for (l = 1; l <= lines; l++) print word(rnd(30)) > (f ".in")
+      close(f ".in")
+      m = 1 + rnd(25)
+      for (k = 0; k < m; k++) {
+        lo = 1 + rnd(lines + 2); hi = lo + (rnd(3) ? 0 : rnd(60))
+        printf "%d\001%d\001r%d\001%s\n", lo, hi, rnd(3), word(1 + rnd(6)) > (f ".spec")
+      }
+      close(f ".spec")
+    }
+  }'
+check    "every case compared"                     "$(print -l "${LD}"/*.spec | wc -l)" "131"
+check    "the two passes agree on every case"      "$(literal_diff "${LD}")" ""
+check    "the miss past a wide span exits 3, as before" \
+  "$(HOME_DIR="${BASE}" zsh -c 'record_failure() { :; }; log_warn() { :; }; source "$1"; gate_literal_redact "$2.spec" "$2.in" > /dev/null; print $?' _ \
+    "${SCRIPT_DIR}/lib/state-gate.zsh" "${LD}/span-33-miss")" "3"
+
+print -r -- "a checked line jq reads as one object or array in the batch is one jq -e accepts alone"
+JV="${BASE}/json-batch"
+mkdir -p "${JV}"
+{
+  print -rl -- '{"a":1}' '[1,2]' '1' 'null' 'false' '"s"' '{"a":1} {"b":2}' '{"a":1' '' \
+    '  {"a":1}  ' '{"a":1}garbage' '[] 1' '{"a":"x"}'$'\t' '{"a":1}'$'\r'
+  printf '{"a":"\xff\xfe"}\n\xef\xbb\xbf{"a":1}\n{"a":"\x00"}\n{"a":1}\x00\n'
+} | awk '{ print NR "\001" $0 }' > "${JV}/numbered"
+batch="$(HOME_DIR="${BASE}" zsh -c 'record_failure() { :; }; log_warn() { :; }; source "$1"; gate_json_objects "$2"' _ \
+  "${SCRIPT_DIR}/lib/state-gate.zsh" "${JV}/numbered" | paste -sd,)"
+check    "the batch lists the lines that are one object or array" "${batch}" "1,2,10,13,14,15,16"
+alone=""
+while IFS= read -r rec; do
+  print -r -- "${rec#*$'\x01'}" | jq -e . > /dev/null 2>&1 && alone+="${rec%%$'\x01'*},"
+done < "${JV}/numbered"
+for n in ${(s:,:)batch}; do
+  [[ ",${alone}" == *",${n},"* ]] || bad "line ${n} is listed but jq -e refuses it alone"
+done
+ok "every line the batch lists passes jq -e on its own"
+
 # systemd ends a unit past TimeoutStartSec with TERM to every process in it.
 print -r -- "a run killed mid-scan leaves no work files behind"
 transcript_fixture gate-killed
@@ -3192,6 +3336,38 @@ check "the local .message.model fields are kept" \
   "${KEPT_MODEL},${KEPT_MODEL},${KEPT_MODEL}"
 check "the held list no longer carries it"         "$(grep_c_held)" "0"
 
+# The same for a beta name the scanner calls a generic API key: kept in an
+# api-request record's .params.betas, redacted everywhere else.
+KEPT_BETA="interleaved-thinking-2025-05-14"
+print -r -- "a delete ruled elsewhere scrubs the beta name here except at .params.betas"
+transcript_fixture gate-beta-delete
+FAKE_RULE=generic-api-key
+FAKE_SECRET="${KEPT_BETA}"
+LIVE="${SLUG_HOME}/abc.jsonl"
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+{
+  jq -c -n --arg b "${KEPT_BETA}" '{type:"api-request",uuid:"q1",params:{betas:["oauth-2025-04-20",$b]}}'
+  jq -c -n --arg b "${KEPT_BETA}" '{type:"user",uuid:"u1",message:{role:"user",content:("token=" + $b)}}'
+} > "${LIVE}"
+mkdir -p "${FIX_DECISIONS:h}"
+jq -c -n --arg f "$(fingerprint "${KEPT_BETA}" generic-api-key)" \
+  '{fingerprint:$f,decision:"delete",epoch:2,host:"other-box"}' > "${FIX_DECISIONS}"
+run_backup --force
+check "the backup exits clean"                     "${RC}" "0"
+check "the pushed .params.betas is kept" \
+  "$(jq -c 'select(.uuid == "q1") | .params.betas' "${SLUG_STATE}/abc.jsonl" 2> /dev/null)" "[\"oauth-2025-04-20\",\"${KEPT_BETA}\"]"
+check "the pushed prompt lost the name" \
+  "$(jq -r 'select(.uuid == "u1") | .message.content' "${SLUG_STATE}/abc.jsonl" 2> /dev/null)" "token=[REDACTED:generic-api-key]"
+check "the delete is offered"                      "$(grep_c_held)" "1"
+ANSWERS="y"
+run_backup --review-secrets
+check "applying it exits clean"                    "${RC}" "0"
+check "the local prompt lost the name" \
+  "$(jq -r 'select(.uuid == "u1") | .message.content' "${LIVE}")" "token=[REDACTED:generic-api-key]"
+check "the local .params.betas is kept" \
+  "$(jq -c 'select(.uuid == "q1") | .params.betas' "${LIVE}")" "[\"oauth-2025-04-20\",\"${KEPT_BETA}\"]"
+check "the held list no longer carries it"         "$(grep_c_held)" "0"
+
 print -r -- "an exempt model finding still lets the queued redactions apply"
 transcript_fixture gate-model-line-off
 FAKE_RULE=generic-api-key
@@ -3238,6 +3414,18 @@ for fault in empty truncate; do
   check  "applying it reports failure"             "${RC}" "1"
   same   "the live transcript is unchanged"        "${BASE}/gate-awk-${fault}/live-before" "${LIVE}"
   check  "and the finding is still held"           "$(grep_c_held)" "1"
+done
+
+print -r -- "a literal pass that fails or stops early holds the synced copy back whole"
+for fault in empty truncate; do
+  transcript_fixture "gate-awk-sync-${fault}"
+  secret_transcript
+  print -r -- '{"type":"user","text":"a second record"}' >> "${LIVE}"
+  FAKE_AWK="${fault}"
+  run_backup --force
+  FAKE_AWK=""
+  absent   "no copy is synced (${fault})"           "${SLUG_STATE}/abc.jsonl"
+  contains "it is held back whole"                 "${OUT}" "held back whole"
 done
 
 print -r -- "a model ID assignment in the shell history is held back as before"
@@ -5073,6 +5261,24 @@ check    "Codex's copy loses it in .message.model too" \
   "$(jq -r 'select(.type == "assistant") | .message.model' "${FIX_STATE}/codex/sessions/2026/09/23/rollout-a.jsonl" 2> /dev/null)" "[REDACTED:generic-api-key]"
 check    "and so does agy's" \
   "$(jq -r 'select(.type == "assistant") | .message.model' "${FIX_STATE}/agy/conversations/${AGY_ID1}.jsonl" 2> /dev/null)" "[REDACTED:generic-api-key]"
+
+print -r -- "the beta name is kept only in Claude's transcripts, not in Codex's or agy's"
+state_fixture gate-beta-clients
+TRANSCRIPTS=1
+codex_home
+agy_home
+FAKE_RULE=generic-api-key
+FAKE_SECRET="${KEPT_BETA}"
+beta_rec="$(jq -c -n --arg b "${KEPT_BETA}" '{type:"api-request",timestamp:"t3",params:{betas:["oauth-2025-04-20",$b]}}')"
+print -rl -- "${beta_rec}" >> "${CX}/sessions/2026/09/23/rollout-a.jsonl"
+touch -d '1 hour ago' "${CX}/sessions/2026/09/23/rollout-a.jsonl"
+agy_conversation "${AGY_ID1}" "${beta_rec}"
+run_backup --state-only --force
+check    "the run exits clean"                     "${RC}" "0"
+check    "Codex's copy loses it in .params.betas" \
+  "$(jq -r 'select(.type == "api-request") | .params.betas[1]' "${FIX_STATE}/codex/sessions/2026/09/23/rollout-a.jsonl" 2> /dev/null)" "[REDACTED:generic-api-key]"
+check    "and so does agy's" \
+  "$(jq -r 'select(.type == "api-request") | .params.betas[1]' "${FIX_STATE}/agy/conversations/${AGY_ID1}.jsonl" 2> /dev/null)" "[REDACTED:generic-api-key]"
 
 print -r -- "no agy metadata for a transcript the copy step skips"
 state_fixture agy-meta-skipped

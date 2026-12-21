@@ -2,16 +2,20 @@
 
 ## 1. Post-Gate Phase Profiling
 
-- [ ] 1.1 After `protect-transcript-metadata` lands, profile `flakelab-state-sync.service` separating selection, staging, `gitleaks` scan, literal/carrier expansion, sort, `awk` replacement, `checked[]` JSON validation, and placement CPU/memory; record baseline metrics and stop without speculative caching if latency is already bounded.
+- [x] 1.1 Profile the state sync and record the baseline. Done before this change on real transcripts (design.md, Context); the before/after on synthetic data compares `protect-transcript-metadata` round 2 (`1978271`), which the real profile predates.
 
 ## 2. Line-Indexed Redaction and Batched Validation in `state-gate.zsh`
 
-- [ ] 2.1 Refactor the `awk` pass in `files/scripts/lib/state-gate.zsh` to fast-path unaffected lines in O(1), merge per-line narrow buckets and active wide spans in stable global rank order (longest-needle-first, equal-length first-rule), clear `applied` per active line only, and distinguish soft literal misses (exit 3) from hard `awk` errors or line-count truncation (failing closed on hard errors).
-- [ ] 2.2 Replace the per-line `jq -e .` fork loop over `checked[]` (`state-gate.zsh:809-825`) with a single batched JSON validation pass, preserving `gate_redact_line_strings` fallback semantics for escaped quotes, trailing backslashes, structural keys, and invalid JSON without undoing verified assistant `.message.model` protection.
-- [ ] 2.3 Verify `files/scripts/lib/state-sync.zsh` preserves zero push-side freshness skips, consistent complete-prefix copy/retry on growing or concurrently replaced sources, no regression of concurrently advanced destinations, parked/diverged branch handling, and bounded catch-up when a `claudeStatePushCmd` fires during an active run.
+- [x] 2.1 Index the awk literal pass by line (`gate_literal_redact`), keeping deduplication, the stable longest-first order and exit 3 for an uncovered miss. Correction: the gate writes single-line spec entries only, so no wide-span merge is needed; the soft/hard status split and the line-count check (`gate_same_records`) were already in place.
+- [x] 2.2 Validate the changed lines with one jq (`gate_json_objects`) and one awk (`gate_lines_holding`), `jq -e .` alone only for a line the jq does not list, the original read only for lines to redo. Under the same intent: fingerprints once per rule and secret (`gate_fingerprint_memo`), rulings from the loaded table, and one classifier call per kept ID in the re-scan.
+- [x] 2.3 Verify the push leg of `state-sync.zsh` on the code and the tests: no freshness skip, snapshot staging with the half-written last line kept, grow-only placement by newline count, parked forks, `flock`; a session-end start during a run joins the running oneshot job and its tail comes with the next timer run.
 
 ## 3. Differential Equivalence and Performance Verification
 
-- [ ] 3.1 Add differential equivalence tests in `files/scripts/test-nix-backup` comparing the optimized path against the post-`protect-transcript-metadata` reference on: unaffected lines, duplicates, `32`/`33`/`34`-line spans, short narrow inside long wide span, equal-length different rules, repeated literals, escaped quotes, trailing backslashes, invalid JSON, hard awk error refusal, unresolved-finding refusal, and identical review counters/holds.
-- [ ] 3.2 Add synthetic large sparse and dense transcript benchmarks measuring deterministic operation counts, before/after CPU time, and peak memory, plus concurrent-growth / same-line-count-replacement / active-hook tests.
-- [ ] 3.3 Run `test-nix-backup`, `make lint`, `nix fmt`, `nix flake check`, `gitleaks dir openspec/`, and `openspec validate reduce-state-sync-cpu --strict`.
+- [x] 3.1 Differential tests in `test-nix-backup`: the indexed literal pass against the round-2 program on unaffected lines, duplicates, 32/33/34-line spans with and without a miss, a short needle inside a long span, equal-length rules, repeated literals and 120 pseudo-random specs; the batched validation against `jq -e .`. The whole gate was compared once against `1978271` on 33 synthetic cases with the real scanner (design.md, Results). The existing suites cover escaped quotes, trailing backslashes, invalid JSON, hard awk errors and unresolved findings.
+- [x] 3.2 Synthetic sparse, dense and large-line transcripts built at runtime, before/after CPU and memory (design.md, Results); tool-call counts that do not grow with finding lines, growth during a scan and a run waiting for the lock in `test-state-gate`. Same-line-count copies stay as they are (existing test).
+- [x] 3.3 Run `test-state-gate`, `test-nix-backup`, their flake checks (`state-gate`, `nix-backup`), `make lint`, `nix fmt`, `gitleaks dir openspec/` and `openspec validate reduce-state-sync-cpu --strict`; the full `make test` and `nix flake check` run in CI.
+
+## 4. Claude's beta names
+
+- [x] 4.1 Keep `interleaved-thinking-2025-05-14`, the one of the 22 beta names the pinned scanner reports, in `api-request` records' `.params.betas` of Claude transcripts (sync, full backup, review scrub), redacted everywhere else and in Codex and agy transcripts; `transcript-model-repair` leaves it off. Tests with the real scanner in `test-state-gate`, with the fake one in `test-nix-backup`. Correction: the brief expected `thinking-token-count-2026-05-13`, which is the keyword neighbour, not the name reported.
