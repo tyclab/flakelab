@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Sync the pinned T3 Code Windows app and its Start menu entry; never start it."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -25,6 +28,7 @@ def read_json(path, default):
 
 
 def save(path, data):
+    # The run holds the lock, so the fixed .tmp name beside the record is its own.
     text = json.dumps(data, indent=2, sort_keys=True) + '\n'
     if path.exists() and path.read_text() == text:
         return
@@ -45,6 +49,32 @@ def sha256(path):
 def stat_of(path):
     st = os.stat(path)
     return {'size': st.st_size, 'mtime_ns': st.st_mtime_ns}
+
+
+def regular(path):
+    return path.is_file() and not path.is_symlink()
+
+
+def staging_of(path, token):
+    # A random name per run, recorded before the file exists: a file that merely looks
+    # like a staging copy is never flakelab's to overwrite or remove.
+    return path.with_name(f'{path.stem}.{token}{TMP}{path.suffix}')
+
+
+def is_staging_of(staging, path):
+    return staging.parent == path.parent and re.fullmatch(
+        re.escape(path.stem) + r'\.[0-9a-f]{16}' + re.escape(TMP + path.suffix), staging.name)
+
+
+def copy(src, staging):
+    # 'x' creates the file or fails, so nothing already there, a link included, is written through.
+    with open(src, 'rb') as source, open(staging, 'xb') as target:
+        shutil.copyfileobj(source, target, 1 << 20)
+
+
+def write(staging, data):
+    with open(staging, 'xb') as target:
+        target.write(data)
 
 
 def command(*args):
@@ -102,65 +132,88 @@ def locked(exe):
         return True
 
 
-def main():
-    parser = argparse.ArgumentParser(description='flakelab t3code-windows: sync the pinned T3 Code Windows app; --dry-run reports drift (exit 1).')
-    parser.add_argument('--dry-run', action='store_true')
-    args = parser.parse_args()
-    # The wrapper says what the configuration wants. Run bare from a checkout, an empty
-    # package would read as "turned off" and remove an installed app.
-    if os.environ.get('FLAKELAB_T3CODE_WINDOWS_CONFIGURED') != '1':
-        print('t3code-windows: run it as flakelab t3code-windows: without its wrapper this run does not know the configuration.', file=sys.stderr)
-        return 2
-    home = Path.home()
-    state = home / '.local/state/flakelab/t3code-windows.json'
-    old = read_json(state, {})
-    package = os.environ.get('FLAKELAB_T3CODE_WINDOWS_PACKAGE', '')
-    telemetry = os.environ.get('FLAKELAB_T3CODE_TELEMETRY') == '1'
-    if not package and not old:
-        return 0
-    if old:
-        profile, local, roaming = map(Path, old['roots'])
-    elif os.environ.get('FLAKELAB_T3CODE_WINDOWS_PROFILE'):
+def current_roots():
+    if os.environ.get('FLAKELAB_T3CODE_WINDOWS_PROFILE'):
         profile = Path(os.environ['FLAKELAB_T3CODE_WINDOWS_PROFILE'])
-        local, roaming = profile / 'AppData/Local', profile / 'AppData/Roaming'
-    else:
-        cmd = shutil.which('cmd.exe') or '/mnt/c/Windows/System32/cmd.exe'
-        profile, local, roaming = [Path(wslpath('-u', command(cmd, '/c', 'echo', '%' + key + '%')))
-                                   for key in ['USERPROFILE', 'LOCALAPPDATA', 'APPDATA']]
-    # Unmounted, /mnt/c answers for no path under it: neither a removal nor a write may read that as gone or empty.
-    unreachable = next((root for root in [profile, local, roaming]
-                        if not root.is_dir() and not (root.is_relative_to(profile) and profile.is_dir())), None)
-    if unreachable:
-        print(f't3code-windows: {unreachable} is unreachable, so ' + (
+        return [profile, profile / 'AppData/Local', profile / 'AppData/Roaming']
+    cmd = shutil.which('cmd.exe') or '/mnt/c/Windows/System32/cmd.exe'
+    return [Path(wslpath('-u', command(cmd, '/c', 'echo', '%' + key + '%')))
+            for key in ['USERPROFILE', 'LOCALAPPDATA', 'APPDATA']]
+
+
+def unreachable(roots, package):
+    # Unmounted, /mnt/c answers for no path under it, and an AppData folder missing under a
+    # visible profile is as unreachable: neither a removal nor a write may read that as empty.
+    root = next((root for root in roots if not root.is_dir()), None)
+    if root:
+        print(f't3code-windows: {root} is unreachable, so ' + (
             'nothing was synced; retry flakelab t3code-windows once it is reachable.' if package else
             'the managed files could not be removed; the ownership record is kept, and the next run removes them.'),
             file=sys.stderr)
+    return root
+
+
+def package_files(package):
+    """Every file of the package; one it cannot read is an error, never a smaller package."""
+    def fail(error):
+        raise Refused(f'the package {package} cannot be read ({error.strerror}: {error.filename}); nothing was changed')
+    files = {}
+    for root, dirs, names in os.walk(package, onerror=fail):
+        dirs.sort()
+        for n in sorted(names):
+            files[(Path(root) / n).relative_to(package)] = Path(root) / n
+    if Path(EXE) not in files:
+        raise Refused(f'the package {package} has no {EXE}; nothing was changed')
+    return files
+
+
+def check_record(old, state, program, menu, shortcut):
+    def inside(name, top):
+        path = Path(name)
+        return path.is_absolute() and '..' not in path.parts and (path.is_relative_to(program) or path == top)
+    bad = [name for name in old.get('files', {}) if not inside(name, shortcut)]
+    bad += [entry['staging'] for name, entry in old.get('files', {}).items()
+            if 'staging' in entry and not is_staging_of(Path(entry['staging']), Path(name))]
+    bad += [name for name in old.get('directories', []) if not inside(name, menu)]
+    if bad:
+        raise Refused(f'the ownership record {state} names {bad[0]}, outside the managed paths; nothing was changed')
+
+
+def settle(files):
+    """A run stopped part way leaves a path flakelab's only with the bytes recorded for it."""
+    settled = {}
+    for name, entry in files.items():
+        path, pending = Path(name), entry.get('pending')
+        if pending and regular(path) and sha256(path) == pending:
+            settled[name] = {'sha256': pending, **stat_of(path)}
+        elif entry.get('sha256'):
+            settled[name] = {k: entry[k] for k in ('sha256', 'size', 'mtime_ns') if k in entry}
+    return settled
+
+
+def sync(state, old, roots, package, files, telemetry, dry_run):
+    """Bring the copy under these Windows roots to the package; an empty package removes it."""
+    if unreachable(roots, package):
         return 1
+    profile, local, roaming = roots
     program = local / 'Programs/t3code-flakelab'
     menu = roaming / 'Microsoft/Windows/Start Menu/Programs'
     shortcut = menu / 'T3 Code (flakelab).lnk'
     exe, launcher = program / EXE, program / LAUNCHER
-    owned = old.get('files', {})
-    for name in owned:
-        path = Path(name)
-        if not (path.is_absolute() and '..' not in path.parts and (path.is_relative_to(program) or path == shortcut)):
-            raise Refused(f'the ownership record {state} names {name}, outside the managed paths; nothing was changed')
+    check_record(old, state, program, menu, shortcut)
+    recorded = old.get('files', {})
+    owned = settle(recorded)
+    staged = [Path(e['staging']) for e in recorded.values() if 'staging' in e and os.path.lexists(e['staging'])]
 
     # What the configuration wants: every file of the package, the launcher, the shortcut.
-    sources = {}
-    if package:
-        for root, dirs, names in os.walk(package):
-            dirs.sort()
-            for n in sorted(names):
-                src = Path(root) / n
-                sources[program / src.relative_to(package)] = src
+    sources = {program / rel: src for rel, src in files.items()}
     want_launcher = launcher_text(telemetry) if package else None
     same_package = package and old.get('package') == package
 
     def unchanged(path, entry):
         # Stat only: a digest would read 900 MB over the Windows mount on every doctor run.
         try:
-            return entry.get('sha256') is not None and stat_of(path) == {k: entry.get(k) for k in ('size', 'mtime_ns')}
+            return 'sha256' in entry and stat_of(path) == {k: entry.get(k) for k in ('size', 'mtime_ns')}
         except FileNotFoundError:
             return False
 
@@ -171,8 +224,8 @@ def main():
             continue
         if not os.path.lexists(path):
             removals.append((path, False))
-        elif entry.get('sha256') is None or unchanged(path, entry) or (
-                path.stat().st_size < 1 << 20 and sha256(path) == entry['sha256']):
+        elif regular(path) and path.stat().st_size == entry.get('size') and sha256(path) == entry['sha256']:
+            # Removed only while it holds the bytes flakelab wrote: an edit can keep size and mtime.
             removals.append((path, True))
         else:
             keeps.append(path)
@@ -181,16 +234,17 @@ def main():
             raise Refused(f'{path} exists and flakelab did not write it; move it away, then retry flakelab t3code-windows')
     # The same package: a file is current while its stat is the one recorded.
     writes = [path for path in sources if not unchanged(path, owned.get(str(path), {}))] if same_package else []
-    launcher_stale = package and not (launcher.is_file() and owned.get(str(launcher), {}).get('sha256') == hashlib.sha256(want_launcher).hexdigest()
+    launcher_stale = package and not (regular(launcher) and owned.get(str(launcher), {}).get('sha256') == hashlib.sha256(want_launcher).hexdigest()
                                       and sha256(launcher) == owned[str(launcher)]['sha256'])
-    shortcut_stale = package and not (shortcut.is_file() and owned.get(str(shortcut), {}).get('sha256') == sha256(shortcut))
+    shortcut_stale = package and not (regular(shortcut) and owned.get(str(shortcut), {}).get('sha256') == sha256(shortcut))
 
-    if args.dry_run:
-        changes = (['remove ' + str(p) for p, present in removals if present]
+    if dry_run:
+        changes = (['remove ' + str(p) for p in staged]
+                   + ['remove ' + str(p) for p, present in removals if present]
                    + ([f'update {program} to {Path(package).name}'] if package and not same_package else ['write ' + str(p) for p in writes])
                    + (['write ' + str(launcher)] if launcher_stale else [])
                    + (['create shortcut ' + str(shortcut)] if shortcut_stale else []))
-        if package != old.get('package', '') or keeps or any(not present for _, present in removals):
+        if package != old.get('package', '') or keeps or any(not present for _, present in removals) or owned != recorded:
             changes.append('update ownership record')
         for change in changes:
             print('t3code-windows: would ' + change)
@@ -208,20 +262,43 @@ def main():
     touches_app = writes or any(p.is_relative_to(program) and p != launcher for p, present in removals if present)
     if touches_app and locked(exe):
         raise Refused(f'{exe} is in use. Close T3 Code, then retry flakelab t3code-windows.')
-    progress = {'roots': list(map(str, [profile, local, roaming])), 'package': old.get('package', ''),
-                'files': dict(owned), 'directories': list(old.get('directories', []))}
+    progress = {'roots': list(map(str, roots)), 'package': old.get('package', ''),
+                'files': dict(recorded), 'directories': list(old.get('directories', []))}
     directories = set(progress['directories'])
+    token = secrets.token_hex(8)
 
     def record():
         progress['directories'] = sorted(d for d in directories if Path(d).is_dir())
         save(state, progress)
 
-    def prepare(path, base):
-        no_links(path.parent, base)
+    def put(path, base, say, produce, digest=None):
+        """Stage under this run's recorded name, then rename over the path. A run killed part way
+        leaves the path as it was or holding the recorded bytes, and its staging copy recorded."""
+        no_links(path, base)
         directories.update(str(p) for p in path.parents if p.is_relative_to(base) and not p.exists())
         path.parent.mkdir(parents=True, exist_ok=True)
+        print(f't3code-windows: {say} {path}', flush=True)
+        staging = staging_of(path, token)
+        entry = progress['files'][str(path)] = {**progress['files'].get(str(path), {}), 'staging': str(staging)}
+        if digest:
+            entry['pending'] = digest
+        record()
+        try:
+            produce(staging)
+            if not digest:
+                entry['pending'] = digest = sha256(staging)
+                record()
+            staging.replace(path)
+            progress['files'][str(path)] = {'sha256': digest, **stat_of(path)}
+        finally:
+            staging.unlink(missing_ok=True)
 
     try:
+        for path in staged:
+            no_links(path, program if path.is_relative_to(program) else menu)
+            print('t3code-windows: remove ' + str(path), flush=True)
+            path.unlink()
+        progress['files'] = dict(owned)
         for path in keeps:
             print(f't3code-windows: keep {path}: changed since flakelab wrote it')
             progress['files'].pop(str(path), None)
@@ -230,40 +307,18 @@ def main():
                 no_links(path, program if path.is_relative_to(program) else menu)
                 print('t3code-windows: remove ' + str(path), flush=True)
                 path.unlink()
-            path.with_name(path.name + TMP).unlink(missing_ok=True)
             progress['files'].pop(str(path), None)
         if package:
-            # Recorded before the first byte is written, so a run killed part way leaves these
-            # paths flakelab's: the next run finishes them, or removes them when turned off.
             for path in writes:
-                progress['files'][str(path)] = {'sha256': None}
+                put(path, program, 'write', lambda staging, src=sources[path]: copy(src, staging),
+                    digests.get(path) or sha256(sources[path]))
+            # Only now does every file the record names hold this package's bytes.
             progress['package'] = package
-            record()
-            for path in writes:
-                prepare(path, program)
-                print('t3code-windows: write ' + str(path), flush=True)
-                tmp = path.with_name(path.name + TMP)
-                try:
-                    shutil.copyfile(sources[path], tmp)
-                    tmp.replace(path)
-                finally:
-                    tmp.unlink(missing_ok=True)
-                digest = digests.get(path) or owned.get(str(path), {}).get('sha256') or sha256(sources[path])
-                progress['files'][str(path)] = {'sha256': digest, **stat_of(path)}
             if launcher_stale:
-                prepare(launcher, program)
-                print('t3code-windows: write ' + str(launcher), flush=True)
-                progress['files'][str(launcher)] = {'sha256': None}
-                record()
-                launcher.write_bytes(want_launcher)
-                progress['files'][str(launcher)] = {'sha256': hashlib.sha256(want_launcher).hexdigest(), **stat_of(launcher)}
+                put(launcher, program, 'write', lambda staging: write(staging, want_launcher),
+                    hashlib.sha256(want_launcher).hexdigest())
             if shortcut_stale:
-                prepare(shortcut, menu)
-                print('t3code-windows: create shortcut ' + str(shortcut), flush=True)
-                progress['files'][str(shortcut)] = {'sha256': None}
-                record()
-                create_shortcut(local, shortcut, launcher, exe)
-                progress['files'][str(shortcut)] = {'sha256': sha256(shortcut), **stat_of(shortcut)}
+                put(shortcut, menu, 'create shortcut', lambda staging: create_shortcut(local, staging, launcher, exe))
     finally:
         record()
     for directory in sorted(directories, key=len, reverse=True):
@@ -277,14 +332,61 @@ def main():
         print('t3code-windows: removed; T3 Code\'s own data stays')
     else:
         record()
-        if not (writes or removals or keeps or launcher_stale or shortcut_stale or not same_package):
+        if not (staged or writes or removals or keeps or launcher_stale or shortcut_stale
+                or not same_package or owned != recorded):
             print('t3code-windows: current')
     return 0
 
 
+def main():
+    parser = argparse.ArgumentParser(description='flakelab t3code-windows: sync the pinned T3 Code Windows app; --dry-run reports drift (exit 1).')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args()
+    # The wrapper says what the configuration wants. Run bare from a checkout, an empty
+    # package would read as "turned off" and remove an installed app.
+    if os.environ.get('FLAKELAB_T3CODE_WINDOWS_CONFIGURED') != '1':
+        print('t3code-windows: run it as flakelab t3code-windows: without its wrapper this run does not know the configuration.', file=sys.stderr)
+        return 2
+    state = Path.home() / '.local/state/flakelab/t3code-windows.json'
+    package = os.environ.get('FLAKELAB_T3CODE_WINDOWS_PACKAGE', '')
+    telemetry = os.environ.get('FLAKELAB_T3CODE_TELEMETRY') == '1'
+    if not package and not state.exists():
+        return 0
+    # One run at a time: an update, a manual sync and a removal share the record and the tree.
+    state.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(state.with_name('t3code-windows.lock'), 'a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if args.dry_run:
+            print('t3code-windows: another flakelab t3code-windows run is in progress; check again once it is done', file=sys.stderr)
+            return 1
+        print('t3code-windows: waiting for another flakelab t3code-windows run to finish', file=sys.stderr, flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    old = read_json(state, {})
+    if not package:
+        # Removed from where flakelab wrote it.
+        return sync(state, old, list(map(Path, old['roots'])), '', {}, telemetry, args.dry_run) if old else 0
+    files = package_files(package)
+    roots = current_roots()
+    recorded = list(map(Path, old.get('roots', [])))
+    if old and recorded[1:] != roots[1:]:
+        # An AppData folder moved: the copy follows it, and nothing more is written at the former place.
+        if unreachable(roots, package):
+            return 1
+        for before, now in zip(recorded[1:], roots[1:]):
+            if before != now:
+                print(f't3code-windows: {before} is now {now}: the copy flakelab wrote there moves', flush=True)
+        moved = sync(state, old, recorded, '', {}, telemetry, args.dry_run)
+        if moved and not args.dry_run:
+            return moved
+        return max(moved, sync(state, {}, roots, package, files, telemetry, args.dry_run))
+    return sync(state, old, roots, package, files, telemetry, args.dry_run)
+
+
 if __name__ == '__main__':
     # A TERM (flakelab update stopped) unwinds through the finally blocks: the ownership
-    # record is written and the half-copied file and the shortcut script's copy removed.
+    # record is written and the staging copy and the shortcut script's copy removed.
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     try:
         sys.exit(main())
