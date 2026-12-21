@@ -2919,9 +2919,10 @@ in
     # A started session reports to tycswap wherever tycswap is installed.
     assert lib.hasInfix "/bin/tycswap start --started" (settingsOf self.nixosConfigurations.default);
     assert !(lib.hasInfix "--arg tycswapStarted" (settingsOf bad));
-    # The statusline is the plugin command itself: the retired tee was a store
-    # script whose text (and its accounts ingest) the activation never carried.
-    assert lib.hasInfix "statusline-command.sh" (settingsOf statusline);
+    # The statusline is the selection writer's script on every backend; the
+    # claude-settings check reads that it runs the plugin.
+    assert lib.hasInfix "--arg statusline /nix/store/" (settingsOf statusline);
+    assert lib.hasInfix "-flakelab-claude-statusline " (settingsOf statusline);
     assert !self.nixosConfigurations.default.config.programs.zsh.enableGlobalCompInit;
     pkgs.runCommandLocal "flakelab-check-tycswap-timer" { } ''
       follower=${lib.concatStringsSep " " (lib.toList (hmOf self.nixosConfigurations.default).systemd.user.services.flakelab-tycswap-log.Service.ExecStart)}
