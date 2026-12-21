@@ -35,6 +35,7 @@ typeset -a WRAPPERS=(
   nix-provision nix-overlay-generate build-dev-wsl-nix test-provision-nix
   get_current_wsl_distro_name nix-tycswap-tray clone-repos activate-hooks report-stale-repos
   nix-herdr-windows
+  nix-t3code-windows
   glab-group-projects
 )
 for w in "${WRAPPERS[@]}"; do
@@ -76,9 +77,10 @@ typeset -a ORDER=(
   update update-all doctor backup sessions notify web mcp clone provision overlay-gen build-distro
   test-provision distro-name tray clone-repos activate-hooks stale-repos
   herdr-windows
+  t3code-windows
   glab-projects
 )
-typeset -a WSL_ONLY=( provision build-distro test-provision distro-name tray herdr-windows )
+typeset -a WSL_ONLY=( provision build-distro test-provision distro-name tray herdr-windows t3code-windows )
 
 # run_router <target|""> <args...> — sets OUT and RC; an empty target leaves the env
 # var genuinely unset, which is what checkout mode looks like.
@@ -113,7 +115,7 @@ check "menu entries cover every public router command" "$listed" "$(printf '%s\n
 
 print -r -- "no FLAKELAB_TARGET (checkout mode): every verb available"
 run_router "" --help
-check "--help lists all 20 commands" "$(count_listed)" "20"
+check "--help lists all 21 commands" "$(count_listed)" "21"
 check "--help exits 0" "${RC}" "0"
 
 run_router "" mcp
@@ -125,9 +127,9 @@ contains "build-distro dispatches with no target set" "${OUT}" "ran:build-dev-ws
 check "build-distro exits 0 with no target set" "${RC}" "0"
 
 print -r -- ""
-print -r -- "FLAKELAB_TARGET=proxmox-vm: the six wsl-only verbs are gated"
+print -r -- "FLAKELAB_TARGET=proxmox-vm: the seven wsl-only verbs are gated"
 run_router "proxmox-vm" --help
-check "--help lists 14 commands (20 minus the six wsl-only verbs)" "$(count_listed)" "14"
+check "--help lists 14 commands (21 minus the seven wsl-only verbs)" "$(count_listed)" "14"
 for c in "${WSL_ONLY[@]}"; do
   excludes "--help does not list '${c}' on proxmox-vm" "${OUT}" $'\n'"  ${c} "
 done
@@ -228,6 +230,16 @@ at_tty 'tray\rstatus\r' "${MENUENV[@]}" zsh "${ROUTER}"
 contains "the Windows tray is reachable on a WSL target" "${OUT}" "ran:nix-tycswap-tray status"
 run_router wsl herdr-windows --dry-run
 contains "the Windows frontend status reaches its wrapper" "${OUT}" "ran:nix-herdr-windows --dry-run"
+run_router wsl t3code-windows --dry-run
+contains "the T3 Code Windows app's status reaches its wrapper" "${OUT}" "ran:nix-t3code-windows --dry-run"
+run_router proxmox-vm t3code-windows
+contains "the T3 Code Windows app is refused off wsl" "${OUT}" "t3code-windows: not available on target proxmox-vm (wsl only)"
+# A checkout has no wrapper to say what the configuration wants, so the script refuses
+# rather than read the missing package as "turned off" and remove an installed app.
+# Run through python3: the build sandbox has no /usr/bin/env for its shebang.
+OUT="$(env -u FLAKELAB_DISPATCH_DIR -u FLAKELAB_TARGET -u FLAKELAB_T3CODE_WINDOWS_CONFIGURED python3 "${SCRIPT_DIR}/nix-t3code-windows" 2>&1)"; RC=$?
+check "a checkout run of t3code-windows exits 2" "${RC}" "2"
+contains "and says to run it through the wrapper" "${OUT}" "run it as flakelab t3code-windows"
 at_tty 'notify\rhello; $(false) terminal\r--title\r~/literal title\r--dry-run\r\r' "${MENUENV[@]}" zsh "${ROUTER}"
 contains "notification preview goes through the normal dispatcher" "${OUT}" "ran:notify --message hello; \$(false) terminal --title ~/literal title --dry-run"
 contains "spaces and shell syntax stay together as one literal value" "${OUT}" 'argv-word: [hello; $(false) terminal]'

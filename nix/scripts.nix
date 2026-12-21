@@ -341,6 +341,20 @@ rec {
     exec ${pkgs.python3}/bin/python3 ${s}/nix-herdr-windows "$@"
   '';
 
+  # T3 Code's Windows app (installT3CodeWindowsApp): the package is referenced only where
+  # it is on, so a box without it never fetches it; CONFIGURED tells the script that an
+  # empty package means "turned off" (files/scripts/nix-t3code-windows).
+  nix-t3code-windows = pkgs.writeShellScriptBin "nix-t3code-windows" ''
+    export FLAKELAB_T3CODE_WINDOWS_CONFIGURED=1
+    export FLAKELAB_T3CODE_WINDOWS_PACKAGE=${
+      lib.escapeShellArg (
+        if cfg.target == "wsl" && cfg.installT3CodeWindowsApp then "${pkgs.t3codeWindows}" else ""
+      )
+    }
+    export FLAKELAB_T3CODE_TELEMETRY=${if cfg.t3codeTelemetry then "1" else "0"}
+    exec ${pkgs.python3}/bin/python3 ${s}/nix-t3code-windows "$@"
+  '';
+
   # $0 yields /nix once packaged, so FLAKELAB_REPO_ROOT carries the repo root instead.
   # `nix` and `nixos-rebuild` stay on $PATH: they must be the running system's, not a
   # second copy pinned here.
@@ -584,6 +598,7 @@ rec {
     }
     export FLAKELAB_AGY_AGENT_DEFAULTS=${lib.boolToString cfg.agy.agentDefaults}
     export FLAKELAB_INSTALL_TYCSWAP=${lib.boolToString cfg.installTycswap}
+    export FLAKELAB_INSTALL_T3CODE=${lib.boolToString cfg.installT3Code}
     export FLAKELAB_TYCSWAP_AUTOSWITCH=${lib.boolToString (cfg.tycswapAutoSwitchInterval != null)}
     ${trayEnv}
     # Which secrets file the shell sources, decided on the same option as zsh.nix.
@@ -596,6 +611,7 @@ rec {
         pkgs.zsh
         nix-tycswap-tray
         nix-herdr-windows
+        nix-t3code-windows
         nix-access-tokens
         pkgs.git
         pkgs.openssh
