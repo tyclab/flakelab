@@ -1778,7 +1778,9 @@ in
         : > seen
         while [ -s frontier ]; do
           sort -u -o seen seen frontier
-          xargs grep -ohE '/nix/store/[0-9a-z]{32}-[^"]+\.drv' < frontier | sort -u | comm -23 - seen > next || true
+          # A derivation that cannot be read fails the walk (cat); grep's 1 is only "no match".
+          xargs cat < frontier > text
+          { grep -oE '/nix/store/[0-9a-z]{32}-[^"]+\.drv' text || [ $? -eq 1 ]; } | sort -u | comm -23 - seen > next
           mv next frontier
         done
         for unit in claude-sessions flakelab-web.service; do
@@ -1787,7 +1789,8 @@ in
             exit 1
           }
         done
-        xargs grep -ohiE '/nix/store/[0-9a-z]{32}-[-+._?=0-9a-z]*herdr[-+._?=0-9a-z]*' < seen > herdr || true
+        xargs cat < seen > text
+        { grep -oiE '/nix/store/[0-9a-z]{32}-[-+._?=0-9a-z]*herdr[-+._?=0-9a-z]*' text || [ $? -eq 1 ]; } > herdr
         if [ -s herdr ]; then
           sort -u herdr
           echo "$name: Herdr is in the graph" >&2
