@@ -51,6 +51,6 @@ None.
   `files/scripts/flakelab-menu`, `files/scripts/nix-doctor`, `files/config/web/index.html`,
   `files/scripts/lib/test_web.py` (deleted), `files/scripts/test-web`,
   `files/scripts/test-flakelab-cli`, `files/scripts/test-nix-doctor`, `remote-sessions.md`,
-  `ARCHITECTURE.md`.
+  `ARCHITECTURE.md`, `CHANGELOG.md`.
 - Dependency: MUST merge and roll out only after downstream overlays withdraw `web.terminal` and
   `web.tmuxSession` across all hosts (both WSL and headless VM).

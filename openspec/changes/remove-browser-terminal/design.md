@@ -11,8 +11,10 @@ In `files/scripts/lib/web.py`:
 
 - `do_GET` / `do_POST` enforce `Host` validation (`421`) first, then bearer authentication (`401`)
   for `/api/*`, then JSON body parsing (`400`) before route dispatch (`404`).
-- `TokenStore` (`web.py:132-170`) holds `self.sessions` and calls `self.sessions.clear()` on token
+- `Token` (`web.py:131-193`) holds `self.sessions` and calls `self.sessions.clear()` on token
   load/reload — both must be removed together cleanly.
+- `Handler.rbufsize = 0` exists only so the tunnel hands ttyd every byte after the headers
+  (commit bb9fd32), and `send_json`'s `extra` headers carry only the terminal cookie.
 - `files/scripts/lib/test_web.py:1-122` tests only `TerminalRelay` and is invoked alongside
   `test_agent_explorer.py` at `files/scripts/test-web:397-401`, where `test-web:365-377,392-398`
   also reference cookie `${SID}`.
@@ -40,20 +42,31 @@ In `files/scripts/lib/web.py`:
 ## Decisions
 
 1. **Delete `web.terminal` and `web.tmuxSession` cleanly after bridge overlay withdrawal.**
-   Test `web.terminal = true`, `web.terminal = false`, and `web.tmuxSession` assignments against
-   this module to confirm explicit Nix eval failure on unmigrated overlays.
+   Test `web.terminal = true`, `web.terminal = false`, and `web.tmuxSession` assignments through
+   `mkSystem`, the overlay path, to confirm explicit Nix eval failure on unmigrated overlays
+   ("The option `flakelab.web.terminal' does not exist").
 
 2. **Strip all cookie/session machinery from `web.py` while keeping Host -> Auth -> Body order.**
    Delete `http.cookies`, `COOKIE`, `self.sessions`, `self.sessions.clear()`, `terminal_session`,
    `is_terminal`, `POST /api/terminal`, `/terminal*` handlers, and `"terminal"` from `/api/state`
-   (alongside `files/config/web/index.html:54,77,163-168,194-199`). Preserve exact `421` -> `401` ->
-   `400`/`404` behavior so no auth check is weakened.
+   (alongside `files/config/web/index.html:54,77,163-168,194-199`), the unbuffered request stream
+   and the `extra` header hook. Preserve exact `421` -> `401` -> `400`/`404` behavior so no auth
+   check is weakened.
 
 3. **Keep `neverRestartedByActivation` and check BOTH web and ttyd cgroups on rollout.**
    Because `flakelab-web.service` sets `X-RestartIfChanged=false` and defaults to
    `KillMode=control-group`, rollout verification must inspect BOTH `flakelab-ttyd.service` and
    `flakelab-web.service` cgroups before stopping/restarting, refresh `flakelab-web.service` on WSL
    hosts as well as VMs, and verify the running executable generation via `nix-doctor:895-925`.
+   The doctor's restart hint and `remote-sessions.md` name
+   `systemd-cgls --user-unit flakelab-web.service` before a restart; the changelog names the same
+   check for `flakelab-ttyd.service` before the first switch to this version.
+
+4. **Check the closure on the derivation graph, not on built systems.** `nix flake check` builds
+   neither system, and `exportReferencesGraph` adds every derivation's outputs. The flake check
+   walks the `.drv` files from each system's top derivation (present in the sandbox as the closure
+   of that one input), a superset of the realized closure, and requires `flakelab-web.service` in
+   it and no `ttyd` derivation.
 
 ## Risks / Trade-offs
 

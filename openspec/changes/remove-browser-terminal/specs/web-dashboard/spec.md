@@ -17,7 +17,7 @@ either the WSL (`default`) or headless VM (`proxmox-vm`) target when `flakelab.w
 
 - **WHEN** `default` and `proxmox-vm` outputs are evaluated with `flakelab.web.enable = true`
 - **THEN** `flakelab-web.service` is generated without `--terminal-socket`, `flakelab-ttyd.service`
-  is absent, and realized closure requisites contain zero `ttyd` store paths
+  is absent, and the derivation graph each closure comes from holds no `ttyd` derivation
 
 #### Scenario: Legacy terminal options fail Nix evaluation
 
@@ -60,8 +60,9 @@ Host -> bearer-auth -> routing rejection on removed terminal paths without auth 
 - **THEN** all retained routes work, the UI shows no Terminal link, rejected launch args and switch
   refusals behave as before, and previous bearer tokens are rejected immediately after rotation
 
-#### Scenario: Refreshing web units on existing hosts preserves active tmux sessions
+#### Scenario: The restart hint names the cgroup check
 
-- **WHEN** an existing host retires `flakelab-ttyd.service` and restarts `flakelab-web.service`
-  after checking BOTH units' cgroups for any owned `tmux` server
-- **THEN** neither unit stop nor web restart kills a live `tmux` server or its agent windows
+- **WHEN** `flakelab doctor` finds `flakelab-web.service` running a previous generation's code
+- **THEN** it names `systemd-cgls --user-unit flakelab-web.service` before
+  `systemctl --user restart flakelab-web.service`, because a `tmux` server the dashboard started
+  lives in that unit's cgroup and ends with the restart
