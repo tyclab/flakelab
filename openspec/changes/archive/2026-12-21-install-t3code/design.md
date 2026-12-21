@@ -95,15 +95,28 @@ packaging facts:
    would read about 535 MB over 9P on every `flakelab doctor`. So `nix-t3code-windows` records, per
    file it writes, the source digest and the written file's size and mtime. `--dry-run` compares the
    package store path and each file's size and mtime, and hashes only the small launcher and
-   shortcut. A real run hashes the new package only to skip files a release did not change. Each
-   file is copied as a stream (`shutil.copyfile`) to `<name>.flakelab-new` and renamed over the old
-   one, the executable first; the paths are recorded as pending before the first byte is written, so
-   a killed run leaves them owned and the next run finishes or removes them. A whole-tree staging
-   swap was not used: it needs twice the space and a running app's locked executable stops it the
-   same way. Before any change, the existing executable is opened for writing; a running app fails
-   that, and the run stops untouched. Pass an explicit `FLAKELAB_T3CODE_WINDOWS_CONFIGURED=1`
-   sentinel from the Nix wrapper so running the script directly from an unconfigured git checkout
-   never misinterprets an empty `FLAKELAB_T3CODE_WINDOWS_PACKAGE` as an uninstall command.
+   shortcut. Removal goes by digest: a file is removed only while it holds the bytes recorded for
+   it, since an edit can keep size and mtime; that reads the files once, when the option is turned
+   off or a release drops them. A real run hashes the new package only to skip files a release did
+   not change. Each file is copied as a stream into a staging copy beside it, named at random per
+   run (`<stem>.<16 hex>.flakelab-new<suffix>`) and created exclusively, then renamed over the path,
+   the executable first. Before the copy the record names the staging copy and the digest of the
+   bytes to come; after the rename it records the file. A killed run so leaves each path as it was
+   or holding recorded bytes: the next run removes the recorded staging copy and owns the path only
+   if it holds those bytes. A file that merely looks like a staging copy is never touched. The
+   package path is recorded once every file holds its bytes. A link anywhere from the managed folder
+   to the file, the file itself included, refuses the write or removal. The record's files, staging
+   copies and directories must lie in the managed paths. All three Windows folders must be
+   directories, and the package tree must read completely and hold the executable; otherwise the
+   run stops unchanged, never reading either as empty. A lock beside the record serializes runs:
+   a real run waits, a dry run reports the run in progress. With the option on, each run reads the
+   Windows folders again; when an AppData folder moved, the copy at the recorded place is removed
+   as when turned off, then written at the current one. A whole-tree staging swap was not used: it
+   needs twice the space and a running app's locked executable stops it the same way. Before any
+   change, the existing executable is opened for writing; a running app fails that, and the run
+   stops untouched. Pass an explicit `FLAKELAB_T3CODE_WINDOWS_CONFIGURED=1` sentinel from the Nix
+   wrapper so running the script directly from an unconfigured git checkout never misinterprets an
+   empty `FLAKELAB_T3CODE_WINDOWS_PACKAGE` as an uninstall command.
 
 5. **Explicit check wiring & CI fetch transparency.**
    Pass `t3code` and `t3codeWindows` directly from `flake.nix` into `nix/checks.nix` (never bare
@@ -113,6 +126,8 @@ packaging facts:
 
 ## Risks / Trade-offs
 
+- **A moved AppData folder whose former place is gone:** the copy there cannot be removed, so the
+  sync stops, naming that folder, until it is reachable again.
 - **Upstream installer packaging changes:** If a future `t3code` release changes its NSIS payload
   structure or publishes a genuine Windows portable zip, the build-time layout/PE/hash check fails
   loudly rather than shipping broken files.

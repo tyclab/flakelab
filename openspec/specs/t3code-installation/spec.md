@@ -61,15 +61,36 @@ any pre-existing unowned files, retrying cleanly after locked files or unreachab
 - **WHEN** `installT3CodeWindowsApp` changes from `true` to `false` and `flakelab t3code-windows`
   runs with a reachable Windows profile
 - **THEN** only manifest-owned files under `%LOCALAPPDATA%\Programs\t3code-flakelab` and the Start
-  Menu shortcut/wrapper are removed, user data and unowned files remain untouched, and the manifest
-  is cleared only after removal succeeds
+  Menu shortcut/wrapper whose content matches the recorded digest are removed, user data, edited
+  copies and unowned files remain untouched, and the manifest is cleared only after removal succeeds
 
 #### Scenario: Unreachable mount, locked executable, or non-WSL target fails safely
 
-- **WHEN** the Windows mount is unreachable, `T3 Code (Beta).exe` is locked, or `proxmox-vm` sets
-  `installT3CodeWindowsApp = true`
+- **WHEN** the Windows mount or an AppData folder is unreachable, the package tree cannot be read,
+  `T3 Code (Beta).exe` is locked, or `proxmox-vm` sets `installT3CodeWindowsApp = true`
 - **THEN** `flakelab t3code-windows` exits non-zero keeping the manifest intact for retry, and
   `proxmox-vm` fails Nix evaluation via module assertion
+
+### Requirement: Windows T3 Code sync touches only what it wrote, one run at a time
+
+`flakelab t3code-windows` SHALL remove a manifest-owned file only while it holds the bytes the
+manifest records, SHALL never write or remove through a link nor overwrite or remove a file the
+manifest does not name, SHALL run one sync at a time, and SHALL move its copy when a Windows AppData
+folder moves.
+
+#### Scenario: Interrupted and concurrent runs claim nothing they did not write
+
+- **WHEN** a sync is killed part way, or a second sync starts while one runs
+- **THEN** the next run removes only the staging copy its manifest names and owns a path only while
+  it holds bytes the manifest records, a file that merely looks like a staging copy stays untouched,
+  and the second run waits for the first (a dry run reports the run in progress instead)
+
+#### Scenario: A moved AppData folder moves the managed copy
+
+- **WHEN** `installT3CodeWindowsApp = true` and Windows reports an AppData folder other than the
+  one the manifest records
+- **THEN** the sync removes its copy at the recorded place as when turned off, writes it at the
+  current one, and writes nothing more at the former place
 
 ### Requirement: T3 Code installation leaves existing wrappers, accounts, and sessions untouched
 
