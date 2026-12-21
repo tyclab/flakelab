@@ -236,7 +236,8 @@ run_router proxmox-vm t3code-windows
 contains "the T3 Code Windows app is refused off wsl" "${OUT}" "t3code-windows: not available on target proxmox-vm (wsl only)"
 # A checkout has no wrapper to say what the configuration wants, so the script refuses
 # rather than read the missing package as "turned off" and remove an installed app.
-OUT="$(env -u FLAKELAB_DISPATCH_DIR -u FLAKELAB_TARGET -u FLAKELAB_T3CODE_WINDOWS_CONFIGURED "${ROUTER}" t3code-windows 2>&1)"; RC=$?
+# Run through python3: the build sandbox has no /usr/bin/env for its shebang.
+OUT="$(env -u FLAKELAB_DISPATCH_DIR -u FLAKELAB_TARGET -u FLAKELAB_T3CODE_WINDOWS_CONFIGURED python3 "${SCRIPT_DIR}/nix-t3code-windows" 2>&1)"; RC=$?
 check "a checkout run of t3code-windows exits 2" "${RC}" "2"
 contains "and says to run it through the wrapper" "${OUT}" "run it as flakelab t3code-windows"
 at_tty 'notify\rhello; $(false) terminal\r--title\r~/literal title\r--dry-run\r\r' "${MENUENV[@]}" zsh "${ROUTER}"
