@@ -10,7 +10,8 @@ set -euo pipefail
 # no-op — and never runs this.
 #
 # Per archived copy holding such a field, against the intact local original:
-#   - refuses links, sync conflict copies, partial lines, a file that changes
+#   - refuses links (the archive root included), sync conflict copies beside
+#     either file, partial lines in either, invalid UTF-8, a file that changes
 #     while it is read, an original shorter than the copy, a line whose uuid,
 #     message.id or requestId differ, and duplicate JSON keys
 #   - re-gates the original's first <copy lines> lines with the current gate:
@@ -19,8 +20,11 @@ set -euo pipefail
 #     difference (requestedModel, params.model, ...) refuses the file
 #   - patches only those fields, in the copy's own bytes, then re-checks the
 #     agreement, every other placeholder and the scanner
-#   - without --dry-run: keeps the copy as read (its preimage), and replaces it
-#     by a rename in its own folder only while its digest is still the one read
+#   - without --dry-run: keeps the copy as read (its preimage) and writes the
+#     rollback record, both synced to disk, then swaps the repaired copy in by
+#     an atomic exchange in the copy's own folder; when what it swapped out is
+#     not the copy it read (a sync client wrote in between), it swaps back,
+#     keeps both and refuses
 # Under nix-backup's lock, failing when it cannot take it. Staging, reports and
 # preimages go to a 0700 run folder outside the state root.
 
@@ -30,11 +34,12 @@ Usage: transcript-model-repair [--dry-run] [--original <dir>] [--archive <dir>] 
        transcript-model-repair --rollback <run folder>
 
   <path>           a transcript relative to both roots; default: every archived
-                   copy with a redacted assistant .message.model
+                   copy holding the placeholder
   --dry-run        check and count everything; write nothing but the report
   --original <d>   the intact originals (default ~/.claude/projects); a preserved
                    copy of them serves the same
-  --archive <d>    the gated copies (default $FLAKELAB_STATE_ROOT/claude/projects)
+  --archive <d>    the gated copies (default $FLAKELAB_STATE_ROOT/claude/projects),
+                   a path without links
   --work <d>       where the run folder is made (default
                    ~/.local/state/flakelab/transcript-model-repair), outside the state root
   --rollback <r>   put back the preimages run folder <r> kept, each only where the
@@ -53,17 +58,20 @@ ORIG_ROOT="${HOME_DIR}/.claude/projects"
 ARCH_ROOT=""
 WORK_PARENT="${HOME_DIR}/.local/state/flakelab/transcript-model-repair"
 REPAIR_DRY=false
+MODE=repair
 ROLLBACK=""
 typeset -a ONLY=()
 
-_need() { (( $# > 1 )) || { print -r -u2 -- "$1 needs a value"; exit 2 } }
+# An option's value must be there and not empty: an empty --rollback must
+# never fall through to a live repair.
+_need() { (( $# > 1 )) && [[ -n "$2" ]] || { print -r -u2 -- "$1 needs a value"; exit 2 } }
 while (( $# > 0 )); do
   case "$1" in
     --dry-run) REPAIR_DRY=true ;;
     --original) _need "$@"; ORIG_ROOT="$2"; shift ;;
     --archive) _need "$@"; ARCH_ROOT="$2"; shift ;;
     --work) _need "$@"; WORK_PARENT="$2"; shift ;;
-    --rollback) _need "$@"; ROLLBACK="$2"; shift ;;
+    --rollback) _need "$@"; MODE=rollback; ROLLBACK="$2"; shift ;;
     --help|-h) usage; exit 0 ;;
     --) shift; ONLY+=("$@"); break ;;
     -*) print -r -u2 -- "Unknown option: $1"; exit 2 ;;
@@ -71,8 +79,12 @@ while (( $# > 0 )); do
   esac
   shift
 done
-if [[ -n "${ROLLBACK}" ]] && { ${REPAIR_DRY} || (( ${#ONLY} )) }; then
+if [[ "${MODE}" == rollback ]] && { ${REPAIR_DRY} || (( ${#ONLY} )) }; then
   print -r -u2 -- "--rollback takes its run folder and nothing else"
+  exit 2
+fi
+if (( ${ONLY[(I)]} )); then
+  print -r -u2 -- "An empty <path> names no transcript"
   exit 2
 fi
 
@@ -96,27 +108,44 @@ die() { log_error "$1"; exit 1 }
 source "${0:A:h}/lib/state-sync.zsh" || exit 1
 source "${0:A:h}/lib/state-gate.zsh" || exit 1
 
+# The archive is Claude Code's: its verified .message.model is kept.
+GATE_KEEP_MODELS=true
 PH="[REDACTED:${GATE_KEPT_MODEL_RULE}]"
-TOK="\"model\":\"${PH}\""
+# A model field holding the placeholder, JSON whitespace allowed around the
+# colon: one regex for jq (Oniguruma) and awk alike.
+FIELD_RE="\"model\"[[:space:]]*:[[:space:]]*\"\\[REDACTED:${GATE_KEPT_MODEL_RULE}\\]\""
+MANIFEST_HEAD="transcript-model-repair manifest 1"
+HEX64='^[0-9a-f]{64}$'
 
 digest() {
   local s
   s="$(sha256sum < "$1")" || return 1
-  print -r -- "${s%% *}"
+  s="${s%% *}"
+  [[ "${s}" =~ ${HEX64} ]] || return 1
+  print -r -- "${s}"
 }
 
-# <path> outside <root>, both resolved through their links.
-outside() { [[ "${1:A}" != "${2:A}" && "${1:A}" != "${2:A}/"* ]] }
+# <path> outside <root>, both resolved as the filesystem resolves them: links
+# first, then `..`.
+outside() { [[ "${1:P}" != "${2:P}" && "${1:P}" != "${2:P}/"* ]] }
+
+# <path> is absolute and no component of it is a link.
+link_free() { [[ "$1" == /* && "${1:P}" == "$1" ]] }
 
 # nix-backup's lock (its acquire_lock), held until this process exits. Fatal
 # where nix-backup warns and goes on: no flock, no lock file, a run holding it.
+# The lock is nix-backup's to create; it is opened read-only, never created,
+# truncated or followed when it is a link.
 take_lock() {
   local lock="${BACKUP_ROOT}/.backup.lock" fd
   command -v flock > /dev/null 2>&1 || die "flock is not on PATH; nothing was read or written"
   [[ -n "${BACKUP_ROOT}" && -d "${BACKUP_ROOT}" ]] \
     || die "FLAKELAB_BACKUP_ROOT must name nix-backup's payload root, where its lock is"
-  touch "${lock}" 2> /dev/null || die "Cannot create ${lock}; nothing was read or written"
-  exec {fd}> "${lock}"
+  [[ -f "${lock}" && ! -L "${lock}" ]] \
+    || die "nix-backup's lock ${lock} is missing or not a regular file; nothing was read or written"
+  exec {fd}< "${lock}" || die "Cannot open ${lock}; nothing was read or written"
+  [[ ! -L "${lock}" && "$(stat -L -c %d:%i "/dev/fd/${fd}")" == "$(stat -c %d:%i "${lock}")" ]] \
+    || die "${lock} changed while it was opened; nothing was read or written"
   flock -n "${fd}" || die "A nix-backup run holds ${lock}; run this again once it has finished"
 }
 
@@ -131,25 +160,53 @@ snapshot() {
   REPLY="${copy}"
 }
 
-# <src> over <dest> by a rename in <dest>'s folder, only while <dest> is still
-# the regular file with digest <expect>. 2: it is not (left alone), 1: failed.
-place_checked() {
-  local src="$1" dest="$2" expect="$3" tmp
+# <src> in place of <dest>, which must still be the regular file with digest
+# <expect>: one atomic exchange in <dest>'s folder (renameat2 RENAME_EXCHANGE,
+# GNU mv --exchange), then what came out must be <expect>. When it is not — a
+# sync client wrote between the check and the exchange — it is swapped back
+# and both are kept: its version in place, ours as <keep>. 2: left alone,
+# 1: failed (REPLY names what is where).
+place_exchange() {
+  local src="$1" dest="$2" expect="$3" keep="$4" tmp got
+  REPLY=""
+  link_free "${dest}" || return 2
   tmp="$(mktemp "${dest:h}/.${dest:t}.flakelab-tmp.XXXXXX")" || return 1
   if ! cp "${src}" "${tmp}" || ! cmp -s "${src}" "${tmp}"; then
     rm -f "${tmp}"
     return 1
   fi
-  # Last, right before the rename: a sync client's write since the read wins.
   if [[ -L "${dest}" || ! -f "${dest}" || "$(digest "${dest}")" != "${expect}" ]]; then
     rm -f "${tmp}"
     return 2
   fi
-  mv -T "${tmp}" "${dest}" || { rm -f "${tmp}"; return 1 }
+  if ! mv --exchange -T -- "${tmp}" "${dest}"; then
+    rm -f "${tmp}"
+    return 1
+  fi
+  got="$(digest "${tmp}")" || got=""
+  if [[ "${got}" == "${expect}" ]]; then
+    rm -f "${tmp}"
+    return 0
+  fi
+  if ! mv --exchange -T -- "${tmp}" "${dest}"; then
+    REPLY="${dest} holds the new copy and ${tmp} what was swapped out"
+    return 1
+  fi
+  if ! mkdir -p "${keep:h}" || ! mv -T -- "${tmp}" "${keep}"; then
+    REPLY="the copy that was not placed is ${tmp}"
+    return 1
+  fi
+  return 2
 }
 
 # Occurrences of the placeholder in <file>.
 placeholders() { { LC_ALL=C grep -o -F -- "${PH}" "$1" || true } | wc -l }
+
+# <file> is valid UTF-8: jq replaces every invalid byte when it reads a line.
+utf8_clean() { cmp -s "$1" <(jq -j -R '. + "\n"' "$1" 2> /dev/null) }
+
+# <file> ends with a newline: no partial last line.
+whole_lines() { [[ ! -s "$1" || "$(tail -c 1 "$1" | od -An -tx1 | tr -d ' ')" == 0a ]] }
 
 # One leaf count per line (empty containers counted), as streamed and as
 # parsed: a duplicate key is dropped by the parse, so the counts differ. A
@@ -168,33 +225,74 @@ duplicate_keys() {
   [[ "${streamed}" != "${parsed}" ]]
 }
 
+# The manifest of a run: its head line, then per file `replace <dest> <before>
+# <after> <preimage>` written and synced BEFORE the exchange, and `kept <dest>`
+# once that exchange left the copy as it was. Anything else, or a last line
+# without its newline, is not a manifest to act on.
+manifest_ok() {
+  local m="$1" line
+  local -a f
+  local -i first=1
+  whole_lines "${m}" && [[ -s "${m}" ]] || return 1
+  while IFS= read -r line; do
+    if (( first )); then
+      [[ "${line}" == "${MANIFEST_HEAD}" ]] || return 1
+      first=0
+      continue
+    fi
+    f=("${(@ps:\t:)line}")
+    case "${f[1]:-}" in
+      replace)
+        (( ${#f} == 5 )) && [[ "${f[2]}" == /* && "${f[5]}" == /* ]] \
+          && [[ "${f[3]}" =~ ${HEX64} && "${f[4]}" =~ ${HEX64} ]] || return 1
+        ;;
+      kept) (( ${#f} == 2 )) && [[ "${f[2]}" == /* ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+  done < "${m}"
+  (( ! first ))
+}
+
+[[ "$(mv --help 2> /dev/null)" == *--exchange* ]] \
+  || die "mv cannot exchange two files (GNU coreutils 9.5 or later); nothing was read or written"
+
 # ---------------------------------------------------------------------------
 # --rollback
 # ---------------------------------------------------------------------------
 
-if [[ -n "${ROLLBACK}" ]]; then
+if [[ "${MODE}" == rollback ]]; then
+  ROLLBACK="${ROLLBACK:P}"
   manifest="${ROLLBACK}/manifest.tsv"
-  [[ -f "${manifest}" ]] || die "No manifest in ${ROLLBACK}: that run replaced nothing"
+  [[ -f "${manifest}" && ! -L "${manifest}" ]] || die "No manifest in ${ROLLBACK}: that run replaced nothing"
+  manifest_ok "${manifest}" || die "The manifest ${manifest} is incomplete or not this helper's; nothing was put back"
   take_lock
+  typeset -A skip=()
+  while IFS=$'\t' read -r kind dest rest; do
+    [[ "${kind}" == kept ]] && skip[${dest}]=1
+  done < <(tail -n +2 "${manifest}")
   typeset -i back=0 kept=0 already=0
-  while IFS=$'\t' read -r dest before after pre; do
-    [[ -n "${dest}" ]] || continue
+  while IFS=$'\t' read -r kind dest before after pre; do
+    [[ "${kind}" == replace && -z "${skip[${dest}]:-}" ]] || continue
+    if ! link_free "${dest}"; then
+      record_failure "A link is on the path of ${dest} now; left as it is"
+      continue
+    fi
     if [[ -f "${dest}" && ! -L "${dest}" && "$(digest "${dest}")" == "${before}" ]]; then
       already=$(( already + 1 ))
       continue
     fi
-    if [[ ! -f "${pre}" || "$(digest "${pre}")" != "${before}" ]]; then
+    if [[ ! -f "${pre}" || -L "${pre}" || "$(digest "${pre}")" != "${before}" ]]; then
       record_failure "The preimage of ${dest} is missing or changed; ${dest} left as it is"
       continue
     fi
     rc=0
-    place_checked "${pre}" "${dest}" "${after}" || rc=$?
+    place_exchange "${pre}" "${dest}" "${after}" "${ROLLBACK}/rejected/${dest:t}.$$" || rc=$?
     case "${rc}" in
       0) back=$(( back + 1 )); log_ok "Put back ${dest}" ;;
       2) kept=$(( kept + 1 )); record_failure "${dest} changed since the repair; left as it is" ;;
-      *) record_failure "Could not put back ${dest}" ;;
+      *) record_failure "Could not put back ${dest}${REPLY:+: ${REPLY}}" ;;
     esac
-  done < "${manifest}"
+  done < <(tail -n +2 "${manifest}")
   log_info "Rollback: ${back} put back, ${already} already the preimage, ${kept} changed since and left alone"
   (( FAILURES == 0 )) || exit 1
   exit 0
@@ -208,10 +306,17 @@ for tool in gitleaks jq sha256sum; do
   command -v "${tool}" > /dev/null 2>&1 || die "${tool} is not on PATH; nothing was read or written"
 done
 [[ -n "${STATE_ROOT}" && -d "${STATE_ROOT}" ]] || die "FLAKELAB_STATE_ROOT must name the state root"
-[[ -n "${ARCH_ROOT}" ]] || ARCH_ROOT="${STATE_ROOT}/claude/projects"
+[[ -n "${ARCH_ROOT}" ]] || ARCH_ROOT="${STATE_ROOT:P}/claude/projects"
 [[ -d "${ARCH_ROOT}" ]] || die "No archive folder ${ARCH_ROOT}"
+# :a collapses `..` by the text, :P as the filesystem does: they differ where a
+# link is on the path. The work and originals folders are used as resolved.
+[[ "${ARCH_ROOT:a}" == "${ARCH_ROOT:P}" ]] \
+  || die "The archive folder ${ARCH_ROOT} is reached through a link; give its physical path ${ARCH_ROOT:P}"
+ARCH_ROOT="${ARCH_ROOT:P}" ORIG_ROOT="${ORIG_ROOT:P}" WORK_PARENT="${WORK_PARENT:P}"
+for d in "${ARCH_ROOT}" "${WORK_PARENT}"; do
+  [[ "${d}" != *[$'\t\n']* ]] || die "A tab or newline in ${d}"
+done
 [[ -d "${ORIG_ROOT}" ]] || die "No originals folder ${ORIG_ROOT}"
-[[ ! -L "${WORK_PARENT}" ]] || die "The work folder ${WORK_PARENT} is a link"
 outside "${WORK_PARENT}" "${STATE_ROOT}" && outside "${WORK_PARENT}" "${ARCH_ROOT}" \
   || die "The work folder ${WORK_PARENT} must lie outside the state root, which a sync client replicates"
 STATE_CONFIGURED=true
@@ -219,10 +324,13 @@ STATE_USABLE=true
 
 take_lock
 
+# The run folder alone is made private; a work folder that exists keeps its mode.
 umask 077
-mkdir -p "${WORK_PARENT}" && chmod 700 "${WORK_PARENT}" || die "Cannot create ${WORK_PARENT}"
+mkdir -p "${WORK_PARENT}" || die "Cannot create ${WORK_PARENT}"
 RUN_DIR="${WORK_PARENT}/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 mkdir -m 700 "${RUN_DIR}" "${RUN_DIR}/stage" "${RUN_DIR}/tmp" || die "Cannot create ${RUN_DIR}"
+outside "${RUN_DIR}" "${STATE_ROOT}" && outside "${RUN_DIR}" "${ARCH_ROOT}" \
+  || die "The run folder ${RUN_DIR} resolves into the state root; nothing was read"
 STAGE="${RUN_DIR}/stage"
 # The stage holds raw originals: it goes with the run, a signal included.
 export TMPDIR="${RUN_DIR}/tmp"
@@ -232,37 +340,44 @@ trap 'rm -rf -- "${STAGE}" "${TMPDIR}"; exit 130' INT
 trap 'rm -rf -- "${STAGE}" "${TMPDIR}"; exit 143' TERM
 REPORT="${RUN_DIR}/report.tsv"
 MANIFEST="${RUN_DIR}/manifest.tsv"
-: > "${REPORT}"
 # The rulings the gate applies; one it cannot read makes every comparison moot.
 gate_decisions_load
 (( FAILURES == 0 )) || die "The secret gate's decisions cannot be read; nothing was written"
 
-# Candidates: the archived copies holding the placeholder as a model field.
+# Candidates: every archived copy that holds the placeholder at all; which of
+# them hold it as an assistant's model field is decided by parsing, below. A
+# file grep cannot read stops the run: a skipped one would pass for clean.
 typeset -a RELS=()
 if (( ${#ONLY} )); then
-  RELS=("${ONLY[@]}")
+  RELS=("${(@u)ONLY}")
 else
-  typeset -a files=()
+  typeset -a files=() hits=()
   for f in "${ARCH_ROOT}"/**/*.jsonl(N.); do
     rel_path_is_sync_artifact "${f#${ARCH_ROOT}/}" || files+=("${f}")
   done
-  if (( ${#files} )); then
-    for f in ${(f)"$(print -rN -- "${files[@]}" | LC_ALL=C xargs -0 grep -l -F -- "${TOK}" || true)"}; do
+  typeset -i at=1 grc
+  while (( at <= ${#files} )); do
+    grc=0
+    hits=(${(f)"$(LC_ALL=C grep -l -F -- "${PH}" "${files[@]:$(( at - 1 )):500}")"}) || grc=$?
+    (( grc <= 1 )) || die "Could not read the archive to find the candidates; nothing was written"
+    for f in "${hits[@]}"; do
       RELS+=("${f#${ARCH_ROOT}/}")
     done
-  fi
+    at=$(( at + 500 ))
+  done
 fi
 
-typeset -a F_STATUS=() F_REASON=() F_DIGEST=() F_LINES=() F_PATCHED=()
+typeset -a F_STATUS=() F_REASON=() F_DIGEST=() F_LINES=() F_PATCHED=() F_PREFIX=()
 typeset -i n i
 refuse() { F_STATUS[n]=refused; F_REASON[n]="$1" }
 
 for (( n = 1; n <= ${#RELS}; n++ )); do
   rel="${RELS[n]}"
-  F_STATUS[n]=ok; F_REASON[n]=""; F_DIGEST[n]=""; F_LINES[n]=0; F_PATCHED[n]=0
+  F_STATUS[n]=ok; F_REASON[n]=""; F_DIGEST[n]=""; F_LINES[n]=0; F_PATCHED[n]=0; F_PREFIX[n]=""
   a="${ARCH_ROOT}/${rel}" o="${ORIG_ROOT}/${rel}"
   sa="${STAGE}/arch/${n}/${rel:t}" so="${STAGE}/orig/${n}/${rel:t}" si="${STAGE}/in/${n}/${rel:t}"
-  if [[ "${rel}" == (/*|*$'\t'*|*$'\n'*) || "/${rel}/" == */../* || "${rel}" != *.jsonl ]]; then
+  if [[ "${rel}" == (/*|*$'\t'*|*$'\n'*) || "/${rel}/" == */../* || "/${rel}/" == */./* \
+    || "/${rel}" == *//* || "${rel}" != *.jsonl ]]; then
     refuse "not a transcript path relative to the roots"; continue
   fi
   if rel_path_is_sync_artifact "${rel}"; then refuse "a sync conflict copy or artifact"; continue; fi
@@ -273,19 +388,29 @@ for (( n = 1; n <= ${#RELS}; n++ )); do
   [[ -f "${o}" ]] || { refuse "no local original, and a model is never inferred"; continue }
   sync_conflict_copies "${a}"
   (( ${#reply} == 0 )) || { refuse "conflict copies beside the archived copy"; continue }
+  sync_conflict_copies "${o}"
+  (( ${#reply} == 0 )) || { refuse "conflict copies beside the original"; continue }
   snapshot "${a}" "${sa}" || { refuse "the archived copy changed while it was read"; continue }
   F_DIGEST[n]="${REPLY}"
   snapshot "${o}" "${so}" || { refuse "the original changed while it was read"; continue }
-  [[ "$(tail -c 1 "${sa}" | od -An -tx1 | tr -d ' ')" == 0a ]] \
-    || { refuse "the archived copy ends in a partial line"; continue }
+  whole_lines "${sa}" || { refuse "the archived copy ends in a partial line"; continue }
+  whole_lines "${so}" || { refuse "the original ends in a partial line (a session still writing it)"; continue }
   F_LINES[n]="$(wc -l < "${sa}")"
   (( $(wc -l < "${so}") >= F_LINES[n] )) \
     || { refuse "the original has fewer complete lines than the archived copy"; continue }
   mkdir -p "${si:h}" && head -n "${F_LINES[n]}" "${so}" > "${si}" \
     || { refuse "could not stage the original"; continue }
+  F_PREFIX[n]="$(digest "${si}")" || { refuse "could not stage the original"; continue }
+  if ! utf8_clean "${sa}" || ! utf8_clean "${si}"; then refuse "invalid UTF-8"; continue; fi
   if duplicate_keys "${sa}" || duplicate_keys "${si}"; then refuse "duplicate JSON keys, or a line that is not JSON"; continue; fi
-  jq -e -n --arg ph "${PH}" 'any(inputs; .type == "assistant" and (.message | type) == "object" and .message.model == $ph)' \
-    "${sa}" > /dev/null 2>&1 || { F_STATUS[n]=nothing; continue }
+  rc=0
+  jq -e -n --arg ph "${PH}" 'any(inputs; type == "object" and .type == "assistant"
+      and (.message | type) == "object" and .message.model == $ph)' "${sa}" > /dev/null 2>&1 || rc=$?
+  case "${rc}" in
+    0) ;;
+    1) F_STATUS[n]=nothing ;;
+    *) refuse "a line jq cannot read as JSON" ;;
+  esac
 done
 
 # One scan of every staged original, then the current gate per file.
@@ -308,7 +433,7 @@ for (( n = 1; n <= ${#RELS}; n++ )); do
   # model field is the verified .message.model, <id> what the gate keeps), or
   # "<n>\trefuse\t<why>".
   if ! jq -n -r --rawfile a "${sa}" --rawfile o "${si}" --rawfile g "${sg}" \
-    --arg ph "${PH}" --arg tok "${TOK}" --args '
+    --arg ph "${PH}" --arg re "${FIELD_RE}" --args '
     def lines: rtrimstr("\n") | split("\n");
     def ids: [.uuid, (if (.message | type) == "object" then .message.id else null end), .requestId];
     def asst: type == "object" and .type == "assistant" and (.message | type) == "object";
@@ -327,9 +452,9 @@ for (( n = 1; n <= ${#RELS}; n++ )); do
           elif ($av | asst) and $av.message.model == $ph and ($gv | asst)
             and any($kept[]; . == $gv.message.model) and (($gv | .message.model = $ph) == $av)
           then $gv.message.model as $id
-          | ($ar | [indices($tok)[]]) as $at
-          | [range(0; $at | length) as $j
-              | ($ar[:$at[$j]] + "\"model\":\"" + $id + "\"" + $ar[($at[$j] + ($tok | length)):])
+          | [$ar | match($re; "g") | .offset + .length - 1] as $ends
+          | [range(0; $ends | length) as $j
+              | ($ar[:($ends[$j] - ($ph | length))] + $id + $ar[$ends[$j]:])
               | select((try fromjson catch null) == $gv) | $j] as $hits
           | if ($hits | length) == 1 then "\($i + 1)\tpatch\t\($hits[0] + 1)\t\($id)"
             else "\($i + 1)\trefuse\tits .message.model is not one unambiguous field" end
@@ -344,18 +469,21 @@ for (( n = 1; n <= ${#RELS}; n++ )); do
   fi
   F_PATCHED[n]="$(awk -F '\t' '$2 == "patch" { k++ } END { print k + 0 }' "${plan}")"
   if (( F_PATCHED[n] == 0 )); then F_STATUS[n]=nothing; continue; fi
-  # The k-th placeholder field on each planned line, in the copy's own bytes.
-  if ! LC_ALL=C awk -v plan="${plan}" -v tok="${TOK}" '
+  # The placeholder of the k-th model field on each planned line, in the
+  # copy's own bytes; the field's spacing stays as it is.
+  if ! FIELD_RE="${FIELD_RE}" PH_LEN="${#PH}" LC_ALL=C awk -v plan="${plan}" '
     BEGIN {
+      re = ENVIRON["FIELD_RE"]; ph = ENVIRON["PH_LEN"] + 0
       while ((getline l < plan) > 0) { split(l, f, "\t"); ord[f[1] + 0] = f[3] + 0; id[f[1] + 0] = f[4] }
       close(plan)
     }
     (NR in ord) {
       s = $0; acc = ""; k = 0
-      while ((p = index(s, tok)) > 0) {
+      while (match(s, re)) {
         k++
-        if (k == ord[NR]) { acc = acc substr(s, 1, p - 1) "\"model\":\"" id[NR] "\""; s = substr(s, p + length(tok)); break }
-        acc = acc substr(s, 1, p - 1 + length(tok)); s = substr(s, p + length(tok))
+        e = RSTART + RLENGTH - 1
+        if (k == ord[NR]) { acc = acc substr(s, 1, e - ph - 1) id[NR] "\""; s = substr(s, e + 1); break }
+        acc = acc substr(s, 1, e); s = substr(s, e + 1)
       }
       print acc s; next
     }
@@ -383,43 +511,78 @@ for (( n = 1; n <= ${#RELS}; n++ )); do
   gate_verify_redacted "${sr}" "${rel:t}" "" || { refuse "the scanner still reports a finding in the repaired copy"; continue }
 done
 
-# Report, then (without --dry-run) the replacements.
-typeset -i ok=0 refused=0 nothing=0 fields=0 placed=0
+# Without --dry-run, the replacements: per file the preimage and the rollback
+# record first, both synced to disk, then the exchange, then its outcome.
+typeset -i placed=0
+if ! ${REPAIR_DRY}; then
+  for (( n = 1; n <= ${#RELS}; n++ )); do
+    [[ "${F_STATUS[n]}" == ok ]] || continue
+    rel="${RELS[n]}"
+    dest="${ARCH_ROOT}/${rel}" pre="${RUN_DIR}/preimage/${rel}" o="${ORIG_ROOT}/${rel}"
+    sa="${STAGE}/arch/${n}/${rel:t}" sr="${STAGE}/repaired/${n}/${rel:t}"
+    if ! after="$(digest "${sr}")"; then
+      F_STATUS[n]=failed; record_failure "Could not take the digest of the repaired ${rel}; it was not replaced"
+      continue
+    fi
+    # The original as it was gated: its first lines unchanged, still no link.
+    if path_linked "${ORIG_ROOT}" "${rel}" || [[ ! -f "${o}" ]] \
+      || [[ "$(head -n "${F_LINES[n]}" "${o}" | sha256sum | cut -d' ' -f1)" != "${F_PREFIX[n]}" ]]; then
+      F_STATUS[n]=refused; F_REASON[n]="the original changed since it was gated"
+      record_failure "${rel}: the original changed since it was gated; it was not replaced"
+      continue
+    fi
+    if ! mkdir -p "${pre:h}" || ! cp "${sa}" "${pre}" || [[ "$(digest "${pre}")" != "${F_DIGEST[n]}" ]] \
+      || ! sync -- "${pre}" "${pre:h}"; then
+      F_STATUS[n]=failed; record_failure "Could not keep the preimage of ${rel}; it was not replaced"
+      continue
+    fi
+    if { [[ -f "${MANIFEST}" ]] || print -r -- "${MANIFEST_HEAD}" > "${MANIFEST}" } \
+      && print -r -- "replace"$'\t'"${dest}"$'\t'"${F_DIGEST[n]}"$'\t'"${after}"$'\t'"${pre}" >> "${MANIFEST}" \
+      && sync -- "${MANIFEST}" "${RUN_DIR}"; then
+      :
+    else
+      F_STATUS[n]=failed; record_failure "Could not write the rollback record of ${rel}; it was not replaced"
+      continue
+    fi
+    rc=0
+    place_exchange "${sr}" "${dest}" "${F_DIGEST[n]}" "${RUN_DIR}/rejected/${rel}" || rc=$?
+    if (( rc != 0 )); then
+      print -r -- "kept"$'\t'"${dest}" >> "${MANIFEST}" && sync -- "${MANIFEST}" \
+        || record_failure "Could not record that ${rel} was not replaced"
+    fi
+    case "${rc}" in
+      0)
+        placed=$(( placed + 1 ))
+        F_STATUS[n]=replaced
+        log_ok "Restored ${F_PATCHED[n]} .message.model field(s) in ${rel}"
+        ;;
+      2)
+        F_STATUS[n]=changed; F_REASON[n]="changed since it was read"
+        record_failure "${rel} changed since it was read; it was not replaced (preimage kept)"
+        ;;
+      *)
+        F_STATUS[n]=failed; F_REASON[n]="${REPLY:-the exchange failed}"
+        record_failure "Could not replace ${rel}${REPLY:+: ${REPLY}}"
+        ;;
+    esac
+  done
+fi
+
+# The report, once every outcome is known.
+typeset -i ok=0 refused=0 nothing=0 fields=0
+: > "${REPORT}"
 for (( n = 1; n <= ${#RELS}; n++ )); do
   rel="${RELS[n]}"
   print -r -- "${F_STATUS[n]}"$'\t'"${rel}"$'\t'"${F_LINES[n]}"$'\t'"${F_PATCHED[n]}"$'\t'"${F_REASON[n]}" >> "${REPORT}"
   case "${F_STATUS[n]}" in
-    ok) ok=$(( ok + 1 )); fields=$(( fields + F_PATCHED[n] )) ;;
+    ok | replaced | changed | failed) ok=$(( ok + 1 )); fields=$(( fields + F_PATCHED[n] )) ;;
     refused) refused=$(( refused + 1 )); log_warn "Refused ${rel}: ${F_REASON[n]}" ;;
     *) nothing=$(( nothing + 1 )) ;;
   esac
 done
-
 if ${REPAIR_DRY}; then
   for (( n = 1; n <= ${#RELS}; n++ )); do
     [[ "${F_STATUS[n]}" == ok ]] && log_dry "Would restore ${F_PATCHED[n]} .message.model field(s) of ${F_LINES[n]} line(s) in ${RELS[n]}"
-  done
-else
-  for (( n = 1; n <= ${#RELS}; n++ )); do
-    [[ "${F_STATUS[n]}" == ok ]] || continue
-    rel="${RELS[n]}"
-    dest="${ARCH_ROOT}/${rel}" pre="${RUN_DIR}/preimage/${rel}"
-    sa="${STAGE}/arch/${n}/${rel:t}" sr="${STAGE}/repaired/${n}/${rel:t}"
-    if ! mkdir -p "${pre:h}" || ! cp "${sa}" "${pre}" || [[ "$(digest "${pre}")" != "${F_DIGEST[n]}" ]]; then
-      record_failure "Could not keep the preimage of ${rel}; it was not replaced"
-      continue
-    fi
-    rc=0
-    place_checked "${sr}" "${dest}" "${F_DIGEST[n]}" || rc=$?
-    case "${rc}" in
-      0)
-        print -r -- "${dest}"$'\t'"${F_DIGEST[n]}"$'\t'"$(digest "${sr}")"$'\t'"${pre}" >> "${MANIFEST}"
-        placed=$(( placed + 1 ))
-        log_ok "Restored ${F_PATCHED[n]} .message.model field(s) in ${rel}"
-        ;;
-      2) record_failure "${rel} changed since it was read; it was not replaced (preimage kept)" ;;
-      *) record_failure "Could not replace ${rel}" ;;
-    esac
   done
 fi
 
