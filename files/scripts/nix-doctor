@@ -930,7 +930,9 @@ else
       log_ok "dashboard runs this generation's code (flakelab-web.service)"
     else
       log_warn "the dashboard runs a previous generation's code; activation never restarts it"
-      log_hint "systemctl --user restart flakelab-web.service   # disconnects browser terminals; reopen them from the dashboard"
+      # A tmux server the dashboard's start button began lives in the unit's cgroup, and stopping the unit ends it.
+      log_hint "systemd-cgls --user-unit flakelab-web.service   # a tmux server listed here ends with the restart"
+      log_hint "systemctl --user restart flakelab-web.service"
     fi
   fi
 fi

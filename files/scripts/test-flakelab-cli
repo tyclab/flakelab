@@ -436,7 +436,7 @@ typeset -A VALUE_FLAGS=(
   report-unswept-clones '--repos-dir --swept --discovered --skip'
   switch-result        '--rc --carry'
   test-provision-nix   '--tarball'
-  web                  '--bind --port --token-file --terminal-socket --logo'
+  web                  '--bind --port --token-file --logo'
 )
 VALBIN="${BASE}/valbin"
 mkdir -p "${VALBIN}"

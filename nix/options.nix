@@ -640,8 +640,7 @@ in
       description = "proxmox-vm only: programs.mosh, a mosh-server beside sshd for clients on a flaky link or a changing address (a phone over WireGuard). The NixOS module opens UDP 60000-61000; sshd itself is unchanged. Ignored on wsl.";
     };
 
-    # The browser dashboard (remote-sessions.md): the dashboard and, on top,
-    # a terminal in a browser tab. Both user services, both behind the one
+    # The browser dashboard (remote-sessions.md): a user service behind the
     # token `flakelab web --print-token` shows.
     web = {
       enable = mkOption {
@@ -653,22 +652,12 @@ in
         type = types.str;
         default = "127.0.0.1";
         example = "10.66.0.2";
-        description = "The address the dashboard and the terminal listen on: loopback, or the box's WireGuard address. Never a public interface. On the proxmox-vm target an address off loopback opens `port` in the NixOS firewall; a wsl distro cannot open a port from inside.";
+        description = "The address the dashboard listens on: loopback, or the box's WireGuard address. Never a public interface. On the proxmox-vm target an address off loopback opens `port` in the NixOS firewall; a wsl distro cannot open a port from inside.";
       };
       port = mkOption {
         type = types.port;
         default = 8321;
         description = "The dashboard's port.";
-      };
-      terminal = mkOption {
-        type = types.bool;
-        default = false;
-        description = "Also run ttyd as the user service flakelab-ttyd: a terminal in a browser tab attached to the agents tmux session (created when absent). It listens on a Unix socket in the runtime directory with no credential of its own; the dashboard is its only door, tunnelling /terminal/ for a browser that holds a session the API issued against the token, and `flakelab web --rotate-token` ends every such session. A shell in a browser tab behind a long-lived token is the price of no SSH app on the phone; keep it on the tunnel.";
-      };
-      tmuxSession = mkOption {
-        type = types.str;
-        default = "agents";
-        description = "The tmux session the browser terminal attaches: the one `flakelab sessions --start` hosts windows in.";
       };
       logo = mkOption {
         type = types.nullOr types.path;

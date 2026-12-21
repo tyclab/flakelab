@@ -69,6 +69,7 @@ run() { OUT="$("${CMD}" "$@" 2>"${BASE}/err" </dev/null)"; RC=$?; ERR="$(<"${BAS
 print -r -- "the wrapper"
 run --help
 check "--help exits 0" "${RC}" "0"
+excludes "and names no terminal" "${OUT}" "terminal"
 run --bogus
 check "an unknown option exits 2" "${RC}" "2"
 # --print-token, so a regression prints instead of starting the server.
@@ -85,32 +86,31 @@ check "binding every interface is refused" "${RC}" "2"
 contains "with the address to name instead" "${ERR}" "WireGuard"
 run --print-token --token-file "${BASE}/none"
 check "--print-token before a first start exits 1" "${RC}" "1"
+run --print-token --terminal-socket "${BASE}/legacy.sock"
+check "the retired --terminal-socket exits 2" "${RC}" "2"
+contains "as an unknown option" "${ERR}" "unknown option: --terminal-socket"
 
 print -r -- ""
 print -r -- "the server"
 TOKEN_FILE="${BASE}/state/web/token"
-# A ttyd stand-in on a Unix socket: answers every request with its request
-# line and whether a Cookie header reached it.
-TTYD_SOCK="${BASE}/ttyd.sock"
-cat > "${BASE}/ttyd.py" <<'PY'
+# A listener where the retired FLAKELAB_WEB_TERMINAL_SOCKET points: it notes
+# every connection, and the server must never make one.
+LEGACY_SOCK="${BASE}/legacy.sock"
+cat > "${BASE}/legacy.py" <<'PY'
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.bind(sys.argv[1]); s.listen(5)
 while True:
     c, _ = s.accept()
-    data = b""
-    while b"\r\n\r\n" not in data:
-        chunk = c.recv(4096)
-        if not chunk: break
-        data += chunk
-    text = data.decode(errors="replace")
-    body = ("ttyd " + text.split("\r\n")[0] + "\ncookie=" + str("\r\nCookie:" in text) + "\n").encode()
-    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+    with open(sys.argv[2], "a") as f:
+        f.write("connected\n")
     c.close()
 PY
-python3 "${BASE}/ttyd.py" "${TTYD_SOCK}" &
-TTYD_PID=$!
-trap '[[ -n "${SERVER_PID}" ]] && kill "${SERVER_PID}" 2>/dev/null; kill "${TTYD_PID}" 2>/dev/null; rm -rf "${BASE}"' EXIT
+python3 "${BASE}/legacy.py" "${LEGACY_SOCK}" "${BASE}/legacy.log" &
+LEGACY_PID=$!
+trap '[[ -n "${SERVER_PID}" ]] && kill "${SERVER_PID}" 2>/dev/null; kill "${LEGACY_PID}" 2>/dev/null; rm -rf "${BASE}"' EXIT
+for i in {1..50}; do [[ -S "${LEGACY_SOCK}" ]] && break; sleep 0.1; done
+[[ -S "${LEGACY_SOCK}" ]] && ok "the retired terminal socket's stand-in listens" || bad "the retired terminal socket's stand-in did not start"
 FLAKELAB_WEB_BIND=0 FLAKELAB_WEB_PORT=0 FLAKELAB_WEB_TOKEN_FILE="${TOKEN_FILE}" PYTHONDONTWRITEBYTECODE=1 timeout 10 python3 "${SERVER}" 2>"${BASE}/bind0.err"
 check "the server itself refuses the unspecified address in any spelling" "$?" "2"
 contains "and says which address to name" "$(<"${BASE}/bind0.err")" "name the WireGuard address"
@@ -132,7 +132,7 @@ start_server() {
     sleep 0.1
   done
 }
-start_server "${BASE}/server.err" FLAKELAB_WEB_TERMINAL_SOCKET="${TTYD_SOCK}" FLAKELAB_WEB_LOGO="${BASE}/logo.svg"
+start_server "${BASE}/server.err" FLAKELAB_WEB_TERMINAL_SOCKET="${LEGACY_SOCK}" FLAKELAB_WEB_LOGO="${BASE}/logo.svg"
 SERVER_PID="${STARTED_PID}" PORT="${STARTED_PORT}"
 [[ -n "$PORT" ]] && ok "the server starts and names its port" || { bad "the server did not start"; cat "${BASE}/server.err" >&2; print -r -- "${PASS} passed, ${FAIL} failed"; exit 1 }
 URL="http://127.0.0.1:${PORT}"
@@ -169,7 +169,7 @@ check "state with the token is 200" "${CODE}" "200"
 check "and carries tycswap's roster" "$(print -r -- "$BODY" | jq -r '.accounts.accounts[1].alias')" "work"
 check "with the active number" "$(print -r -- "$BODY" | jq -r '.accounts.activeAccountNumber')" "2"
 check "the sessions" "$(print -r -- "$BODY" | jq -r '.sessions[0].host.window')" "claude-work"
-check "and that a terminal is on" "$(print -r -- "$BODY" | jq -r '.terminal')" "true"
+check "and no terminal flag" "$(print -r -- "$BODY" | jq -r 'has("terminal")')" "false"
 contains "each read was one CLI call" "$(calls)" "tycswap list --json"
 get /nope "${TOKEN}"
 check "an unknown path is 404" "${CODE}" "404"
@@ -266,75 +266,54 @@ post /api/sessions/start "{\"tool\":\"vim\",\"dir\":\"${BASE}\"}" "${TOKEN}"
 check "an unknown tool is 400" "${CODE}" "400"
 
 print -r -- ""
-print -r -- "the terminal: ttyd behind the dashboard's own session"
-get /terminal/
-check "the terminal without a session is 401" "${CODE}" "401"
-post /api/terminal '{}'
-check "a session without the token is 401" "${CODE}" "401"
-SETCOOKIE="$(curl -s -o /dev/null -D - -X POST -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' --data '{}' "${URL}/api/terminal" | grep -i '^set-cookie:' | tr -d '\r')"
-contains "with the token, a session cookie scoped to /terminal" "${SETCOOKIE}" "; Path=/terminal; HttpOnly; SameSite=Strict"
-SID="${${SETCOOKIE#*flakelab_terminal=}%%;*}"
-BODY="$(curl -s -b "flakelab_terminal=${SID}" "${URL}/terminal/")"
-contains "with the cookie, the request reaches ttyd as it came" "${BODY}" "ttyd GET /terminal/ HTTP/1.1"
-contains "without the cookie" "${BODY}" "cookie=False"
-BODY="$(curl -s -b "flakelab_terminal=${SID}" "${URL}/terminal/ws?x=1")"
-contains "and so does everything under /terminal" "${BODY}" "ttyd GET /terminal/ws?x=1 HTTP/1.1"
-BODY="$(curl -s -o - -w '\n%{http_code}' -b "flakelab_terminal=not-a-session" "${URL}/terminal/")"
-check "a made-up cookie is 401" "${BODY##*$'\n'}" "401"
-ws_upgrade() {
-  local host="$1"
-  shift
-  CODE="$(python3 -I - "${PORT}" "${SID}" "${host}" "$@" <<'PY'
-import socket, sys
-port, sid, host, extra = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
-lines = [
-    "GET /terminal/ws HTTP/1.1",
-    f"Host: {host}",
-    f"Cookie: flakelab_terminal={sid}",
-    *extra,
-    "",
-    "",
-]
-s = socket.create_connection(("127.0.0.1", port), timeout=10)
-s.sendall("\r\n".join(lines).encode("latin-1"))
-data = b""
-while b"\r\n" not in data:
-    chunk = s.recv(4096)
-    if not chunk:
-        break
-    data += chunk
-s.close()
-print(data.split(b" ", 2)[1].decode() if data else "none")
-PY
-  )"
+print -r -- "the retired browser terminal: no route, no cookie, no relay"
+# hit <method> <path> [curl options...]: CODE and HEAD, the response's header lines.
+HEAD=""
+hit() {
+  local method="$1" route="$2"
+  shift 2
+  HEAD="$(curl -s -m 5 -o /dev/null -D - -X "${method}" "$@" "${URL}${route}" | tr -d '\r')"
+  CODE="${${(s: :)${${(f)HEAD}[1]}}[2]:-none}"
 }
-OTHER_PORT=$(( PORT == 65535 ? 65534 : PORT + 1 ))
-ws_upgrade "127.0.0.1:${PORT}" "Connection: keep-alive, Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1:${PORT}"
-check "a terminal upgrade with matching Origin reaches ttyd" "${CODE}" "200"
-ws_upgrade "localhost:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://localhost:${PORT}"
-check "a localhost terminal upgrade with matching Origin reaches ttyd" "${CODE}" "200"
-ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket"
-check "a terminal upgrade without Origin is 403" "${CODE}" "403"
-ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1:${OTHER_PORT}"
-check "a terminal upgrade from another port on the same host is 403" "${CODE}" "403"
-ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1"
-check "a terminal upgrade omitting the listening port is 403" "${CODE}" "403"
-ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://localhost:${PORT}"
-check "a terminal upgrade whose Origin host differs from Host is 403" "${CODE}" "403"
-ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: https://127.0.0.1:${PORT}"
-check "a terminal upgrade with a non-http Origin scheme is 403" "${CODE}" "403"
-ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: null"
-check "a terminal upgrade with null Origin is 403" "${CODE}" "403"
-ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1:${PORT}" "Origin: http://evil.example"
-check "a terminal upgrade with duplicate Origin headers is 403" "${CODE}" "403"
-ws_upgrade "127.0.0.1:${PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1:${PORT}/"
-check "a terminal upgrade whose Origin carries a path is 403" "${CODE}" "403"
-ws_upgrade "127.0.0.1:${PORT}" "Connection: keep-alive" "Connection: Upgrade" "Upgrade: websocket"
-check "a terminal upgrade split across Connection headers still requires Origin" "${CODE}" "403"
-ws_upgrade "127.0.0.1:${PORT}" "Connection: close" "Upgrade: websocket"
-check "an Upgrade header without Connection upgrade still requires Origin" "${CODE}" "403"
-ws_upgrade "127.0.0.1:${OTHER_PORT}" "Connection: Upgrade" "Upgrade: websocket" "Origin: http://127.0.0.1:${OTHER_PORT}"
-check "a terminal upgrade naming another port in both Host and Origin is 403" "${CODE}" "403"
+# refused <label> <code> <method> <path> [curl options...]: that status and no cookie with it.
+refused() {
+  local label="$1" want="$2"
+  shift 2
+  hit "$@"
+  check "${label}" "${CODE}" "${want}"
+  excludes "${label}: no Set-Cookie" "${HEAD:l}" "set-cookie"
+}
+STALE="flakelab_terminal=stale-session"
+JSON=(-H 'Content-Type: application/json')
+BEARER=(-H "Authorization: Bearer ${TOKEN}")
+WSKEY="$(print -rn -- 0123456789abcdef | base64)"
+UPGRADE=(-H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H "Sec-WebSocket-Key: ${WSKEY}" -H "Origin: http://127.0.0.1:${PORT}")
+for p in /terminal /terminal/ /terminal/ws '/terminal/ws?x=1' '/terminal?arg=1'; do
+  refused "GET ${p} is 404" 404 GET "${p}"
+  refused "GET ${p} with an old cookie is 404" 404 GET "${p}" -b "${STALE}"
+  refused "GET ${p} with the token and an old cookie is 404" 404 GET "${p}" "${BEARER[@]}" -b "${STALE}"
+  refused "POST ${p} with an old cookie is 404" 404 POST "${p}" -b "${STALE}"
+  refused "POST ${p} with the token is 404" 404 POST "${p}" "${BEARER[@]}" "${JSON[@]}" --data '{}'
+done
+refused "a WebSocket upgrade to /terminal/ws is 404, not 101" 404 GET /terminal/ws "${UPGRADE[@]}" -b "${STALE}"
+refused "and to /terminal" 404 GET /terminal "${UPGRADE[@]}" -b "${STALE}"
+refused "POST /api/terminal without the token is 401" 401 POST /api/terminal "${JSON[@]}" --data '{}'
+refused "with an old cookie alone, 401" 401 POST /api/terminal -b "${STALE}" "${JSON[@]}" --data '{}'
+refused "with a wrong token, 401" 401 POST /api/terminal -H 'Authorization: Bearer wrong-token' "${JSON[@]}" --data '{}'
+refused "with the token and a JSON body, 404" 404 POST /api/terminal "${BEARER[@]}" -b "${STALE}" "${JSON[@]}" --data '{}'
+refused "with the token and a malformed body, 400" 400 POST /api/terminal "${BEARER[@]}" "${JSON[@]}" --data 'not json'
+# The body is read before the route: valid JSON that is no object is refused like a malformed one.
+for b in '[]' '[{}]' '1' '"terminal"' 'null' 'true'; do
+  refused "with the token and the JSON ${b}, 400" 400 POST /api/terminal "${BEARER[@]}" "${JSON[@]}" --data "${b}"
+done
+refused "GET /api/terminal without the token is 401" 401 GET /api/terminal
+refused "and with it 404" 404 GET /api/terminal "${BEARER[@]}"
+refused "GET /terminal/ for another name is 421" 421 GET /terminal/ -H 'Host: evil.example' -b "${STALE}"
+refused "a WebSocket upgrade for another name is 421" 421 GET /terminal/ws -H 'Host: evil.example' "${UPGRADE[@]}"
+refused "POST /api/terminal for another name is 421, even with the token" 421 POST /api/terminal -H 'Host: evil.example' "${BEARER[@]}" "${JSON[@]}" --data '{}'
+check "the retired terminal socket was never dialled" "$(cat "${BASE}/legacy.log" 2>/dev/null)" ""
+check "and no CLI ran" "$(calls)" ""
+excludes "the page links no terminal" "$(<"${SCRIPT_DIR:h}/config/web/index.html")" "terminal"
 get /api/health
 check "the dashboard still answers" "${CODE}" "200"
 
@@ -367,7 +346,7 @@ check "and health says none" "$(curl -s "http://127.0.0.1:${STARTED_PORT}/api/he
 kill "${STARTED_PID}" 2>/dev/null; wait "${STARTED_PID}" 2>/dev/null
 
 print -r -- ""
-print -r -- "--rotate-token: the running server follows, every terminal session ends"
+print -r -- "--rotate-token: the running server follows"
 run --rotate-token --token-file "${TOKEN_FILE}"
 check "--rotate-token exits 0" "${RC}" "0"
 contains "and says so" "${ERR}" "token rotated"
@@ -378,8 +357,6 @@ get /api/state "${TOKEN}"
 check "the old token is refused at once" "${CODE}" "401"
 get /api/state "${NEW_TOKEN}"
 check "the new one works with no restart" "${CODE}" "200"
-BODY="$(curl -s -o - -w '\n%{http_code}' -b "flakelab_terminal=${SID}" "${URL}/terminal/")"
-check "the terminal session issued against the old token is over" "${BODY##*$'\n'}" "401"
 TOKEN="${NEW_TOKEN}"
 
 print -r -- ""
@@ -451,14 +428,13 @@ rm -f "${REAL_MAP:?}/on"
 
 kill "${SERVER_PID}" 2>/dev/null; wait "${SERVER_PID}" 2>/dev/null; SERVER_PID=""
 excludes "the server never printed the token" "$(<"${BASE}/server.err")" "${TOKEN}"
-excludes "nor the terminal session" "$(<"${BASE}/server.err")" "${SID}"
 
 print -r -- ""
-print -r -- "web relay and agent_explorer unit suite"
-if PYTHONDONTWRITEBYTECODE=1 python3 -m unittest "${SCRIPT_DIR}/lib/test_web.py" "${SCRIPT_DIR}/lib/test_agent_explorer.py" >"${BASE}/web-tests.out" 2>&1; then
-  ok "web relay and agent_explorer tests passed"
+print -r -- "agent_explorer unit suite"
+if PYTHONDONTWRITEBYTECODE=1 python3 -m unittest "${SCRIPT_DIR}/lib/test_agent_explorer.py" >"${BASE}/web-tests.out" 2>&1; then
+  ok "agent_explorer tests passed"
 else
-  bad "web relay or agent_explorer tests failed"
+  bad "agent_explorer tests failed"
   cat "${BASE}/web-tests.out" >&2
 fi
 
