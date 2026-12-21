@@ -10,8 +10,9 @@ This destroys model attribution for downstream spend accounting and multiplies r
 Separately, empirical audit reproduced a baseline defect in `state-gate.zsh`: when a finding
 appears both literally on one line and encoded (e.g., Base64) on another line, literal expansion
 short-circuits carrier search and returns exit 0 while leaving the encoded secret unredacted.
-Because local Claude transcripts expire on a 7-day cleanup window (`claudeCleanupPeriodDays = 7`),
-fixing the transcript gate and defining an audited one-shot repair path is time-sensitive.
+Because Claude deletes local transcripts after `claudeCleanupPeriodDays` (30 by default, a
+deployment may set it lower), fixing the transcript gate and defining an audited one-shot repair
+path is time-sensitive.
 
 ## What Changes
 
@@ -27,8 +28,8 @@ fixing the transcript gate and defining an audited one-shot repair path is time-
     values elsewhere on the same line, and zsh history).
   - Fix the baseline mixed literal+encoded bypass in `gate_redact_transcript` so every reported
     location (literal AND encoded carriers) receives a verified disposition and passes residual
-    `gitleaks` verification, failing closed on partial unmapped findings (`gate_scan`
-    `matched != total`), fingerprint errors, or absent gate config (`FLAKELAB_STATE_GATE_CONFIG`).
+    `gitleaks` verification, failing closed on unmapped findings or a malformed scanner report
+    (`gate_scan`), fingerprint errors, or absent gate config (`FLAKELAB_STATE_GATE_CONFIG`).
 - Add a real pinned `pkgs.gitleaks` integration check in `nix/checks.nix` (alongside the stubbed
   `files/scripts/test-nix-backup` unit suite) exercising real scanning and redaction.
 - Provide a separate, fail-closed one-shot repair helper for already-redacted archive files while
