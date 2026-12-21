@@ -53,6 +53,13 @@ trap 'rm -rf "${BASE}"' EXIT
 #   FAKE_GITLEAKS_DUP=1             emit every finding twice — the duplicate
 #                                   accounting the real scanner produces (#36)
 #   FAKE_GITLEAKS_HANG=<file>       write the scanner's pid there and hang, for a kill
+#   FAKE_GITLEAKS_RULE=<rule>       report that rule instead of fake-rule
+#   FAKE_GITLEAKS_STRAY=1           add one finding in a file outside the scanned folder
+#   FAKE_GITLEAKS_MANGLE=<kind>     a report the gate must refuse: nofile (each finding
+#                                   names a file beside the scanned one that does not
+#                                   exist), tags-string (Tags a string, not a list),
+#                                   empty-secret (Secret and Match empty), empty-report
+#                                   (an empty file where the report goes)
 if ! command -v jq > /dev/null 2>&1; then
   print -r -u2 -- "  FAIL jq is required to run this suite"
   exit 1
@@ -136,7 +143,8 @@ if (( ${#needles} > 0 )) && [[ -n "${target}" ]]; then
         [[ "${FAKE_GITLEAKS_LINE_OFF:-}" == 1 && ${n} -gt 1 ]] && rn=$(( n - 1 ))
         finding="$(jq -c -n --arg f "${reported}" --argjson n "${rn}" \
           --arg m "${line}" --arg s "${s}" --arg t "${tag}" \
-          '{Description:"fake secret",StartLine:$n,EndLine:$n,File:$f,RuleID:"fake-rule",Match:$m,Secret:$s,
+          --arg r "${FAKE_GITLEAKS_RULE:-fake-rule}" \
+          '{Description:"fake secret",StartLine:$n,EndLine:$n,File:$f,RuleID:$r,Match:$m,Secret:$s,
             Tags:(if $t == "" then [] else [$t,"decode-depth:1"] end)}')"
         findings+=("${finding}")
         [[ "${FAKE_GITLEAKS_DUP:-}" == 1 ]] && findings+=("${finding}")
@@ -157,9 +165,20 @@ if [[ -n "${span}" && -n "${target}" ]]; then
       [[ "${FAKE_GITLEAKS_RELPATH:-}" == 1 ]] && reported="${f:t}"
       findings+=("$(jq -c -n --arg f "${reported}" --argjson a "${i}" --argjson b "$(( i + 1 ))" \
         --arg m "${pair}" --arg s "${span}" \
-        '{Description:"fake secret",StartLine:$a,EndLine:$b,File:$f,RuleID:"fake-rule",Match:$m,Secret:$s}')")
+        '{Description:"fake secret",StartLine:$a,EndLine:$b,File:$f,RuleID:"fake-rule",Match:$m,Secret:$s,Tags:[]}')")
     done
   done
+fi
+[[ "${FAKE_GITLEAKS_STRAY:-}" == 1 ]] && findings+=('{"Description":"fake secret","StartLine":1,"EndLine":1,"File":"/nowhere/stray.jsonl","RuleID":"fake-rule","Match":"x","Secret":"stray-secret","Tags":[]}')
+mangle=""
+case "${FAKE_GITLEAKS_MANGLE:-}" in
+  empty-report) : > "${report}"; exit 0 ;;
+  nofile) mangle='.File |= sub("/(?<b>[^/]+)$"; "/ghost-\(.b)")' ;;
+  tags-string) mangle='.Tags = "decoded:base64"' ;;
+  empty-secret) mangle='.Secret = "" | .Match = ""' ;;
+esac
+if [[ -n "${mangle}" ]] && (( ${#findings} )); then
+  findings=(${(f)"$(print -rl -- "${findings[@]}" | jq -c "${mangle}")"})
 fi
 {
   print -rn -- "["
@@ -175,12 +194,45 @@ exit 0
 FAKE_GITLEAKS
 chmod +x "${BASE}/bin/gitleaks"
 
+# An awk whose literal redaction pass (the one program that calls
+# redact(line, sec[i], ...)) fails without output (FAKE_AWK_MODE=empty) or
+# stops after the first record and still exits 0 (truncate); every other awk
+# runs as it is. First on PATH when FAKE_AWK is set.
+mkdir -p "${BASE}/awk-fault"
+cat > "${BASE}/awk-fault/awk" <<AWKFAULT
+#!${commands[zsh]}
+if [[ "\$*" == *'redact(line, sec[i]'* ]]; then
+  case "\${FAKE_AWK_MODE:-}" in
+    empty) exit 2 ;;
+    truncate) "$(command -v awk)" "\$@" | head -n 1; exit 0 ;;
+  esac
+fi
+exec "$(command -v awk)" "\$@"
+AWKFAULT
+chmod +x "${BASE}/awk-fault/awk"
+
+# A sha256sum that fails for one input on stdin, FAKE_SHA_FAIL's value: the
+# fingerprint of that one secret cannot be taken. First on PATH when set.
+mkdir -p "${BASE}/sha-fault"
+cat > "${BASE}/sha-fault/sha256sum" <<SHAFAULT
+#!${commands[zsh]}
+(( \$# )) && exec "$(command -v sha256sum)" "\$@"
+in="\$(cat; print -n x)"
+in="\${in%x}"
+[[ -n "\${FAKE_SHA_FAIL:-}" && "\${in}" == "\${FAKE_SHA_FAIL}" ]] && exit 1
+print -rn -- "\${in}" | "$(command -v sha256sum)"
+SHAFAULT
+chmod +x "${BASE}/sha-fault/sha256sum"
+
 # Per-scenario knobs, reset by fixture: STATE/TRANSCRIPTS/TRANSCRIPT_SECRETS feed FLAKELAB_STATE_*,
 # SOPS feeds FLAKELAB_SOPS_RENDER,
 # FAKE_* steer the scanner (LINE_OFF: a literal match reported one line early, as the
 # real scanner does for a match ending at a line break; DECODE: a secret found only
 # inside a base64, percent or hex run, reported decoded), ANSWERS feeds
-# FLAKELAB_GATE_ANSWERS, NO_GITLEAKS runs on a PATH without any gitleaks.
+# FLAKELAB_GATE_ANSWERS, NO_GITLEAKS runs on a PATH without any gitleaks, GATE_CONFIG
+# feeds FLAKELAB_STATE_GATE_CONFIG (empty: the checkout's file), MANGLE feeds
+# FAKE_GITLEAKS_MANGLE, FAKE_AWK the awk fault and SHA_FAIL the sha256sum
+# fault (see awk-fault and sha-fault above).
 STATE=""
 TRANSCRIPTS=""
 TRANSCRIPT_SECRETS=""
@@ -193,8 +245,14 @@ FAKE_RELPATH=""
 FAKE_DUP=""
 FAKE_LINE_OFF=""
 FAKE_DECODE=""
+FAKE_RULE=""
+FAKE_STRAY=""
+MANGLE=""
+FAKE_AWK=""
+SHA_FAIL=""
 ANSWERS=""
 NO_GITLEAKS=""
+GATE_CONFIG=""
 
 # A PATH on which `gitleaks` cannot be resolved while everything else still can:
 # every directory carrying one is replaced by a shadow of symlinks to its other entries.
@@ -240,8 +298,14 @@ fixture() {
   FAKE_DUP=""
   FAKE_LINE_OFF=""
   FAKE_DECODE=""
+  FAKE_RULE=""
+  FAKE_STRAY=""
+  MANGLE=""
+  FAKE_AWK=""
+  SHA_FAIL=""
   ANSWERS=""
   NO_GITLEAKS=""
+  GATE_CONFIG=""
   rm -rf "${BASE}/${name}"
   mkdir -p "${FIX_SHELL}" "${FIX_ROOT}/shared/shell" "${FIX_HOME}"
 }
@@ -289,6 +353,8 @@ OUT=""
 run_backup() {
   local run_path="${BASE}/bin:${PATH}"
   [[ -n "${NO_GITLEAKS}" ]] && run_path="$(nogl_path)"
+  [[ -n "${FAKE_AWK}" ]] && run_path="${BASE}/awk-fault:${run_path}"
+  [[ -n "${SHA_FAIL}" ]] && run_path="${BASE}/sha-fault:${run_path}"
   OUT="$(FLAKELAB_BACKUP_ROOT="${FIX_ROOT}" FLAKELAB_HOME_DIR="${FIX_HOME}" \
     FLAKELAB_STATE_ROOT="${STATE}" FLAKELAB_STATE_TRANSCRIPTS="${TRANSCRIPTS}" \
     FLAKELAB_STATE_TRANSCRIPT_SECRETS="${TRANSCRIPT_SECRETS}" FLAKELAB_SOPS_RENDER="${SOPS}" \
@@ -298,6 +364,9 @@ run_backup() {
     FAKE_GITLEAKS_SECRET2="${FAKE_SECRET2}" FAKE_GITLEAKS_SPAN="${FAKE_SPAN}" \
     FAKE_GITLEAKS_RELPATH="${FAKE_RELPATH}" FAKE_GITLEAKS_DUP="${FAKE_DUP}" \
     FAKE_GITLEAKS_LINE_OFF="${FAKE_LINE_OFF}" FAKE_GITLEAKS_DECODE="${FAKE_DECODE}" \
+    FAKE_GITLEAKS_RULE="${FAKE_RULE}" FAKE_GITLEAKS_STRAY="${FAKE_STRAY}" \
+    FAKE_GITLEAKS_MANGLE="${MANGLE}" FAKE_AWK_MODE="${FAKE_AWK}" FAKE_SHA_FAIL="${SHA_FAIL}" \
+    FLAKELAB_STATE_GATE_CONFIG="${GATE_CONFIG}" \
     FLAKELAB_GATE_ANSWERS="${ANSWERS}" \
     WSL_DISTRO_NAME="${RUN_WSL_NAME}" FLAKELAB_INSTANCE="${RUN_INSTANCE}" \
     FLAKELAB_BOX_NAME="${RUN_BOX_NAME}" XDG_STATE_HOME="${RUN_STATE_HOME}" \
@@ -316,8 +385,8 @@ grep_c_held() {
   return 0
 }
 
-# The identity the script computes for a fake-rule finding: rule:sha256(secret).
-fingerprint() { print -r -- "fake-rule:$(print -rn -- "$1" | sha256sum | cut -d' ' -f1)" }
+# The identity the script computes for a finding: rule:sha256(secret), fake-rule by default.
+fingerprint() { print -r -- "${2:-fake-rule}:$(print -rn -- "$1" | sha256sum | cut -d' ' -f1)" }
 
 # A live history holding one secret record and one clean one, and the scanner set to find it.
 secret_history() {
@@ -2963,6 +3032,229 @@ check    "the run reports failure"                 "${RC}" "1"
 contains "and says the report cannot be mapped"    "${OUT}" "cannot be mapped onto the staged files"
 absent   "nothing unscanned reached the state root" "${FIX_STATE}/shell/.zsh_history_merged"
 
+print -r -- "a scanner report with one finding outside the staged files fails closed"
+transcript_fixture gate-scanner-partial
+secret_transcript
+FAKE_STRAY=1
+
+run_backup --force
+check    "the run reports failure"                 "${RC}" "1"
+contains "and says one finding cannot be mapped"   "${OUT}" "names 1 file(s) that are not staged"
+absent   "the transcript is not pushed"            "${SLUG_STATE}/abc.jsonl"
+
+print -r -- "a missing or unreadable gate config fails closed"
+for cfg in "${BASE}/no-such-gitleaks.toml" "${BASE}"; do
+  transcript_fixture gate-config-missing
+  secret_transcript
+  GATE_CONFIG="${cfg}"
+  run_backup --force
+  check    "the run reports failure (${cfg:t})"    "${RC}" "1"
+  contains "and names the config"                  "${OUT}" "${cfg} is missing or unreadable"
+  absent   "the transcript is not pushed"          "${SLUG_STATE}/abc.jsonl"
+  absent   "nor the merged history"                "${FIX_STATE}/shell/.zsh_history_merged"
+done
+
+print -r -- "a missing gate config leaves the state root alone, memory and manifest included"
+for mode in full state-only; do
+  for cfg in "${BASE}/no-such-gitleaks.toml" "${BASE}"; do
+    transcript_fixture "gate-config-root-${mode}"
+    secret_transcript
+    mkdir -p "${SLUG_HOME}/memory"
+    print -r -- "a note" > "${SLUG_HOME}/memory/note.md"
+    GATE_CONFIG="${cfg}"
+    if [[ "${mode}" == full ]]; then run_backup --force; else run_backup --state-only --force; fi
+    check    "the run reports failure (${mode}, ${cfg:t})" "${RC}" "1"
+    contains "and names the config"                "${OUT}" "${cfg} is missing or unreadable"
+    check    "nothing is written to the state root" "$(find "${FIX_STATE}" -mindepth 1 | wc -l)" "0"
+  done
+done
+
+print -r -- "a report the gate cannot map or read fails closed"
+for kind in nofile tags-string empty-secret empty-report; do
+  transcript_fixture "gate-report-${kind}"
+  secret_transcript
+  MANGLE="${kind}"
+  run_backup --state-only --force
+  check    "the run reports failure (${kind})"     "${RC}" "1"
+  absent   "the transcript is not pushed"          "${SLUG_STATE}/abc.jsonl"
+done
+
+
+# One fingerprint, reported once as the literal and once decoded off another
+# line: the literal pass must not stand for the encoded line, in either order.
+print -r -- "a secret both literal and encoded is redacted at every place it is reported"
+for kind in base64 hex percent; do
+  for order in literal-first encoded-first; do
+    transcript_fixture "gate-mixed-${kind}-${order}"
+    secret_transcript
+    FAKE_DECODE=1
+    case "${kind}" in
+      base64) enc="$(print -rn -- "config: token=${FAKE_SECRET}; end" | base64 -w0)" ;;
+      hex) enc="$(print -rn -- "token=${FAKE_SECRET}" | od -An -tx1 | tr -d ' \n')" ;;
+      percent) enc="token=${FAKE_SECRET//-/%2D}" ;;
+    esac
+    lit_line="{\"type\":\"user\",\"text\":\"token ${FAKE_SECRET} here\"}"
+    enc_line="{\"type\":\"user\",\"text\":\"blob ${enc} shown\"}"
+    if [[ "${order}" == literal-first ]]; then
+      print -r -- "${lit_line}"$'\n'"${enc_line}" > "${LIVE}"
+    else
+      print -r -- "${enc_line}"$'\n'"${lit_line}" > "${LIVE}"
+    fi
+    run_backup --force
+    check    "the backup exits clean (${kind}, ${order})" "${RC}" "0"
+    pushed="$(cat "${SLUG_STATE}/abc.jsonl" 2> /dev/null)"
+    excludes "the literal is gone"                 "${pushed}" "${FAKE_SECRET}"
+    excludes "and so is the encoded run"           "${pushed}" "${enc}"
+    check    "both lines are still valid JSON"     "$(jq -r '.type' <<< "${pushed}" | paste -sd,)" "user,user"
+  done
+done
+
+# A model ID the scanner calls a generic API key (it does, after `token=`) is
+# kept where it is the assistant's .message.model and redacted everywhere else.
+KEPT_MODEL="claude-mythos-5-2"
+model_transcript() {
+  local m="${KEPT_MODEL}"
+  FAKE_RULE=generic-api-key
+  FAKE_SECRET="${m}"
+  LIVE="${SLUG_HOME}/abc.jsonl"
+  rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+  {
+    jq -c -n --arg m "${m}" '{type:"assistant",uuid:"a1",message:{id:"m1",role:"assistant",model:$m,content:[{type:"text",text:"hi"}]}}'
+    jq -c -n --arg m "${m}" '{type:"user",uuid:"u1",message:{role:"user",content:("set token=" + $m + " please")}}'
+    jq -c -n --arg m "${m}" '{type:"assistant",uuid:"a2",message:{id:"m2",role:"assistant",model:$m,content:[{type:"text",text:("token=" + $m)}]}}'
+    jq -c -n --arg m "${m}" '{type:"assistant",uuid:"a3",requestedModel:$m,message:{id:"m3",role:"assistant",model:$m,content:[]}}'
+    jq -c -n --arg m "${m}" '{type:"user",uuid:"u2",toolUseResult:({model:$m} | tojson)}'
+    jq -c -n --arg m "${m}" '{type:"user",uuid:"u3",usage:{($m):1}}'
+    jq -c -n --arg m "${m}" '{type:"user",uuid:"u4",message:{role:"user",model:$m}}'
+  } > "${LIVE}"
+}
+model_pushed_checks() {
+  local f="${SLUG_STATE}/abc.jsonl" ph="[REDACTED:generic-api-key]"
+  check "every line is still valid JSON" "$(jq -r '.uuid' "${f}" | paste -sd,)" "a1,u1,a2,a3,u2,u3,u4"
+  check "the assistant .message.model fields are kept" \
+    "$(jq -r 'select(.type == "assistant") | .message.model' "${f}" | paste -sd,)" \
+    "${KEPT_MODEL},${KEPT_MODEL},${KEPT_MODEL}"
+  check "the ID survives nowhere else" "$(grep -o -F -- "${KEPT_MODEL}" "${f}" | wc -l)" "3"
+  check "the assignment in a prompt is redacted" "$(jq -r 'select(.uuid == "u1") | .message.content' "${f}")" "set token=${ph} please"
+  check "so is the same line's content" "$(jq -r 'select(.uuid == "a2") | .message.content[0].text' "${f}")" "token=${ph}"
+  check "and requestedModel" "$(jq -r 'select(.uuid == "a3") | .requestedModel' "${f}")" "${ph}"
+  check "and escaped JSON inside a string" "$(jq -r 'select(.uuid == "u2") | .toolUseResult | fromjson | .model' "${f}")" "${ph}"
+  check "and a key" "$(jq -r 'select(.uuid == "u3") | .usage | keys[0]' "${f}")" "${ph}"
+  check "and a user line's message.model" "$(jq -r 'select(.uuid == "u4") | .message.model' "${f}")" "${ph}"
+}
+
+print -r -- "a transcript whose only model IDs are the assistant's .message.model is pushed as it is"
+transcript_fixture gate-model-plain
+model_transcript
+jq -c 'select(.uuid == "a1") | ., (.uuid = "a4" | .message.id = "m4")' "${LIVE}" > "${LIVE}.only" && mv "${LIVE}.only" "${LIVE}"
+run_backup --force
+check "the backup exits clean"                     "${RC}" "0"
+same  "the pushed copy is byte for byte the original" "${LIVE}" "${SLUG_STATE}/abc.jsonl"
+check "nothing is held"                            "$(grep_c_held)" "0"
+
+print -r -- "a model ID outside .message.model is redacted, the verified field kept"
+transcript_fixture gate-model-mixed
+model_transcript
+run_backup --force
+check "the backup exits clean"                     "${RC}" "0"
+model_pushed_checks
+check "the finding is held once"                   "$(grep_c_held)" "1"
+contains "the local transcript is left alone"      "$(sed -n 2p "${LIVE}")" "token=${KEPT_MODEL}"
+
+print -r -- "a keep ruling on the model ID changes nothing about where it is kept"
+transcript_fixture gate-model-keep
+model_transcript
+mkdir -p "${FIX_DECISIONS:h}"
+jq -c -n --arg f "$(fingerprint "${KEPT_MODEL}" generic-api-key)" \
+  '{fingerprint:$f,decision:"keep",epoch:2,host:"other-box"}' > "${FIX_DECISIONS}"
+run_backup --force
+check "the backup exits clean"                     "${RC}" "0"
+model_pushed_checks
+check "nothing is held"                            "$(grep_c_held)" "0"
+
+print -r -- "a delete ruled elsewhere scrubs the model ID here except at .message.model"
+transcript_fixture gate-model-delete
+model_transcript
+mkdir -p "${FIX_DECISIONS:h}"
+jq -c -n --arg f "$(fingerprint "${KEPT_MODEL}" generic-api-key)" \
+  '{fingerprint:$f,decision:"delete",epoch:2,host:"other-box"}' > "${FIX_DECISIONS}"
+run_backup --force
+check "the backup exits clean"                     "${RC}" "0"
+model_pushed_checks
+check "the delete is offered"                      "$(grep_c_held)" "1"
+ANSWERS="y"
+run_backup --review-secrets
+check "applying it exits clean"                    "${RC}" "0"
+check "the local prompt lost the ID" \
+  "$(jq -r 'select(.uuid == "u1") | .message.content' "${LIVE}")" "set token=[REDACTED:generic-api-key] please"
+check "the local .message.model fields are kept" \
+  "$(jq -r 'select(.type == "assistant") | .message.model' "${LIVE}" | paste -sd,)" \
+  "${KEPT_MODEL},${KEPT_MODEL},${KEPT_MODEL}"
+check "the held list no longer carries it"         "$(grep_c_held)" "0"
+
+print -r -- "an exempt model finding still lets the queued redactions apply"
+transcript_fixture gate-model-line-off
+FAKE_RULE=generic-api-key
+FAKE_SECRET="${KEPT_MODEL}"
+FAKE_LINE_OFF=1
+LIVE="${SLUG_HOME}/abc.jsonl"
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+{
+  jq -c -n --arg m "${KEPT_MODEL}" '{type:"assistant",uuid:"a1",message:{id:"m1",role:"assistant",model:$m,content:[]}}'
+  jq -c -n --arg m "${KEPT_MODEL}" '{type:"user",uuid:"u1",message:{role:"user",content:("set token=" + $m + " please")}}'
+} > "${LIVE}"
+run_backup --force
+check    "the backup exits clean"                  "${RC}" "0"
+check    "the assignment reported a line early is redacted" \
+  "$(jq -r 'select(.uuid == "u1") | .message.content' "${SLUG_STATE}/abc.jsonl" 2> /dev/null)" "set token=[REDACTED:generic-api-key] please"
+check    "the verified field is kept"              "$(jq -r 'select(.uuid == "a1") | .message.model' "${SLUG_STATE}/abc.jsonl" 2> /dev/null)" "${KEPT_MODEL}"
+
+print -r -- "a file the gate holds whole adds none of the previous file's review records"
+transcript_fixture gate-counts-reset
+TRANSCRIPT_SECRETS=review
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+FAKE_SECRET="hunter2-secret-and-a-good-deal-more"
+FAKE_SECRET2="other-secret-and-a-good-deal-more"
+print -r -- '{"type":"user","text":"token hunter2-secret-and-a-good-deal-more here"}' > "${SLUG_HOME}/abc.jsonl"
+print -r -- '{"type":"user","text":"token other-secret-and-a-good-deal-more here"}' > "${SLUG_HOME}/def.jsonl"
+SHA_FAIL="${FAKE_SECRET2}"
+run_backup --state-only --force
+check    "the run reports the failed fingerprint"  "${RC}" "1"
+check    "one record is held for review"           "$(grep_c_held)" "1"
+contains "and the summary counts one"              "${OUT}" "1 secret record(s) held back"
+
+print -r -- "a redaction pass that fails or stops early never replaces a live transcript"
+for fault in empty truncate; do
+  transcript_fixture "gate-awk-${fault}"
+  secret_transcript
+  print -r -- '{"type":"user","text":"a second record"}' >> "${LIVE}"
+  cp -- "${LIVE}" "${BASE}/gate-awk-${fault}/live-before"
+  foreign_decision delete "${FAKE_SECRET}"
+  run_backup --force
+  check  "the delete is offered (${fault})"        "$(grep_c_held)" "1"
+  ANSWERS="y"
+  FAKE_AWK="${fault}"
+  run_backup --review-secrets
+  check  "applying it reports failure"             "${RC}" "1"
+  same   "the live transcript is unchanged"        "${BASE}/gate-awk-${fault}/live-before" "${LIVE}"
+  check  "and the finding is still held"           "$(grep_c_held)" "1"
+done
+
+print -r -- "a model ID assignment in the shell history is held back as before"
+state_fixture gate-model-history
+FAKE_RULE=generic-api-key
+FAKE_SECRET="${KEPT_MODEL}"
+{
+  rec 1000 0 "export TOKEN=${KEPT_MODEL}"
+  rec 2000 0 "ls"
+} > "${FIX_HOME}/.zsh_history"
+run_backup --force
+merged="$(< "${FIX_STATE}/shell/.zsh_history_merged")"
+check    "the backup exits clean"                  "${RC}" "0"
+contains "the clean record still syncs"            "${merged}" "ls"
+excludes "the model ID record does not"            "${merged}" "${KEPT_MODEL}"
+check    "and it is held"                          "$(grep_c_held)" "1"
+
 print -r -- "a decisions conflict copy is folded in and removed"
 state_fixture gate-decisions-conflict
 mkdir -p "${FIX_STATE}/.flakelab-state-gate"
@@ -3755,6 +4047,23 @@ contains "the hold is remembered" \
   "$(< "${FIX_HOME}/.local/state/flakelab/state-sync/side-files.held")" "some-slug/${SID}/tool-results/toolu_3.txt"
 run_backup --state-only --force
 excludes "a held file is not scanned or warned about again" "${OUT}" "toolu_3.txt held back"
+
+print -r -- "a side-file secret also found decoded keeps the file on this box"
+transcript_fixture side-files-decoded
+SID=11111111-2222-3333-4444-555555555555
+mkdir -p "${SLUG_HOME}/${SID}/tool-results"
+FAKE_SECRET="hunter2-side-and-a-good-deal-more"
+FAKE_DECODE=1
+blob="$(print -rn -- "token=${FAKE_SECRET}" | base64 -w0)"
+{ print -r -- "token ${FAKE_SECRET} here"; print -r -- "blob ${blob} end" } \
+  > "${SLUG_HOME}/${SID}/tool-results/toolu_4.txt"
+rec 1000 0 "typed-here" > "${FIX_HOME}/.zsh_history"
+
+run_backup --state-only --force
+check    "the run exits clean"                         "${RC}" "0"
+absent   "the file is held back" \
+  "${FIX_STATE}/claude/projects/some-slug/${SID}/tool-results/toolu_4.txt"
+contains "and the run says so"                         "${OUT}" "toolu_4.txt held back"
 
 print -r -- "a keep ruling can be revisited and flipped to delete"
 state_fixture gate-revisit-keep
@@ -4724,6 +5033,46 @@ check    "a changed folder list is written"      "$(< "${AGS}/${AGY_ID1}.meta.js
 check    "an emptied one keeps what was known"   "$(< "${AGS}/${AGY_ID2}.meta.json")" \
   "{\"workspaces\":[\"/work/café project\"],\"parent\":\"${AGY_ID1}\"}"
 check    "one agy no longer lists keeps its metadata" "$(< "${AGS}/${AGY_ID3}.meta.json")" '{"workspaces":[],"parent":null}'
+
+print -r -- "agy conversation metadata goes through the gate before the state root"
+state_fixture agy-meta-gated
+TRANSCRIPTS=1
+agy_home
+AGS="${FIX_STATE}/agy/conversations"
+FAKE_SECRET="hunter2-secret-and-a-good-deal-more"
+agy_summaries "${AGY_ID1}" '["file:///work/token=hunter2-secret-and-a-good-deal-more"]' ''
+run_backup --dry-run --state-only
+check    "a dry run exits clean"                   "${RC}" "0"
+excludes "and does not say it would write what the gate holds" "${OUT}" "Would write ${AGS}/${AGY_ID1}.meta.json"
+contains "it says the gate would hold it"          "${OUT}" "${AGY_ID1}.meta.json holds 1 finding(s); not written"
+run_backup --state-only --force
+check    "the run exits clean"                     "${RC}" "0"
+is_file  "the transcript is pushed"                "${AGS}/${AGY_ID1}.jsonl"
+absent   "its metadata with the finding is not"    "${AGS}/${AGY_ID1}.meta.json"
+contains "and says why"                            "${OUT}" "${AGY_ID1}.meta.json holds 1 finding(s); not written"
+agy_summaries "${AGY_ID1}" '["file:///work/clean"]' ''
+run_backup --state-only --force
+check    "a clean list exits clean"                "${RC}" "0"
+check    "and its metadata is written"             "$(< "${AGS}/${AGY_ID1}.meta.json")" '{"workspaces":["/work/clean"],"parent":null}'
+
+print -r -- "the model ID is kept only in Claude's transcripts, not in Codex's or agy's"
+state_fixture gate-model-clients
+TRANSCRIPTS=1
+codex_home
+agy_home
+FAKE_RULE=generic-api-key
+FAKE_SECRET="${KEPT_MODEL}"
+model_rec="$(jq -c -n --arg m "${KEPT_MODEL}" '{type:"assistant",timestamp:"t3",message:{id:"m1",role:"assistant",model:$m}}')"
+token_rec="$(jq -c -n --arg m "${KEPT_MODEL}" '{type:"user",timestamp:"t4",text:("token=" + $m)}')"
+print -rl -- "${model_rec}" "${token_rec}" >> "${CX}/sessions/2026/09/23/rollout-a.jsonl"
+touch -d '1 hour ago' "${CX}/sessions/2026/09/23/rollout-a.jsonl"
+agy_conversation "${AGY_ID1}" "${model_rec}" "${token_rec}"
+run_backup --state-only --force
+check    "the run exits clean"                     "${RC}" "0"
+check    "Codex's copy loses it in .message.model too" \
+  "$(jq -r 'select(.type == "assistant") | .message.model' "${FIX_STATE}/codex/sessions/2026/09/23/rollout-a.jsonl" 2> /dev/null)" "[REDACTED:generic-api-key]"
+check    "and so does agy's" \
+  "$(jq -r 'select(.type == "assistant") | .message.model' "${FIX_STATE}/agy/conversations/${AGY_ID1}.jsonl" 2> /dev/null)" "[REDACTED:generic-api-key]"
 
 print -r -- "no agy metadata for a transcript the copy step skips"
 state_fixture agy-meta-skipped

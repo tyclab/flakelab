@@ -203,6 +203,12 @@ in
     self.nixosConfigurations.default.pkgs.flakelab-rsync
     pkgs.sqlite
   ] "nix-backup";
+  # The gitleaks the nix-backup wrapper runs, not test-nix-backup's fake: what
+  # the transcript gate keeps and redacts depends on its rules.
+  state-gate = suiteCheckWith (with self.nixosConfigurations.default.pkgs; [
+    flakelab-rsync
+    gitleaks
+  ]) "state-gate";
   # No overlay may change what the kernel is built from: a plain NixOS host then
   # compiles its kernel on every update instead of fetching it. An override of
   # rsync did (the kernel build takes rsync), and such a host ran out of disk
@@ -2908,9 +2914,10 @@ in
     # A started session reports to tycswap wherever tycswap is installed.
     assert lib.hasInfix "/bin/tycswap start --started" (settingsOf self.nixosConfigurations.default);
     assert !(lib.hasInfix "--arg tycswapStarted" (settingsOf bad));
-    # The statusline is the plugin command itself: the retired tee was a store
-    # script whose text (and its accounts ingest) the activation never carried.
-    assert lib.hasInfix "statusline-command.sh" (settingsOf statusline);
+    # The statusline is the selection writer's script on every backend; the
+    # claude-settings check reads that it runs the plugin.
+    assert lib.hasInfix "--arg statusline /nix/store/" (settingsOf statusline);
+    assert lib.hasInfix "-flakelab-claude-statusline " (settingsOf statusline);
     assert !self.nixosConfigurations.default.config.programs.zsh.enableGlobalCompInit;
     pkgs.runCommandLocal "flakelab-check-tycswap-timer" { } ''
       follower=${lib.concatStringsSep " " (lib.toList (hmOf self.nixosConfigurations.default).systemd.user.services.flakelab-tycswap-log.Service.ExecStart)}

@@ -9,6 +9,9 @@ Read for this topic; paths below are relative to the repository root unless stat
   discovers it.
 - The harnesses keep their `test-nix-*` names; they run the scripts by path, not
   by command name.
+- `test-state-gate` runs the transcript gate against the real gitleaks, which
+  `nix develop` provides; without it the suite fails unless
+  `TEST_STATE_GATE_SKIP=1` is set.
 - The flake checks copy the whole tree into the sandbox, so a suite may read the
   tracked templates and example config.
 - The tycswap pin workflow's suite is `.github/scripts/test_tycswap_pin.py`;

@@ -417,6 +417,24 @@ run
 absent  "with it, the conversation goes"        "${AG}/brain/${ID1}"
 check   "the counts"                            "${OUT}" "agy-cleanup: scanned=1 deleted=1 kept_unsynced=0 kept_young=0"
 
+print -r -- "metadata that lacks what agy's list now says keeps the conversation"
+for newer in workspace parent; do
+  fresh
+  conversation "${ID1}" "${OLD}"
+  synced "${ID1}"
+  uris='["file:///work/project"]' parent=''
+  [[ "${newer}" == workspace ]] && uris='["file:///work/project","file:///work/new"]'
+  [[ "${newer}" == parent ]] && parent="${ID2}"
+  sqlite3 "${AG}/conversation_summaries.db" "PRAGMA journal_mode=wal; CREATE TABLE conversation_summaries
+    (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, parent_conversation_id TEXT);
+    INSERT INTO conversation_summaries VALUES ('${ID1}', '${uris}', '${parent}');" > /dev/null
+  run
+  check   "a newer ${newer}: the run exits 0"   "${RC}" "0"
+  present "the database stays"                  "${AG}/conversations/${ID1}.db"
+  check   "agy is not called"                   "${CALLS}" ""
+  check   "it counts as unsynced"               "${OUT}" "agy-cleanup: scanned=1 deleted=0 kept_unsynced=1 kept_young=0"
+done
+
 print -r -- "a conversation agy's list does not name goes without metadata, its database there or not"
 fresh
 conversation "${ID1}" "${OLD}"
