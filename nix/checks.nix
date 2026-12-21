@@ -2925,7 +2925,8 @@ in
 
   # tycswap's spend view reads the transcript archive at TYCSWAP_SPEND_ARCHIVE_DIR, the state
   # root: in the app unit, the session variables and .zshenv only with installTycswap, an
-  # absolute stateRoot and stateTranscripts. Without them the app unsets an inherited value.
+  # absolute stateRoot and stateTranscripts. Without them the app and .zshenv drop an
+  # inherited value.
   tycswap-spend-archive =
     let
       inherit (nixpkgs) lib;
@@ -2948,7 +2949,7 @@ in
       inNoShell =
         sys:
         !((hmOf sys).home.sessionVariables ? TYCSWAP_SPEND_ARCHIVE_DIR)
-        && !(lib.hasInfix "TYCSWAP_SPEND_ARCHIVE_DIR" (hmOf sys).programs.zsh.envExtra);
+        && !(lib.hasInfix "export TYCSWAP_SPEND_ARCHIVE_DIR" (hmOf sys).programs.zsh.envExtra);
       unsetInApp =
         sys:
         !(lib.any (lib.hasInfix "TYCSWAP_SPEND_ARCHIVE_DIR") (appOf sys).Environment)
@@ -2983,6 +2984,16 @@ in
         tycswapAppPort = 7337;
       };
       overlaySet = ext (archive // { sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR = "/elsewhere"; });
+      # Each policy-off box's envExtra, the text its .zshenv runs, started with an inherited value.
+      offShells = {
+        inherit
+          noTycswap
+          noRoot
+          relativeRoot
+          noTranscripts
+          ;
+        default = self.nixosConfigurations.default;
+      };
     in
     # (a) The app with the timer off and on; the managed-by entry stays.
     assert (appOf app).Environment == [ entry ] && (appOf app).UnsetEnvironment == [ ];
@@ -3016,11 +3027,29 @@ in
           got=$(env -i ${pkgs.zsh}/bin/zsh -fc '. "$1"; print -r -- "$TYCSWAP_SPEND_ARCHIVE_DIR"' zsh "$f")
           test "$got" = ${lib.escapeShellArg root}
         done
+        # A shell started from an old tmux server or parent shell inherits the archive: .zshenv
+        # replaces it where the policy is on and drops it where it is off.
+        export HOME="$TMPDIR/home"
+        inherited() { # <.zshenv text>: the archive a shell carrying a stale one ends up with
+          printf '%s' "$1" > inherited.zshenv
+          env -i HOME="$HOME" TYCSWAP_SPEND_ARCHIVE_DIR=/stale/archive ${pkgs.zsh}/bin/zsh -fc \
+            '. ./inherited.zshenv; print -r -- "''${TYCSWAP_SPEND_ARCHIVE_DIR-unset}"'
+        }
+        test "$(inherited ${lib.escapeShellArg (hmOf app).programs.zsh.envExtra})" = ${lib.escapeShellArg root}
+        ${lib.concatStrings (
+          lib.mapAttrsToList (name: sys: ''
+            got=$(inherited ${lib.escapeShellArg (hmOf sys).programs.zsh.envExtra})
+            if [ "$got" != unset ]; then
+              echo "${name}: the policy is off and a new shell passes on the archive $got" >&2
+              exit 1
+            fi
+          '') offShells
+        )}
         grep -qxF 'Environment=${entry}' ${unitOf managedApp}
         grep -qxF 'UnsetEnvironment=TYCSWAP_SPEND_ARCHIVE_DIR' ${unitOf noTranscripts}
         # A user manager's verify needs a runtime directory. The same entry unquoted is what
         # systemd would split: its rejection shows the verify ran.
-        export HOME="$TMPDIR/home" XDG_RUNTIME_DIR="$TMPDIR/run"
+        export XDG_RUNTIME_DIR="$TMPDIR/run"
         mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
         sed 's|^Environment="\(TYCSWAP_SPEND_ARCHIVE_DIR=.*\)"$|Environment=\1|' ${unitOf managedApp} > unquoted.service
         systemd-analyze --user verify --man=no ./unquoted.service > verify.log 2>&1 || true

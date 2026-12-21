@@ -61,10 +61,17 @@ in
 
   home.sessionVariables = lib.mkIf spendArchiveEnabled { TYCSWAP_SPEND_ARCHIVE_DIR = cfg.stateRoot; };
   # .zshenv on every start: a shell whose parent sourced the session variables before this
-  # activation skips them.
-  programs.zsh.envExtra = lib.mkIf spendArchiveEnabled ''
-    export TYCSWAP_SPEND_ARCHIVE_DIR=${lib.escapeShellArg cfg.stateRoot}
-  '';
+  # activation skips them, and one started from an old tmux server or shell inherits a value, so
+  # where the archive is off it is dropped.
+  programs.zsh.envExtra =
+    if spendArchiveEnabled then
+      ''
+        export TYCSWAP_SPEND_ARCHIVE_DIR=${lib.escapeShellArg cfg.stateRoot}
+      ''
+    else
+      ''
+        unset TYCSWAP_SPEND_ARCHIVE_DIR
+      '';
 
   systemd.user.services =
     lib.optionalAttrs cfg.installTycswap {
