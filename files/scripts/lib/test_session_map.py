@@ -325,13 +325,16 @@ class Build(unittest.TestCase):
         def row(session):
             return "\x1f".join(["800", session, "agy-lamps", f"agy:{AGY}", "", ""])
         for lines in ([row("agents"), row("agents-@3-41")], [row("agents-@3-41"), row("agents"), row("agents-@3-42")]):
-            run = lambda *a, lines=lines, **k: SimpleNamespace(returncode=0, stdout="\n".join(lines) + "\n")  # noqa: E731
+            def run(*args, lines=lines, **kwargs):
+                return SimpleNamespace(returncode=0, stdout="\n".join(lines) + "\n")
             with self.subTest(lines=lines), patch.object(sm.shutil, "which", return_value="/bin/tmux"):
                 self.assertEqual(sm.tmux_panes(run)[800]["session"], "agents")
 
     def test_a_caller_or_ledger_entry_that_is_no_object_is_passed_over(self):
         line = "\x1f".join(["800", "agents", "agy-lamps", f"agy:{AGY}", "5", json.dumps({"x": 3, "y": [1]})])
-        run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=line + "\n")  # noqa: E731
+
+        def run(*args, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=line + "\n")
         with patch.object(sm.shutil, "which", return_value="/bin/tmux"):
             panes = sm.tmux_panes(run)
         self.rows["lane-key"]["messages"] = {"z": "text", f"claude:{LEAD}": {"tool": "claude", "session": LEAD,
