@@ -7,6 +7,7 @@ record (`hook`, wired in nix/home/tooling.nix). Measured behaviour:
 docs/agents/cli-development.md.
 """
 
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 
 from session_common import Refusal, clean_agent_env
 import session_map
@@ -404,15 +406,25 @@ def state_file(session, pid, start):
     return state_dir() / f"{session}.{pid}.{start}.json"
 
 
-def record(session, pid, start, state, event, reason=None):
-    """Write one turn state; the bytes written."""
+@contextmanager
+def state_lock(session):
+    """Held around every write of a conversation's turn state: the hooks' and a send's undo, whose
+    look and write must be one step for the hooks."""
     directory = state_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temporary = directory / f".{session}.{os.getpid()}.{threading.get_ident()}"
-    payload = json.dumps({"state": state, "event": event, "reason": reason, "pid": pid, "start": start,
-                          "time": time.time()}).encode()
-    temporary.write_bytes(payload)
-    os.replace(temporary, state_file(session, pid, start))
+    with open(directory / f".{session}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield directory
+
+
+def record(session, pid, start, state, event, reason=None):
+    """Write one turn state; the bytes written."""
+    with state_lock(session) as directory:
+        temporary = directory / f".{session}.{os.getpid()}.{threading.get_ident()}"
+        payload = json.dumps({"state": state, "event": event, "reason": reason, "pid": pid, "start": start,
+                              "time": time.time()}).encode()
+        temporary.write_bytes(payload)
+        os.replace(temporary, state_file(session, pid, start))
     return payload
 
 
@@ -475,17 +487,19 @@ def sending(observed):
     marked = record(session, pid, start, "working", "send")
 
     def undo():
-        try:
-            if path.read_bytes() != marked:
+        # Under the hooks' lock: a hook that writes during the undo writes after it, and wins.
+        with state_lock(session):
+            try:
+                if path.read_bytes() != marked:
+                    return
+            except OSError:
                 return
-        except OSError:
-            return
-        if previous is None:
-            path.unlink(missing_ok=True)
-            return
-        temporary = path.with_name(f".{path.name}.{os.getpid()}")
-        temporary.write_bytes(previous)
-        os.replace(temporary, path)
+            if previous is None:
+                path.unlink(missing_ok=True)
+                return
+            temporary = path.with_name(f".{path.name}.{os.getpid()}")
+            temporary.write_bytes(previous)
+            os.replace(temporary, path)
 
     return undo
 
@@ -644,8 +658,9 @@ def tmux_lane(target):
         except (OSError, TypeError):
             folder = ""
         # A named lane whose agy holds no conversation (yet, or a new one) is not that lane: never idle.
+        # held: what agy itself holds (its presence lock), never the mark standing in for it.
         found.append({**observed, "session": observed.get("session") or marked or None,
-                      "unnamed": bool(marked) and not observed.get("session"),
+                      "held": observed.get("session"), "unnamed": bool(marked) and not observed.get("session"),
                       "window": window, "pane": pane, "in_mode": mode == "1", "cwd": folder})
     if len({lane["window"] for lane in found}) > 1:
         raise Refusal(f"{target} names {len(found)} agy lanes ({', '.join(lane['window'] for lane in found)}); "
@@ -667,7 +682,7 @@ def screen(pane):
                    + ["", "", ""])[:3]
     rules = [index for index, line in enumerate(lines) if RULE.fullmatch(line.strip())]
     box = cursor = None
-    end = False
+    end = at_end = False
     rows = 0
     if len(rules) >= 2 and rules[-1] - rules[-2] > 1 and lines[rules[-2] + 1].lstrip().startswith(">"):
         first, last = rules[-2] + 1, rules[-1] - 1
@@ -678,8 +693,17 @@ def screen(pane):
             cursor = (int(x) - prompt, int(y) - first)
             # Right after the box's last character; tmux counts cells, so only where each character is one.
             end = int(y) == last and lines[last].strip() != "" and lines[last].isascii() and int(x) == len(lines[last])
+            # The same by the cells each character takes: where a typed text ends, whatever it holds.
+            at_end = int(y) == last and lines[last].strip() != "" and int(x) == cells(lines[last])
     after = [line.strip() for line in lines[rules[-1] + 1:]] if rules else []
-    return {"box": box, "cursor": cursor, "end": end, "after": after, "rows": rows}
+    return {"box": box, "cursor": cursor, "end": end, "at_end": at_end, "after": after, "rows": rows}
+
+
+def cells(text):
+    """The terminal cells text takes: two for a wide character, none for a combining mark or a
+    variation selector, else one."""
+    return sum(0 if unicodedata.combining(char) or "\ufe00" <= char <= "\ufe0f" or char == "\u200d"
+               else 2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in text)
 
 
 def tmux_state(lane):
@@ -730,13 +754,14 @@ def idle_lane(target, what):
 
 
 def same_lane(lane):
-    """The lane read again, nearest the Enter: the same agy process and conversation, else None."""
+    """The lane read again, nearest the Enter: the same agy process, holding the same conversation
+    itself (a lost presence lock is not made up by the window's mark), else None."""
     try:
         again = tmux_lane(lane["window"])
     except Refusal:  # another conversation or a second pane
         return None
-    if (again and lane.get("pid") is not None and not again["in_mode"]
-            and all(again.get(key) == lane.get(key) for key in ("pid", "start", "session", "pane"))):
+    if (again and lane.get("pid") is not None and not again["in_mode"] and not again.get("unnamed")
+            and all(again.get(key) == lane.get(key) for key in ("pid", "start", "session", "held", "pane"))):
         return again
     return None
 
@@ -774,8 +799,21 @@ def type_slash(lane, command, what, turn=False):
         raise
 
 
-def flat(text):
-    return "".join(text.split())
+def shown_as_typed(box, text):
+    """Whether agy's box shows text as typed: every character, spaces inside included, on its rows,
+    and between two rows a line break of the text or a point where agy wrapped it, which takes the
+    whitespace there (none, where it wrapped inside a word). A row's indent and trailing spaces are
+    agy's layout."""
+    if box is None:
+        return False
+    rest = text.strip()
+    for number, row in enumerate(line.strip() for line in box.split("\n")):
+        if number:
+            rest = rest.lstrip()
+        if not rest.startswith(row):
+            return False
+        rest = rest[len(row):]
+    return not rest.strip()
 
 
 def paste(pane, text):
@@ -787,11 +825,14 @@ def paste(pane, text):
 
 def type_text(lane, text, what):
     """Paste text into an idle agy's empty input box and press Enter after a second look: the same
-    agy and conversation, out of copy mode, whose box holds that text (line wrapping aside) with
-    the cursor on its last line. Otherwise Enter is not sent and the text stays as a draft, said so;
-    the working mark goes back only where no hook wrote since."""
+    agy holding the same conversation, out of copy mode, whose box shows that text and nothing else
+    (shown_as_typed: only agy's line wrapping aside) with the cursor right after it. Otherwise Enter is not sent and the text stays as a draft, said so;
+    the working mark goes back only where no hook wrote since. Trailing whitespace, such as a prompt
+    file's last line break, is not typed: agy's cursor would stand after it, where no read-back can
+    tell it from the end of the text."""
     if not text.strip():
         raise Refusal(f"{what}: the message is empty; nothing was typed")
+    text = text.rstrip()
     undo = sending(lane)
     try:
         paste(lane["pane"], text)
@@ -799,9 +840,9 @@ def type_text(lane, text, what):
         try:
             seen = screen(lane["pane"])
         except subprocess.CalledProcessError:
-            seen = {"box": None, "cursor": None, "end": False, "after": [], "rows": 0}
-        if (not same_lane(lane) or flat(seen["box"] or "") != flat(text)
-                or not seen["cursor"] or seen["cursor"][1] != seen["rows"] - 1):
+            seen = {"box": None, "cursor": None, "end": False, "at_end": False, "after": [], "rows": 0}
+        # The whole box as typed, and agy's cursor right after it: nothing else in the box, no dialog.
+        if not same_lane(lane) or not shown_as_typed(seen["box"], text) or not seen["at_end"]:
             raise Refusal(f"{what}: {lane['window']} does not show the pasted text as typed, or changed meanwhile; "
                           "Enter was not sent, and what was pasted may stay in agy's input box")
         keys(lane["pane"], "Enter")
@@ -811,11 +852,16 @@ def type_text(lane, text, what):
     return {"session": lane.get("session"), "window": lane["window"], "submitted": True}
 
 
-def tmux_send(target, text):
-    """A message into an idle agy lane; a slash command goes through --compact or --close."""
+def no_slash(text):
+    """A message or a first prompt is never a slash command: agy runs one without a turn."""
     if text.lstrip().startswith("/"):
         raise Refusal("agy runs a slash command without a turn; use --compact or --close, or type it "
                       "in the terminal. No message sent")
+
+
+def tmux_send(target, text):
+    """A message into an idle agy lane; a slash command goes through --compact or --close."""
+    no_slash(text)
     return type_text(idle_lane(target, "not sent"), text, "not sent")
 
 
@@ -825,15 +871,25 @@ def tmux_compact(target):
     return {"session": lane.get("session"), "window": lane["window"], "compacting": True}
 
 
-def tmux_brief(window, text, seconds):
+def tmux_brief(window, text, seconds, expect):
     """The first prompt of a lane started with Remote Control, which agy takes as its first input
-    and holds a conversation for (REMOTE_FLAG): typed once, once that agy waits in its empty box."""
+    and holds a conversation for (REMOTE_FLAG): typed once, once that agy waits in its empty box.
+
+    expect: (pid, start, conversation) of the agy the start saw name its conversation. The prompt
+    goes only to that process holding that conversation itself, checked at every look while it
+    waits for the empty box, and again nearest the Enter (type_text, same_lane); seconds is the
+    longest wait for the empty box."""
+    no_slash(text)
+    pid, start, session = expect
     deadline = time.monotonic() + seconds
     while True:
         lane = tmux_lane(window)
         if lane is None:
             raise Refusal(f"the agy in {window} ended before it took its first prompt")
-        state = tmux_state(lane) if lane.get("session") else "starting"
+        if (lane.get("pid"), lane.get("start"), lane.get("held")) != (pid, start, session):
+            raise Refusal(f"{window} no longer shows agy process {pid} holding conversation {session}; "
+                          "its first prompt was not typed")
+        state = tmux_state(lane)
         if state == "idle":
             break
         if state not in ("starting", "working") or time.monotonic() >= deadline:
@@ -903,9 +959,12 @@ def main(argv_=None):
                   else tmux_compact(rest[1]))
         print(json.dumps(result))
         return 0
-    if command == "tmux" and rest[:1] == ["brief"] and len(rest) == 3:
-        print(json.dumps(tmux_brief(rest[1], sys.stdin.buffer.read().decode("utf-8"), float(rest[2]))))
-        return 0
+    if command == "tmux" and rest[:1] == ["brief"] and len(rest) == 5 and rest[3] == "--expect":
+        pid, start, session = (rest[4].split(":") + ["", ""])[:3]
+        if pid.isdigit() and start.isdigit() and UUID.fullmatch(session) and rest[2].replace(".", "", 1).isdigit():
+            expect = (int(pid), int(start), session)
+            print(json.dumps(tmux_brief(rest[1], sys.stdin.buffer.read().decode("utf-8"), float(rest[2]), expect)))
+            return 0
     if command == "tmux" and rest[:1] == ["has"] and len(rest) == 2:
         return 0 if tmux_lane(rest[1]) else 1
     if command == "remote-control" and not rest:  # for the tmux start's note: whether the option is on
@@ -915,7 +974,7 @@ def main(argv_=None):
         return os.execvpe(words[0], words, clean_env(os.getcwd(), keep_tmux=True))
     print("usage: agy_lane.py hook | trust DIR | sessions PID... | state PID:ID... | wait PID SECONDS"
           " | tmux has|read|state|close|compact TARGET | tmux send TARGET (text on stdin) | tmux wait TARGET [SECONDS]"
-          " | tmux brief WINDOW SECONDS (text on stdin) | remote-control | exec -- agy ARGS...",
+          " | tmux brief WINDOW SECONDS --expect PID:START:ID (text on stdin) | remote-control | exec -- agy ARGS...",
           file=sys.stderr)
     return 2
 

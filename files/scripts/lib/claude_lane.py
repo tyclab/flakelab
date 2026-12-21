@@ -91,23 +91,40 @@ IDENTITY_KEYS = PROVIDER_KEYS | {
 }
 
 
-def tycswap_root():
-    return Path(os.environ.get("FLAKELAB_TYCSWAP_ROOT")
-                or Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "tycswap")
+def tycswap_root(base=None):
+    """tycswap's store on Linux as tycswap resolves it (internal/paths GetBackupRoot): an absolute
+    XDG_DATA_HOME, a leading ~ expanded, else ~/.local/share. FLAKELAB_TYCSWAP_ROOT is the seam."""
+    if os.environ.get("FLAKELAB_TYCSWAP_ROOT"):
+        return Path(os.environ["FLAKELAB_TYCSWAP_ROOT"])
+    base = Path(base or os.environ.get("HOME") or Path.home())
+    xdg = os.environ.get("XDG_DATA_HOME") or ""
+    if xdg == "~" or xdg.startswith("~/"):
+        xdg = str(base / xdg[2:])
+    return Path(xdg if os.path.isabs(xdg) else base / ".local/share") / "tycswap"
+
+
+# tycswap's per-session link (reporting.IsSessionLink: <root>/links/<pid>-<start>-<32 hex>) and a
+# Mythos login folder (<root>/mythos/accounts/<64 hex>).
+SESSION_LINK = re.compile(r"[0-9]+-[0-9]+-[0-9a-fA-F]{32}")
+MYTHOS_DIGEST = re.compile(r"[0-9a-fA-F]{64}")
 
 
 def inherited(key, value):
-    """A setting tycswap start gave the calling session, not one its caller chose: its
-    per-session link or Fable store (both under tycswap's root) in
-    CLAUDE_SECURESTORAGE_CONFIG_DIR, or that variable set empty for a nested start. Passed on,
-    it would pin the child to the parent's login link; dropped, tycswap places the child."""
-    if key != "CLAUDE_SECURESTORAGE_CONFIG_DIR":
+    """A setting tycswap start gave the calling session, not one its caller chose: exactly what
+    tycswap start itself does not count as an override (internal/cli startOverride) in
+    CLAUDE_SECURESTORAGE_CONFIG_DIR, i.e. the Fable store, a Mythos login folder or a per-session
+    link. Passed on, it would pin the child to the parent's login; dropped, tycswap places the
+    child. An empty value names ~/.claude, and any other folder is the caller's own choice."""
+    if key != "CLAUDE_SECURESTORAGE_CONFIG_DIR" or not value:
         return False
-    if not value:
+    root = tycswap_root()
+    clean = Path(os.path.normpath(value))
+    if clean == root / "fable/store":
         return True
-    root = os.path.abspath(tycswap_root())
-    path = os.path.abspath(value)
-    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+    if clean.parent == root / "mythos/accounts" and MYTHOS_DIGEST.fullmatch(clean.name):
+        return True
+    # A link counts only as written, like tycswap's filepath.Clean(path) == path.
+    return value == str(clean) and clean.parent == root / "links" and bool(SESSION_LINK.fullmatch(clean.name))
 
 
 def chosen(environ):

@@ -4,11 +4,14 @@
 # session to go on, when the live account of the session's own store has room for the limit
 # that session hit. A store must match the reported login. An unknown store waits for native recovery.
 # Once per Claude process (session id, pid and process start), store, account and window; never
-# into a pane that works, shows a dialog, is in copy mode or holds typed text, and never into a
-# session flakelab sessions restored until it had explicit input since (@flakelab_restore_input).
-# On tmux the message goes through Claude's own inbox where the process has one, else it is typed
-# and Enter follows only while the pane shows the line and the same process, conversation, store
-# and room are still there; Herdr uses native peer messages.
+# into a pane that works, shows a dialog, is in copy mode or holds typed text, never into a Claude
+# whose registry row is not idle, and never into a session flakelab sessions restored until it had
+# explicit input since (the hold file <state>/holds/<session id>, written before the restored
+# process started; an input that cannot be read keeps the hold). On tmux every check runs under
+# the lane's lock and is repeated nearest the delivery: the same process, conversation and last
+# input, the same store, and its account still with room. The message goes through Claude's own
+# inbox where the process has one, else it is typed and Enter follows only while the pane shows
+# the line; Herdr uses native peer messages.
 emulate -L zsh
 setopt pipefail extended_glob
 
@@ -108,21 +111,48 @@ claude_capture() {
 }
 
 # The live registry row of a native Claude (lib/claude_inbox.py row): its conversation, process
-# start, whether it has an inbox, its transcript's last explicit input and its status.
+# start, whether it has an inbox, its transcript's last explicit input (none, or unknown without
+# one transcript to read) and its status.
 claude_row() {
   local row
   row="$(FLAKELAB_PROC_ROOT="$PROC" python3 "${SCRIPT_DIR}/lib/claude_inbox.py" row "$1" 2>/dev/null)" || return 1
-  jq -er '[.session, .procStart, (if .inbox then "inbox" else "keys" end), (.input // "none"), (.status // "unknown")] | join(" ")' <<<"$row" 2>/dev/null
+  jq -er '[.session, .procStart, (if .inbox then "inbox" else "keys" end), (.input // "unknown"), (.status // "unknown")] | join(" ")' <<<"$row" 2>/dev/null
 }
 
 # One wake or control of a lane at a time (claude-sessions' lane_lock takes the same files): a
-# send, compact or close of that session running now makes this one wait for the next run.
+# send, compact or close of that session running now makes this one wait for the next run. The
+# lock is let go after each pane (lane_unlock).
+LOCK_FD=""
 lane_lock() {
   local dir="${XDG_RUNTIME_DIR:-/run/user/${UID}}"
   [[ -d "$dir" ]] || dir="${XDG_STATE_HOME:-${HOME}/.local/state}"
   local file="${dir}/flakelab-sessions/${1//[^A-Za-z0-9_.:-]/_}.lock"
   # zsystem flock opens the file without creating it.
-  mkdir -p -m 700 "${file:h}" && : >>"$file" && zmodload zsh/system && zsystem flock -t 0 "$file" 2>/dev/null
+  mkdir -p -m 700 "${file:h}" && : >>"$file" && zmodload zsh/system && zsystem flock -t 0 -f LOCK_FD "$file" 2>/dev/null
+}
+lane_unlock() {
+  [[ -z "$LOCK_FD" ]] || zsystem flock -u "$LOCK_FD" 2>/dev/null
+  LOCK_FD=""
+}
+
+# A restored session's hold: whether it is held now (0), after lifting a hold its last input has
+# passed (1, the file removed). Held while its input is unknown or no newer than at the restore.
+held() {
+  local file="${STATE}/holds/$1" input="$2" hold
+  [[ -e "$file" ]] || return 1
+  hold="$(<"$file")" || return 0
+  [[ "$input" == [0-9a-f](#c8)-[0-9a-f](#c4)-[0-9a-f](#c4)-[0-9a-f](#c4)-[0-9a-f](#c12) && "$input" != "$hold" ]] || return 0
+  rm -f -- "$file"
+  return 1
+}
+
+# Room as tycswap reports it now: every check nearest a delivery reads it again.
+reload_room() {
+  ROOM=()
+  st="$(tycswap status --json 2>/dev/null)" || return 0
+  load default .active
+  [[ -n "$fdir" && "$(jq -r '.fable.state // empty' <<<"$st" 2>/dev/null)" == on ]] && load fable .fable
+  return 0
 }
 
 # The room key of a pane's store and limit now, or nothing without room.
@@ -168,45 +198,52 @@ panes | while read -r pane mode cmd top; do
   # conversation in a new process, is another wake.
   ident="$(claude_row "$cpid")" || continue
   read -r sid start transport input native_state <<<"$ident"
+  # Every decision below is taken under the lane's lock, on what is read under it.
+  lane_unlock
+  lane_lock "claude:${sid}" || continue
+  [[ "$(claude_row "$cpid")" == "$ident" ]] || continue
+  # A parked Claude is idle by its own registry: a turn, a dialog or a shell command is not parked.
+  if [[ "$native_state" != idle ]]; then
+    print -r -- "not woken ${pane}: native Claude is ${native_state}"
+    continue
+  fi
   statefile="${STATE}/${sid}-${cpid}-${start}"
   [[ -r "$statefile" && "$(<"$statefile")" == "$key" ]] && continue
-  restored="$(tmux show-options -w -v -t "$pane" @flakelab_restore_input 2>/dev/null)"
-  if [[ -n "$restored" ]]; then
-    if [[ "$restored" == "$input" ]]; then
-      print -r -- "held ${pane}: session ${sid} was restored and has had no input since; not woken"
-      continue
-    fi
-    tmux set-option -w -u -t "$pane" @flakelab_restore_input 2>/dev/null
+  if held "$sid" "$input"; then
+    print -r -- "held ${pane}: session ${sid} was restored and has had no input since; not woken"
+    continue
   fi
-  lane_lock "claude:${sid}" || continue
-  if [[ "$transport" == inbox ]]; then
-    if ! refused="$(print -rn -- "$msg" | python3 "${SCRIPT_DIR}/lib/claude_inbox.py" send --idle-only --expect "${cpid}:${start}" "$sid" next 2>&1 >/dev/null)"; then
-      # A message whose outcome is not known may have arrived: never sent again in this window.
-      [[ "$refused" == *"outcome unknown"* ]] && print -r -- "$key" >"$statefile"
-      print -r -- "not woken ${pane}: ${refused#Error: }"
-      continue
-    fi
-  else
+  if [[ "$transport" == keys ]]; then
     tmux send-keys -t "$pane" -l "$msg" || continue
     sleep "${FLAKELAB_WAKE_SETTLE:-0.5}"
     if ! look "$pane" || [[ "$(box)" != "$(bare "$msg")" ]]; then
       print -r -- "not submitted in ${pane}: its input box does not show the line"
       continue
     fi
-    # Nearest the Enter: the same process and conversation with no newer input, the same store,
-    # and its account still with room for that limit.
-    ROOM=()
-    if st="$(tycswap status --json 2>/dev/null)"; then
-      load default .active
-      [[ -n "$fdir" && "$(jq -r '.fable.state // empty' <<<"$st" 2>/dev/null)" == on ]] && load fable .fable
-    fi
-    if [[ "$(claude_row "$cpid")" != "$ident" || "$(pane_store "$top")" != "$found" || "$(room_key "$store" "$hit")" != "$key" ]]; then
+  fi
+  # Nearest the delivery: the same process and conversation with no newer input (still idle), the
+  # same store, and its account still with room for that limit.
+  reload_room
+  if [[ "$(claude_row "$cpid")" != "$ident" || "$(pane_store "$top")" != "$found" || "$(room_key "$store" "$hit")" != "$key" ]]; then
+    if [[ "$transport" == inbox ]]; then
+      print -r -- "not woken ${pane}: its session, store or room changed"
+    else
       print -r -- "not submitted in ${pane}: its session, store or room changed while the line was typed"
+    fi
+    continue
+  fi
+  if [[ "$transport" == inbox ]]; then
+    if ! refused="$(print -rn -- "$msg" | FLAKELAB_PROC_ROOT="$PROC" python3 "${SCRIPT_DIR}/lib/claude_inbox.py" send --idle-only --expect "${cpid}:${start}" "$sid" next 2>&1 >/dev/null)"; then
+      # A message whose outcome is not known may have arrived: never sent again in this window.
+      [[ "$refused" == *"outcome unknown"* ]] && print -r -- "$key" >"$statefile"
+      print -r -- "not woken ${pane}: ${refused#Error: }"
       continue
     fi
+  else
     tmux send-keys -t "$pane" Enter || continue
   fi
   print -r -- "$key" >"$statefile"
   print -r -- "woke ${pane} (account ${acct}, ${key})"
 done
+lane_unlock
 exit 0

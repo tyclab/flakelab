@@ -43,15 +43,49 @@ def session_id(session):
     raise Refusal("An exact native Claude UUID is required")
 
 
-def registry_dirs(base=None):
-    """Every registry a Claude of this user writes to: the default one, the caller's chosen
-    profile, and tycswap's profile and group stores (as claude-sessions lists them)."""
+def claude_executable(executable, base=None):
+    """Whether a /proc exe link names this user's installed or versioned Claude."""
     base = base or home()
-    root = Path(os.environ.get("FLAKELAB_TYCSWAP_ROOT")
-                or Path(os.environ.get("XDG_DATA_HOME") or base / ".local/share") / "tycswap")
+    executable = Path(str(executable).removesuffix(" (deleted)"))
+    return (executable == (base / ".local/bin/claude").resolve()
+            or executable.parent == base / ".local/share/claude/versions")
+
+
+def process_profiles(base=None, proc=None):
+    """The CLAUDE_CONFIG_DIR of every running Claude of this user: a custom profile that the
+    table finds by its process is reachable by its registry too."""
+    base, proc = base or home(), proc or proc_root()
+    found = []
+    try:
+        pids = [entry for entry in os.listdir(proc) if entry.isdigit()]
+    except OSError:
+        return found
+    for pid in pids:
+        process = proc / pid
+        try:
+            if process.stat().st_uid != os.getuid() or not claude_executable(os.readlink(process / "exe"), base):
+                continue
+            environ = (process / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        for item in environ:
+            if item.startswith(b"CLAUDE_CONFIG_DIR=") and len(item) > len(b"CLAUDE_CONFIG_DIR="):
+                found.append(Path(os.fsdecode(item.split(b"=", 1)[1])))
+    return found
+
+
+def registry_dirs(base=None, proc=None):
+    """Every registry a Claude of this user writes to: the default one, the caller's chosen
+    profile, every running Claude's profile, and tycswap's profile and group stores (as
+    claude-sessions lists them)."""
+    from claude_lane import tycswap_root
+
+    base = base or home()
+    root = tycswap_root(base)
     dirs = [base / ".claude/sessions"]
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         dirs.append(Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions")
+    dirs += [profile / "sessions" for profile in process_profiles(base, proc)]
     dirs += sorted(root.glob("sessions/*/sessions")) + [root / f"groups/{group}/profile/sessions" for group in ("fable", "opus")]
     unique = []
     for path in dirs:
@@ -122,31 +156,39 @@ def message(session, text, priority="next", *, idle_only=False, expected_native=
     if not native.get("messagingSocketPath"):
         raise Refusal("This native Claude publishes no inbox socket; no message sent")
     endpoint = Path(native["messagingSocketPath"])
+    # Until the first byte is written nothing can have reached Claude: a missing socket or a
+    # refused connection is a refusal. From the write on, a failure leaves the outcome unknown.
     try:
         info = endpoint.lstat()
-        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
-            raise Refusal("Claude inbox is not a directly owned Unix socket")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(5)
+    except OSError as error:
+        raise Refusal(f"Claude inbox socket is unavailable: {error}; no message sent") from None
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise Refusal("Claude inbox is not a directly owned Unix socket; no message sent")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(5)
+        try:
             connection.connect(str(endpoint))
             peer_pid, peer_uid, _ = struct.unpack("3i", connection.getsockopt(
                 socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
-            if (peer_pid, peer_uid) != (native["pid"], os.getuid()):
-                raise Refusal("Claude inbox peer identity changed; no message sent")
-            current = lookup(session)
-            if (current["pid"], current["procStart"]) != (native["pid"], native["procStart"]):
-                raise Refusal("Native Claude changed before delivery; no message sent")
-            messagable(current, idle_only)
-            frame = {"type": "user", "session_id": sid, "message": {"content": text},
-                     "from": "flakelab sessions", "priority": priority}
+        except OSError as error:
+            raise Refusal(f"Claude inbox did not take the connection: {error}; no message sent") from None
+        if (peer_pid, peer_uid) != (native["pid"], os.getuid()):
+            raise Refusal("Claude inbox peer identity changed; no message sent")
+        current = lookup(session)
+        if (current["pid"], current["procStart"]) != (native["pid"], native["procStart"]):
+            raise Refusal("Native Claude changed before delivery; no message sent")
+        messagable(current, idle_only)
+        frame = {"type": "user", "session_id": sid, "message": {"content": text},
+                 "from": "flakelab sessions", "priority": priority}
+        try:
             connection.sendall(json.dumps(frame).encode() + b"\n")
             connection.shutdown(socket.SHUT_WR)
             # The official inbox has no same-connection generic delivery receipt.
             # Do not turn EOF, or an optional response, into an invented receipt.
             while connection.recv(4096):
                 pass
-    except OSError as error:
-        raise Refusal(f"Claude inbox transport failed: {error}; outcome unknown, not retried") from None
+        except OSError as error:
+            raise Refusal(f"Claude inbox transport failed: {error}; outcome unknown, not retried") from None
     return {"session": sid, "submitted": True, "delivery_acknowledged": False, "priority": priority}
 
 
@@ -219,16 +261,23 @@ def row_of(pid, base=None, proc=None):
                 sid = session_id(row.get("sessionId"))
             except Refusal:
                 return None
-            logs = {log.resolve() for log in Path(directory).parent.glob(f"projects/*/{sid}.jsonl")}
-            marker = last_input(logs.pop()) if len(logs) == 1 else None
             return {"session": sid, "pid": pid, "procStart": str(row.get("procStart")), "status": row.get("status"),
-                    "inbox": bool(row.get("messagingSocketPath")), "input": marker}
+                    "inbox": bool(row.get("messagingSocketPath")), "input": input_of(Path(directory).parent, sid)}
     return None
+
+
+def input_of(config, sid):
+    """The last explicit input of conversation sid in a Claude config folder: its uuid, "none"
+    when its one transcript has none, None when there is no one transcript to read (unknown)."""
+    logs = {log.resolve() for log in Path(config).glob(f"projects/*/{sid}.jsonl")}
+    if len(logs) != 1:
+        return None
+    return last_input(logs.pop()) or "none"
 
 
 USAGE = """usage: claude_inbox.py send [--idle-only] [--expect PID:START] <session-id> next|now   (message on stdin)
        claude_inbox.py row <pid>             the live registry row of that native Claude, as JSON
-       claude_inbox.py input <transcript>    the uuid of its last explicit input, or nothing"""
+       claude_inbox.py input <config> <id>   the uuid of its last explicit input, none, or unknown"""
 
 
 def main(argv=None):
@@ -241,8 +290,8 @@ def main(argv=None):
                 return 1
             print(json.dumps(row))
             return 0
-        if command == "input" and len(rest) == 1:
-            print(last_input(rest[0]) or "")
+        if command == "input" and len(rest) == 2:
+            print(input_of(rest[0], session_id(rest[1])) or "unknown")
             return 0
         idle_only, expected = False, None
         while rest[:1] in (["--idle-only"], ["--expect"]):

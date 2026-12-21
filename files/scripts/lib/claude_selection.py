@@ -4,6 +4,10 @@
 Claude 2.1.332 h9r/fys: statusLine runs at startup and on model/effort changes
 (300 ms debounce). Its effort.level is the session level, not a turn override.
 https://code.claude.com/docs/en/statusline#available-data
+
+    claude_selection.py                  capture: the statusline's JSON on stdin
+    claude_selection.py read ID...       one line per id with a selection: id, model, effort
+                                         (unit-separated), what `flakelab sessions` saves
 """
 
 from datetime import datetime, timezone
@@ -19,7 +23,8 @@ import uuid
 
 HOME = Path.home()
 PROC = Path("/proc")
-MACHINE = Path("/etc/machine-id")
+# FLAKELAB_MACHINE_ID_FILE is the seam claude-sessions has too.
+MACHINE = Path(os.environ.get("FLAKELAB_MACHINE_ID_FILE") or "/etc/machine-id")
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 
 
@@ -141,9 +146,20 @@ def read(session, native=None):
         return {}
 
 
-if __name__ == "__main__":
+def main(argv):
+    if argv[:1] == ["read"]:
+        for session in argv[1:]:
+            selection = read(session)
+            if selection and all("\x1f" not in str(selection[key] or "") for key in ("model", "effort")):
+                print("\x1f".join([session, selection["model"], selection["effort"] or ""]))
+        return 0
     # A failed capture cannot replace or contaminate the operator's statusline.
     try:
         capture(json.load(sys.stdin))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
         pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

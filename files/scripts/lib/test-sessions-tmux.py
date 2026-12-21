@@ -69,12 +69,16 @@ start = (Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split())[19]
 if TOOL == "claude":
     session = ARGS[ARGS.index("--session-id") + 1] if "--session-id" in ARGS else ARGS[ARGS.index("--resume") + 1]
 elif TOOL == "codex":
-    session = ARGS[1] if ARGS[:1] == ["resume"] else "plain"
+    # A client of the shared server: the conversation it resumes, else one it starts.
+    session = ARGS[ARGS.index("resume") + 1] if "resume" in ARGS else str(uuid.uuid4())
 else:
     session = ARGS[ARGS.index("--conversation") + 1] if "--conversation" in ARGS else None
     if session is None and ("-i" in ARGS or "--remote-control" in ARGS):
         session = str(uuid.uuid4())
-log(f"started-{TOOL}.jsonl", {"session": session, "pid": os.getpid(), "argv": ARGS, "env": dict(os.environ)})
+# The automatic wake's hold of this conversation as the process starts (claude-sessions --open writes it).
+held = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "flakelab/wake-parked/holds" / str(session)
+log(f"started-{TOOL}.jsonl", {"session": session, "pid": os.getpid(), "argv": ARGS, "env": dict(os.environ),
+                              "hold": held.read_text().strip() if held.exists() else None})
 
 presence = None
 def hold(conversation):
@@ -106,7 +110,15 @@ if TOOL == "claude":
         while True:
             conn, _ = server.accept()
             if (HOME / "inbox-reset").exists():
-                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+                # Breaks off after the whole request arrived, unread: the client's answer fails
+                # with the request delivered, an outcome it cannot know.
+                frame = b""
+                while not frame.endswith(b"\n"):
+                    frame = conn.recv(65536, socket.MSG_PEEK)
+                    if not frame:
+                        break
+                    if not frame.endswith(b"\n"):
+                        time.sleep(0.01)
                 conn.close()
                 continue
             data = b""
@@ -147,6 +159,9 @@ def draw():
         box, height, col = wrapped("\u203a ")
         lines = ["codex " + str(session), *box]
         row = 1 + height
+    if TOOL == "codex" and 'tui.terminal_title=["thread-id"]' in ARGS:
+        # The terminal title Codex sets to the conversation it shows.
+        sys.stdout.write(f"\x1b]2;{session}\x07")
     sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(lines) + f"\x1b[{row};{col}H")
     sys.stdout.flush()
 
@@ -174,6 +189,8 @@ while True:
                 registry.unlink(missing_ok=True)
                 sys.exit(0)
             log(f"input-{TOOL}-{session}.jsonl", line)
+            if TOOL == "codex" and line.startswith("/resume "):
+                session = line.split()[1]  # the client switches; its title follows
             if TOOL == "agy":
                 if session is None:
                     session = str(uuid.uuid4())
@@ -238,18 +255,23 @@ class SessionsOnTmux(unittest.TestCase):
     def tearDownClass(cls):
         subprocess.run([str(cls.bin / "tmux"), "kill-server"], capture_output=True)
         for row in (cls.home / ".claude/sessions").glob("*.json"):
-            cls.stop(json.loads(row.read_text()).get("pid"))
+            record = json.loads(row.read_text())
+            cls.stop(record.get("pid"), record.get("procStart"))
         cls.codex.stop()
         cls.tmp.cleanup()
 
     @staticmethod
-    def stop(pid):
-        """Only a fake this case started: its registry row names it."""
-        if isinstance(pid, int):
-            try:
+    def stop(pid, start):
+        """Only a fake this case started: its registry row names it, by pid and process start, so a
+        pid used again by another process is left alone."""
+        if not isinstance(pid, int):
+            return
+        try:
+            now = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+            if now == str(start):
                 os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
+        except (OSError, IndexError):
+            pass
 
     # -- helpers ------------------------------------------------------------------------
 
@@ -313,7 +335,8 @@ class SessionsOnTmux(unittest.TestCase):
     def start_child(self, child, parent=None, extra=()):
         polluted = {"TMUX": "/elsewhere/sock,1,0", "TMUX_PANE": "%99", "TYCSWAP_START_RETURN": "parent-return",
                     "TYCSWAP_START_HOLD": "1", "TYCSWAP_START_FAMILY": "parent",
-                    "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(self.base / "tycswap/links/parent-link")}
+                    # tycswap's link of the calling process (<pid>-<start>-<32 hex>): its login, never the child's.
+                    "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(self.base / "tycswap/links" / f"4242-777-{'a' * 32}")}
         before = {row["pid"] for row in self.started(child)}
         result = self.sessions("--start", child, str(self.work), "--prompt", f"brief for {child} ✓", "--detach",
                                *extra, env=polluted if parent else None, parent=parent)
@@ -388,7 +411,7 @@ class SessionsOnTmux(unittest.TestCase):
         self.until(lambda: self.lines(f"input-claude-{sid}.jsonl") == ["/compact"], what="/compact typed")
         result = self.sessions("--close", "--force", sid)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("not closed", result.stderr)
+        self.assertIn(f"not closed: --force and --archive are not for Claude; use --close {sid} for", result.stderr)
         siblings = [w for w in self.windows() if w["mark"] != f"claude:{sid}"]
         result = self.sessions("--close", sid)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -450,11 +473,25 @@ class SessionsOnTmux(unittest.TestCase):
         sid = json.loads(result.stdout)["session"]
         self.assertIn(f"claude:{sid}", [w["mark"] for w in self.windows()])
         self.idle(sid, "plain Claude idle")
-        result = self.sessions("--start", "codex", str(self.work), "--detach", "--", "--no-alt-screen")
+        named = "66666666-6666-4666-8666-00000000000b"
+        result = self.sessions("--start", "claude", str(self.work), "--detach", "--", "--model", "opus", "--resume", named)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"claude:{named}", [w["mark"] for w in self.windows()], "the conversation the words name is its mark")
+        launched = self.until(lambda: [row for row in self.started("claude") if row["session"] == named], what="the named Claude")
+        self.assertEqual(launched[0]["argv"][:4], ["--resume", named, "--model", "opus"])
+        self.idle(named, "the named Claude idle")
+        self.assertEqual(self.sessions("--close", named).returncode, 0)
+        before = {row["pid"] for row in self.started("codex")}
+        result = self.sessions("--start", "codex", str(self.work), "--detach", "--timeout", "1", "--", "--no-alt-screen")
         self.assertEqual(result.returncode, 0, result.stderr)
         wid = re.search(r"\((@\d+)\)", result.stderr).group(1)
+        launched = self.until(lambda: [row for row in self.started("codex") if row["pid"] not in before],
+                              what="the plain Codex client")[0]
+        self.assertEqual(launched["argv"][-1], "--no-alt-screen")
+        self.assertIn("--remote", launched["argv"], "a client of the shared server")
+        # Its title names a conversation the shared server does not have loaded: no id yet.
         self.assertEqual(next(w["mark"] for w in self.windows() if w["id"] == wid), "codex:")
-        self.until(lambda: "codex plain" in self.sessions("--read", wid).stdout, what="the plain Codex screen")
+        self.until(lambda: f"codex {launched['session']}" in self.sessions("--read", wid).stdout, what="the plain Codex screen")
         self.assertEqual(json.loads(self.sessions("--state", wid).stdout)["state"], "starting")
         result = self.sessions("--send", wid, "--prompt", "hi")
         self.assertEqual(result.returncode, 1)
@@ -462,7 +499,19 @@ class SessionsOnTmux(unittest.TestCase):
         result = self.sessions("--close", wid)
         self.assertEqual(result.returncode, 1)
         self.assertIn("without a conversation flakelab knows", result.stderr)
-        self.tmux("kill-window", "-t", wid)
+        # Once the server has it loaded, the window's title names it: send, compact and close then work.
+        csid = launched["session"]
+        self.codex.add_thread(csid, cwd=str(self.work))
+        self.assertEqual(json.loads(self.sessions("--state", wid).stdout)["state"], "idle")
+        self.assertEqual(next(w["mark"] for w in self.windows() if w["id"] == wid), csid)
+        result = self.sessions("--send", csid, "--prompt", "hi")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        thread = self.codex.threads[csid]
+        thread["state"] = "idle"
+        thread["turns"] = [[turn, "completed"] for turn, _ in thread["turns"]]
+        result = self.sessions("--close", csid)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(wid, [w["id"] for w in self.windows()])
         self.sessions("--close", sid)
 
     def test_6_ambiguous_and_foreign_targets_are_refused_untouched(self):
@@ -473,6 +522,10 @@ class SessionsOnTmux(unittest.TestCase):
         result = self.sessions("--send", sid, "--prompt", "to whom?")
         self.assertEqual(result.returncode, 2, (other, self.windows(), result.stdout, result.stderr))
         self.assertIn("2 windows", result.stderr)
+        # By its window id a control acts on that window: the other window runs no flakelab Claude.
+        result = self.sessions("--read", other)
+        self.assertNotIn("? for shortcuts", result.stdout, "not the lane's screen")
+        self.assertNotEqual(result.returncode, 0)
         self.tmux("set-option", "-w", "-u", "-t", other, "@flakelab_session")
         result = self.sessions("--send", other, "--prompt", "to a window flakelab did not start")
         self.assertEqual(result.returncode, 2)
@@ -504,13 +557,79 @@ class SessionsOnTmux(unittest.TestCase):
         self.assertTrue(view.startswith("=agents-"), view)
         self.assertIn(view[1:], self.tmux("list-sessions", "-F", "#{session_name}").split())
         wid = self.lane("claude", sid)
-        self.assertEqual(self.tmux("show-options", "-w", "-v", "-t", wid, "@flakelab_restore_input"), "none",
-                         "a restored session is held from automatic wake until it has input")
+        hold = self.base / "state/flakelab/wake-parked/holds" / sid
+        self.assertEqual(hold.read_text().strip(), "none", "a restored session is held from automatic wake until it has input")
+        restored = [row for row in self.started("claude") if row["session"] == sid and "--resume" in row["argv"]]
+        self.assertEqual(restored[-1]["hold"], "none", "held before its process started")
         # Without wt.exe the sessions stay and nothing else happens.
         result = self.sessions("--open", str(save), env={"WSL_DISTRO_NAME": "test"})
         self.assertEqual(result.returncode, 2)
         self.assertIn("wt.exe not on PATH", result.stderr)
         self.assertIn(wid, [w["id"] for w in self.windows()])
+        self.idle(sid, "idle")
+        self.sessions("--close", sid)
+
+    def test_9_a_codex_control_needs_the_window_that_shows_the_conversation(self):
+        loose = "44444444-4444-4444-8444-000000000009"
+        self.codex.add_thread(loose, cwd=str(self.work))
+        turns = [list(turn) for turn in self.codex.threads[loose]["turns"]]
+        result = self.sessions("--send", loose, "--prompt", "to no window")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"no window of agents shows Codex session {loose}", result.stderr)
+        # A split shell in a window that holds the conversation's mark.
+        shell = self.tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "=agents", "sleep 300")
+        self.tmux("split-window", "-d", "-t", shell, "sleep 300")
+        self.tmux("set-option", "-w", "-t", shell, "@flakelab_session", loose)
+        try:
+            for args in (("--send", loose, "--prompt", "hi"), ("--read", loose), ("--send", shell, "--prompt", "hi"),
+                         ("--close", "--force", shell)):
+                with self.subTest(args=args):
+                    result = self.sessions(*args)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(self.codex.threads[loose]["turns"], turns, "nothing reached the conversation")
+            self.assertIn(shell, [w["id"] for w in self.windows()])
+        finally:
+            self.tmux("kill-window", "-t", shell)
+
+    def test_9b_a_codex_window_is_the_conversation_its_client_shows(self):
+        sid, _ = self.start_child("codex")
+        wid = self.lane("codex", sid)
+        other = "55555555-5555-4555-8555-00000000000a"
+        self.codex.add_thread(other, cwd=str(self.work))
+        for thread in (self.codex.threads[sid], self.codex.threads[other]):
+            thread["state"] = "idle"
+            thread["turns"] = [[turn, "completed"] for turn, _ in thread["turns"]]
+        # The client switches to another conversation; Codex retitles its terminal.
+        self.tmux("send-keys", "-t", wid, "-l", f"/resume {other}")
+        self.tmux("send-keys", "-t", wid, "Enter")
+        self.until(lambda: self.tmux("display-message", "-p", "-t", wid, "#{pane_title}") == other, what="the new title")
+        result = self.sessions("--close", sid)
+        self.assertNotEqual(result.returncode, 0, "no window shows the first conversation now")
+        self.assertIn(wid, [w["id"] for w in self.windows()], "the window that shows the other one stays")
+        self.assertEqual(next(w["mark"] for w in self.windows() if w["id"] == wid), other)
+        result = self.sessions("--close", wid)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"codex resume {other}", result.stdout)
+        self.assertNotIn(wid, [w["id"] for w in self.windows()])
+
+    def test_9c_a_codex_window_gets_the_clean_agent_environment_whatever_the_server_holds(self):
+        sid, _ = self.start_child("claude")
+        stale = {"CODEX_THREAD_ID": "stale-thread", "CLAUDECODE": "1", "CODEX_HOME": str(self.base / "stale")}
+        for key, value in stale.items():
+            self.tmux("set-environment", "-g", key, value)
+        try:
+            csid, launched = self.start_child("codex")
+        finally:
+            for key in stale:
+                self.tmux("set-environment", "-g", "-u", key)
+        env = launched["env"]
+        self.assertNotIn("CODEX_THREAD_ID", env)
+        self.assertNotIn("CLAUDECODE", env)
+        self.assertEqual(env.get("CODEX_HOME"), str(self.codex_home), "the home its shared server is in")
+        thread = self.codex.threads[csid]
+        thread["state"] = "idle"
+        thread["turns"] = [[turn, "completed"] for turn, _ in thread["turns"]]
+        self.assertEqual(self.sessions("--close", csid).returncode, 0)
         self.idle(sid, "idle")
         self.sessions("--close", sid)
 
