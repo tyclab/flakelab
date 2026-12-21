@@ -58,8 +58,12 @@ class Caller(unittest.TestCase):
         self.proc.add(10, "2.1.340", 1, exe="/home/u/.local/share/claude/versions/2.1.340")
         self.proc.add(20, "zsh", 10)
         self.proc.add(30, "python3", 20)
-        found = sm.caller({"CLAUDE_CODE_SESSION_ID": LEAD, "HC_TERMINAL_ID": "t5"}, 30, self.procs(), self.home)
+        herdr = {"CLAUDE_CODE_SESSION_ID": LEAD, "HC_TERMINAL_ID": "t5", "FLAKELAB_SESSIONS_BACKEND": "herdr"}
+        found = sm.caller(herdr, 30, self.procs(), self.home)
         self.assertEqual(found, {"tool": "claude", "session": LEAD, "pid": 10, "start": 1000, "terminal": "t5"})
+        # A shell that outlived Herdr keeps its terminal's id: on the tmux host it names nothing.
+        found = sm.caller({**herdr, "FLAKELAB_SESSIONS_BACKEND": "tmux"}, 30, self.procs(), self.home)
+        self.assertIsNone(found["terminal"])
 
     def test_claude_without_the_variable_falls_back_to_its_registry(self):
         self.proc.add(10, "claude", 1, exe="/nix/store/x-claude/bin/claude")
@@ -249,6 +253,129 @@ class Build(unittest.TestCase):
         self.assertEqual(nodes[f"codex:{WORKER}"]["status"], "unknown")
         self.assertEqual(result["edges"], [])
 
+    def test_a_tmux_window_carries_its_starter_and_the_messages_it_got(self):
+        sent = {"tool": "claude", "session": LEAD, "pid": 903, "start": 90300}
+        panes = {800: {"session": "agents", "window": "agy-lamps", "mark": f"agy:{AGY}", "caller": sent,
+                       "messages": {f"claude:{LEAD}": {**sent, "count": 3, "steer": 0, "last": 1796700100}}}}
+        result = sm.build({}, [], sm.Procs(self.proc.root), self.home, panes, now=0)
+        nodes = {node["id"]: node for node in result["nodes"]}
+        self.assertEqual(nodes[f"agy:{AGY}"]["host"], {"kind": "tmux", "session": "agents", "window": "agy-lamps"})
+        self.assertIn({"from": f"claude:{LEAD}", "to": f"agy:{AGY}", "kind": "started"}, result["edges"])
+        self.assertIn({"from": f"claude:{LEAD}", "to": f"agy:{AGY}", "kind": "message", "count": 3, "steer": 0,
+                       "last": 1796700100}, result["edges"])
+        self.assertNotIn("messages", nodes[f"agy:{AGY}"], "the ledger is an edge, never node content")
+
+    def test_an_agent_that_is_the_pane_process_itself_keeps_its_window_starter_and_messages(self):
+        # A Claude window's pane execs the launcher, which execs Claude: the pane pid is Claude's own.
+        own = "6f1c0d2e-6666-4a2b-8c3d-000000000006"
+        self.proc.add(810, "2.1.340", 1, exe="/home/u/.local/share/claude/versions/2.1.340")
+        (self.home / ".claude/sessions/810.json").write_text(json.dumps({"pid": 810, "sessionId": own}))
+        sent = {"tool": "claude", "session": LEAD, "pid": 903, "start": 90300}
+        panes = {810: {"session": "agents", "window": "claude-own", "mark": f"claude:{own}", "caller": sent,
+                       "messages": {f"claude:{LEAD}": {**sent, "count": 2, "steer": 1, "last": 5}}}}
+        result = sm.build({}, [], sm.Procs(self.proc.root), self.home, panes, now=0)
+        nodes = {node["id"]: node for node in result["nodes"]}
+        self.assertEqual(nodes[f"claude:{own}"]["host"], {"kind": "tmux", "session": "agents", "window": "claude-own"})
+        self.assertIn({"from": f"claude:{LEAD}", "to": f"claude:{own}", "kind": "started"}, result["edges"])
+        self.assertIn({"from": f"claude:{LEAD}", "to": f"claude:{own}", "kind": "message", "count": 2, "steer": 1,
+                       "last": 5}, result["edges"])
+
+    def test_a_window_s_starter_and_messages_belong_only_to_the_conversation_its_mark_names(self):
+        sent = {"tool": "claude", "session": LEAD, "pid": 903, "start": 90300}
+        ledger = {f"claude:{LEAD}": {**sent, "count": 3, "steer": 0, "last": 7}}
+        a, b, nested = ("6f1c0d2e-7777-4a2b-8c3d-00000000000a", "6f1c0d2e-7777-4a2b-8c3d-00000000000b",
+                        "6f1c0d2e-7777-4a2b-8c3d-00000000000c")
+        claude = "/home/u/.local/share/claude/versions/2.1.340"
+        # A window marked for B whose pane runs Claude A: A shows in it, but B's starter and messages are not A's.
+        self.proc.add(820, "zsh", 1)
+        self.proc.add(821, "2.1.340", 820, exe=claude)
+        (self.home / ".claude/sessions/821.json").write_text(json.dumps({"pid": 821, "sessionId": a}))
+        # A window marked for A2 whose Claude ran a nested Claude: the nested one is not the lane.
+        self.proc.add(825, "2.1.340", 1, exe=claude)
+        (self.home / ".claude/sessions/825.json").write_text(json.dumps({"pid": 825, "sessionId": b}))
+        self.proc.add(826, "2.1.340", 825, exe=claude)
+        (self.home / ".claude/sessions/826.json").write_text(json.dumps({"pid": 826, "sessionId": nested}))
+        # An agy window not yet named (agy:): its own agy is the lane, an agy that agy ran is not.
+        cli = "/home/u/.gemini/antigravity-cli/presence"
+        first, second = "0f1a7316-b4c8-4ae4-a724-8800000000e1", "0f1a7316-b4c8-4ae4-a724-8800000000e2"
+        self.proc.add(830, "zsh", 1)
+        self.proc.add(831, "agy", 830, exe="/home/u/.local/bin/agy", fds=[f"{cli}/{first}.lock"])
+        self.proc.add(832, "agy", 831, exe="/home/u/.local/bin/agy", fds=[f"{cli}/{second}.lock"])
+        # A Codex window: the client of the shared server holds no rollout; its mark names what it shows.
+        shown = "01a23f64-6401-70f0-ae4f-4399100000c1"
+        self.proc.add(840, "zsh", 1)
+        self.proc.add(841, "codex", 840, exe="/x/codex", argv=["/x/codex", "--remote", "unix:///s"])
+        panes = {820: {"session": "agents", "window": "w-b", "mark": f"claude:{b}", "caller": sent, "messages": ledger},
+                 825: {"session": "agents", "window": "w-b2", "mark": f"claude:{b}", "caller": sent, "messages": ledger},
+                 830: {"session": "agents", "window": "w-agy", "mark": "agy:", "caller": sent, "messages": ledger},
+                 840: {"session": "agents", "window": "w-codex", "mark": shown, "caller": sent, "messages": ledger}}
+        result = sm.build({}, [], sm.Procs(self.proc.root), self.home, panes, now=0)
+        nodes = {node["id"]: node for node in result["nodes"]}
+        into = {(edge["to"], edge["kind"]) for edge in result["edges"] if edge["from"] == f"claude:{LEAD}"}
+        self.assertEqual(nodes[f"claude:{a}"]["host"]["window"], "w-b", "A still runs in that window")
+        self.assertEqual(into, {(f"claude:{b}", "started"), (f"claude:{b}", "message"),
+                                (f"agy:{first}", "started"), (f"agy:{first}", "message"),
+                                (f"codex:{shown}", "started"), (f"codex:{shown}", "message")})
+        self.assertEqual(nodes[f"codex:{shown}"]["pid"], 841)
+        started = {(edge["from"], edge["to"]) for edge in result["edges"] if edge["kind"] == "started"}
+        self.assertIn((f"claude:{b}", f"claude:{nested}"), started, "the nested Claude hangs under its parent")
+        self.assertIn((f"agy:{first}", f"agy:{second}"), started)
+
+    def test_grouped_views_never_replace_the_agents_session_s_own_pane_row(self):
+        def row(session):
+            return "\x1f".join(["800", session, "agy-lamps", f"agy:{AGY}", "", ""])
+        for lines in ([row("agents"), row("agents-@3-41")], [row("agents-@3-41"), row("agents"), row("agents-@3-42")]):
+            def run(*args, lines=lines, **kwargs):
+                return SimpleNamespace(returncode=0, stdout="\n".join(lines) + "\n")
+            with self.subTest(lines=lines), patch.object(sm.shutil, "which", return_value="/bin/tmux"):
+                self.assertEqual(sm.tmux_panes(run)[800]["session"], "agents")
+
+    def test_a_caller_or_ledger_entry_that_is_no_object_is_passed_over(self):
+        line = "\x1f".join(["800", "agents", "agy-lamps", f"agy:{AGY}", "5", json.dumps({"x": 3, "y": [1]})])
+
+        def run(*args, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=line + "\n")
+        with patch.object(sm.shutil, "which", return_value="/bin/tmux"):
+            panes = sm.tmux_panes(run)
+        self.rows["lane-key"]["messages"] = {"z": "text", f"claude:{LEAD}": {"tool": "claude", "session": LEAD,
+                                                                             "pid": [9], "count": 1}}
+        self.rows["orphan-key"]["caller"] = 7
+        result = sm.build(self.rows, self.terminals, sm.Procs(self.proc.root), self.home, panes, now=0)
+        nodes = {node["id"]: node for node in result["nodes"]}
+        self.assertEqual(nodes[f"agy:{AGY}"]["host"]["window"], "agy-lamps")
+        self.assertIn({"from": f"claude:{LEAD}", "to": f"claude:{LANE}", "kind": "message", "count": 1, "steer": 0,
+                       "last": None}, result["edges"])
+
+    def test_a_claude_of_a_custom_profile_is_named_by_that_profile_s_registry(self):
+        custom = self.base / "custom-profile/sessions"
+        custom.mkdir(parents=True)
+        own = "6f1c0d2e-8888-4a2b-8c3d-000000000008"
+        self.proc.add(860, "2.1.340", 1, exe="/home/u/.local/share/claude/versions/2.1.340")
+        self.proc.add(861, "python3", 860)
+        (custom / "860.json").write_text(json.dumps({"pid": 860, "sessionId": own, "name": "custom", "status": "idle",
+                                                     "procStart": 86000}))
+        # A stale row a recycled pid left in another registry does not name this process.
+        (self.home / ".claude/sessions/861.json").write_text(json.dumps({"pid": 861, "sessionId": LEAD,
+                                                                         "procStart": 1}))
+        import claude_inbox
+        with patch.object(claude_inbox, "registry_dirs", return_value=[self.home / ".claude/sessions", custom]):
+            found = {item["pid"]: item for item in sm.agent_processes(sm.Procs(self.proc.root), self.home)}
+            self.assertEqual((found[860]["session"], found[860]["name"], found[860]["status"]), (own, "custom", "idle"))
+            self.assertEqual(sm.caller({}, 861, sm.Procs(self.proc.root), self.home)["session"], own)
+            self.assertEqual(sm.claude_registry(861, self.home, sm.Procs(self.proc.root)), {})
+
+    def test_the_tmux_host_reads_no_herdr_save_or_core(self):
+        for backend in ("tmux", None):
+            with self.subTest(backend=backend), patch.dict(os.environ, {"FLAKELAB_SESSIONS_BACKEND": backend or ""}), \
+                    patch.object(sm, "store_file", side_effect=AssertionError("the Herdr save was named")), \
+                    patch.object(sm, "herdr_terminals", side_effect=AssertionError("the Herdr core was asked")):
+                self.assertEqual(sm.herdr_host(), ({}, None, [], "off"))
+        with patch.dict(os.environ, {"FLAKELAB_SESSIONS_BACKEND": "herdr"}), \
+                patch.object(sm, "store_file", return_value=None), \
+                patch.object(sm, "herdr_terminals", return_value=([], "absent")) as asked:
+            self.assertEqual(sm.herdr_host(), ({}, None, [], "absent"))
+            asked.assert_called_once()
+
     def test_sources_fail_soft_and_the_save_is_only_read(self):
         save = self.base / "save.json"
         self.assertEqual(sm.read_store(save), ({}, None))
@@ -266,12 +393,17 @@ class Build(unittest.TestCase):
         self.assertEqual((terminals, state.startswith("unreachable")), ([], True))
 
     def test_tmux_marks_are_parsed_and_a_missing_server_is_empty(self):
-        line = "\x1f".join(["800", "agents", "agy-lamps", "", json.dumps({"tool": "claude", "session": LEAD})])
-        run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=line + "\nbad\n")  # noqa: E731
+        ledger = {f"claude:{LEAD}": {"tool": "claude", "session": LEAD, "count": 2, "steer": 1, "last": 5}}
+        line = "\x1f".join(["800", "agents", "agy-lamps", "", json.dumps({"tool": "claude", "session": LEAD}),
+                            json.dumps(ledger)])
+        older = "\x1f".join(["801", "agents", "old", "", ""])  # a window from before the ledger
+        run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=line + "\n" + older + "\nbad\n")  # noqa: E731
         with patch.object(sm.shutil, "which", return_value="/bin/tmux"):
             panes = sm.tmux_panes(run)
             self.assertEqual(panes, {800: {"session": "agents", "window": "agy-lamps", "mark": "",
-                                           "caller": {"tool": "claude", "session": LEAD}}})
+                                           "caller": {"tool": "claude", "session": LEAD}, "messages": ledger},
+                                     801: {"session": "agents", "window": "old", "mark": "", "caller": None,
+                                           "messages": {}}})
             self.assertEqual(sm.tmux_panes(lambda *a, **k: SimpleNamespace(returncode=1, stdout="")), {})
 
     def test_agy_status_reads_agy_lane_hook_state_for_matching_process(self):

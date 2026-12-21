@@ -357,6 +357,54 @@ same folders stay. To confirm that no deletion went out, count
 `<stateRoot>/claude/projects/*/*.jsonl` on a box that keeps transcripts before
 and after: the number does not drop.
 
+## Synced transcripts lost their assistant model
+
+When a prompt or a tool output set a model ID as a token (`token=<model ID>`),
+the secret gate redacted every occurrence of that ID in the transcript's synced
+copy, each assistant turn's `message.model` included. The gate now keeps that
+field, but a synced copy is rewritten only when its session grows, so copies
+made before stay redacted. `files/scripts/transcript-model-repair` restores the
+field from the local originals while they exist (Claude deletes them after
+`claudeCleanupPeriodDays`). Run it with `nix-backup`'s environment and the copy
+deployed beside it, from whichever of the two units the box runs:
+
+```sh
+for unit in flakelab-state-sync flakelab-backup; do
+  nb="$(systemctl --user show -p ExecStart --value "${unit}.service" \
+    | grep -oE '/nix/store/[^ ;]+/bin/nix-backup' | head -n 1)"
+  [[ -n "${nb}" ]] && break
+done
+repair() (
+  eval "$(grep '^export ' "${nb}")"
+  exec zsh "$(dirname "$(awk '$1 == "exec" { print $3 }' "${nb}")")/transcript-model-repair" "$@"
+)
+repair --dry-run   # counts per file, writes only its report
+repair             # replaces what it can verify, keeps each preimage
+repair             # a second run replaces nothing
+```
+
+`--original <dir>` reads a preserved copy of `~/.claude/projects` instead;
+`--archive <dir>` must be a path without links. A copy without a placeholder in
+an assistant `.message.model` has nothing to repair and needs no original. A
+file is refused when its copy differs from what the current gate makes of the
+original anywhere but an assistant `.message.model`, or when the original
+changes while it is read or before the exchange; a running backup or sync stops
+the repair. Each run writes a folder under
+`~/.local/state/flakelab/transcript-model-repair/`: `report.tsv` (status, path,
+lines, fields, reason per file) and, after a live run, the preimages with
+`manifest.tsv`. Before it exchanges a file (`mv --exchange`, coreutils 9.5 or
+later) the helper writes to disk its preimage, the repaired copy beside it
+(`.<name>.flakelab-tmp.*`) and the manifest record naming both, so a run that
+is stopped can still be rolled back. Leave such a file in place: after a stop
+it may hold the only copy of a write that came in during the exchange, and
+`repair --rollback <run folder>` puts that back over the repaired copy. A copy
+that changed in the moment of the exchange is swapped back, and the repaired
+copy is kept in the run's `rejected/`; when a second write lands before the
+swap back, both stay where the manifest names them and the run fails.
+`--rollback` puts the preimages back where a copy is still the one that run
+wrote, from any directory, and removes the repair's files beside it. Delete
+the run folder once the repair is confirmed.
+
 ## A tycswap release did not reach `main`
 
 The `tycswap pin` workflow (`.github/workflows/tycswap-pin.yml`) turns a new
@@ -582,12 +630,13 @@ google-antigravity/antigravity-cli, read 2026-12-12 on agy 1.5.30:
   while an approval prompt or a question waits. `agy.remoteControl` turns on
   Remote Control in every lane (`lib/agy_lane.py`).
 - **#2337** (open): `agy --remote-control -i PROMPT` turns Remote Control on
-  and drops the prompt; on 1.5.30 in every order of the two flags. On Herdr
-  a lane starts with the flag and gets its brief as its first message
-  (`lib/herdr_sessions.py` `agy_brief`). Where no brief can be sent (tmux,
-  `--here`, a brief that starts with `/`, a prompt among the words after
-  `--`) the prompt wins, the lane starts without Remote Control and the start
-  says so (`lib/agy_lane.py` `REMOTE_FLAG`).
+  and drops the prompt; on 1.5.30 in every order of the two flags. A lane
+  starts with the flag and gets its brief as its first message (Herdr
+  `lib/herdr_sessions.py` `agy_brief`, tmux `lib/agy_lane.py` `tmux_brief`).
+  Where no brief can be sent (`--here`, a brief that starts with `/`, a
+  prompt among the words after `--`) the prompt wins, the lane starts
+  without Remote Control and the start says so (`lib/agy_lane.py`
+  `REMOTE_FLAG`).
 - **#1792** (open, reported for 1.5.15 to 1.5.20, not checked here): on the
   Remote Control page, a conversation opened from the sidebar of another
   lane's instance is loaded into that lane's process, with its folder,

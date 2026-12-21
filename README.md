@@ -136,6 +136,34 @@ Close the Windows app before replacing or removing its executable. To remove
 the managed copy, turn `installHerdrWindowsApp` off and run `flakelab update`.
 User files, edited copies and layout choices stay.
 
+[T3 Code](https://github.com/pingdotgg/t3code) comes from the flake's pinned
+release. Turn on either part, or both, the same way:
+
+```nix
+installT3Code = true;           # the t3 CLI in the distro
+installT3CodeWindowsApp = true; # the Windows app (wsl target only)
+```
+
+After `flakelab update`, open **T3 Code (flakelab)** from Start. The entry
+starts the app with auto-update off, and with telemetry off unless
+`t3codeTelemetry = true`. Starting `T3 Code (Beta).exe` directly skips both
+settings. The shells export `T3CODE_TELEMETRY_ENABLED=false` while telemetry is
+off. `flakelab t3code-windows --dry-run` reports drift. Close the app before an
+update replaces it. Turning `installT3CodeWindowsApp` off removes the files
+flakelab wrote and keeps T3 Code's data.
+
+The app runs its server on Windows. To work in this distro, pick it under
+Settings → Sharing & access → WSL backend. The app then puts its own copy of
+`t3` in `~/.t3` in the distro, separate from the flake's. At its first start the
+app adds its `t3` command to your Windows PATH. Settings → About → t3 command
+removes it. A `t3` that it, or `t3 install`, writes to `~/.local/bin` runs
+instead of the flake's in `flakelab sessions` windows; `flakelab doctor` reports it.
+
+T3 Code is separate from `flakelab sessions` and tycswap. Nothing starts
+`t3 serve`, and no wrapper changes. A T3 Code server in this distro (`t3 serve`
+or the app's WSL backend) runs the `claude` and `codex` on its PATH, flakelab's
+launchers included. The app's own Windows server runs the Windows ones.
+
 There is no `pip`: install Python tooling with `uv`. The system `python3` is
 there for scripts and carries PyYAML only.
 

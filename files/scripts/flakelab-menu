@@ -62,6 +62,8 @@ actions[tray]='status|check the installed Windows tray
 sync|install or update the Windows tray|--dry-run'
 actions[herdr-windows]='--dry-run|check the Windows Herdr frontend
 |sync the Windows Herdr frontend'
+actions[t3code-windows]='--dry-run|check the T3 Code Windows app
+|sync the T3 Code Windows app'
 actions[provision]='status|show provisioning status|--repo=/Flakelab_checkout --=PowerShell_argument
 generate|generate an overlay|--repo=/Flakelab_checkout --=PowerShell_argument
 init|initialize the overlay|--repo=/Flakelab_checkout --=PowerShell_argument

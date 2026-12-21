@@ -4,9 +4,10 @@
 caller() names the agent conversation a `flakelab sessions --start` or `--send` runs under:
 the nearest Claude Code, Codex or agy process among its ancestors, with the conversation id
 that tool gives its shell (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, ANTIGRAVITY_CONVERSATION_ID)
-or, for Claude Code, its session registry. build() joins the Herdr save, the Herdr core's
-terminals, a tmux host's window marks and the agent processes in /proc into nodes and edges.
-It writes nothing: no save, no core state, no tmux option.
+or, for Claude Code, its session registry. build() joins a tmux host's window marks and
+delivery counts, the agent processes in /proc and, where Herdr hosts the sessions, the Herdr
+save and the Herdr core's terminals into nodes and edges. It writes nothing: no save, no core
+state, no tmux option.
 """
 
 import json
@@ -29,7 +30,8 @@ CLAUDE_STATUS = {"busy": "working", "waiting": "blocked", "idle": "idle", "shell
 AGY_STATUS = {"working": "working", "idle": "idle", "waiting_for_approval": "blocked", "waiting_for_input": "blocked"}
 AGY_HELD = re.compile(r"/antigravity-cli/presence/(" + UUID.pattern + r")\.lock$")
 APPS = {"claude-code": "claude", "claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy"}
-TMUX_FIELDS = "#{pane_pid}\x1f#{session_name}\x1f#{window_name}\x1f#{@flakelab_session}\x1f#{@flakelab_caller}"
+TMUX_FIELDS = ("#{pane_pid}\x1f#{session_name}\x1f#{window_name}\x1f#{@flakelab_session}\x1f#{@flakelab_caller}"
+               "\x1f#{@flakelab_messages}")
 
 
 def proc_root():
@@ -46,6 +48,8 @@ class Procs:
     def __init__(self, root=None):
         self.root = root or proc_root()
         self.stats = {}
+        # Claude's registry folders (claude_registry), listed once per map.
+        self.registries = None
 
     def stat(self, pid):
         if pid not in self.stats:
@@ -117,12 +121,35 @@ class Procs:
         return None
 
 
-def claude_registry(pid, home):
-    try:
-        value = json.loads((home / ".claude/sessions" / f"{pid}.json").read_text())
-    except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
+def claude_registry(pid, home, procs=None):
+    """A Claude process's registry row (<config>/sessions/<pid>.json), in the default config folder or
+    any other registry a Claude of this user writes to (lib/claude_inbox.py registry_dirs: a chosen
+    profile, a live Claude's own profile, tycswap's stores), so a session claude-sessions sees the map
+    sees too. Only a row of this user that names this pid and, with procs, this process's start where
+    the row records one: a recycled pid's stale row names no one."""
+    dirs = procs.registries if procs is not None else None
+    if dirs is None:
+        try:
+            import claude_inbox
+            dirs = list(dict.fromkeys(Path(d) for d in claude_inbox.registry_dirs(home)))
+        except (ImportError, OSError):
+            dirs = [home / ".claude/sessions"]
+        if procs is not None:
+            procs.registries = dirs
+    for directory in dirs:
+        path = directory / f"{pid}.json"
+        try:
+            if path.stat().st_uid != os.getuid():
+                continue
+            value = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(value, dict) or ("pid" in value and str(value["pid"]) != str(pid)):
+            continue
+        if procs is not None and "procStart" in value and str(value["procStart"]) != str(procs.start(int(pid))):
+            continue
+        return value
+    return {}
 
 
 def exact(value):
@@ -146,7 +173,7 @@ def caller(environ=None, pid=None, procs=None, home=None):
         tool, agent = found
         session = exact(environ.get(SHELL_IDS[tool]))
         if not session and tool == "claude":
-            session = exact(claude_registry(agent, home).get("sessionId"))
+            session = exact(claude_registry(agent, home, procs).get("sessionId"))
     else:
         # No agent among the ancestors (a detached start): only an unambiguous variable counts.
         named = [(tool, exact(environ.get(name))) for tool, name in SHELL_IDS.items() if exact(environ.get(name))]
@@ -155,14 +182,11 @@ def caller(environ=None, pid=None, procs=None, home=None):
         (tool, session), agent = named[0], None
     return {"tool": tool, "session": session, "pid": agent,
             "start": procs.start(agent) if agent else None,
-            "terminal": environ.get("HC_TERMINAL_ID") or None}
+            # A Herdr terminal only where Herdr hosts the sessions: a shell that outlived it keeps a stale one.
+            "terminal": (environ.get("HC_TERMINAL_ID") or None)
+            if environ.get("FLAKELAB_SESSIONS_BACKEND") == "herdr" else None}
 
 
-def caller_key(value):
-    """One sender for --send bookkeeping: its conversation, else its process instance."""
-    if value.get("session"):
-        return f"{value['tool']}:{value['session']}"
-    return f"{value.get('tool')}:pid:{value.get('pid')}:{value.get('start')}"
 
 
 # ---------------------------------------------------------------------------
@@ -192,24 +216,63 @@ def herdr_terminals(core_factory):
         return [], f"unreachable: {error}"
 
 
+def recorded(value):
+    """A recorded caller or sender as the map reads it; None for a value that is no record."""
+    if not isinstance(value, dict):
+        return None
+
+    fixed = {"tool": lambda item: item if isinstance(item, str) else None, "session": exact,
+             "pid": lambda item: item if isinstance(item, int) and not isinstance(item, bool) else None}
+    fixed["start"] = fixed["pid"]
+    return {key: fixed[key](item) if key in fixed else item for key, item in value.items()}
+
+
+def ledger(value):
+    """A delivery ledger's senders; an entry that is no record is passed over."""
+    if not isinstance(value, dict):
+        return {}
+    return {key: sender for key, item in value.items() if (sender := recorded(item))}
+
+
+def marked(mark):
+    """(tool, conversation) a tmux window's @flakelab_session names: claude:<id>, agy:<id>, a Codex
+    lane's bare id; the conversation is None for one still unnamed (agy:, codex:) and the tool too for
+    a window flakelab did not mark."""
+    for tool in ("claude", "agy", "codex"):
+        if mark.startswith(tool + ":"):
+            return tool, exact(mark[len(tool) + 1:])
+    return ("codex", mark) if exact(mark) else (None, None)
+
+
 def tmux_panes(run=subprocess.run):
-    """pane pid -> {session, window, mark, caller} of every tmux pane; empty without a server."""
+    """pane pid -> {session, window, mark, caller, messages} of every tmux pane; empty without a server.
+
+    A view (`flakelab sessions --attach`/`--open`: a session grouped with the agents session) lists the
+    same panes under its own name: the agents session's row is the one kept."""
     if not shutil.which("tmux"):
         return {}
     try:
         out = run(["tmux", "list-panes", "-a", "-F", TMUX_FIELDS], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return {}
+    agents = os.environ.get("FLAKELAB_TMUX_SESSION", "agents")
     panes = {}
     for line in out.stdout.splitlines() if out.returncode == 0 else []:
-        pid, session, window, mark, called = (line.split("\x1f") + [""] * 5)[:5]
+        pid, session, window, mark, called, messages = (line.split("\x1f") + [""] * 6)[:6]
         if not pid.isdigit():
+            continue
+        if int(pid) in panes and (panes[int(pid)]["session"] == agents or session != agents):
             continue
         try:
             called = json.loads(called) if called else None
         except ValueError:
             called = None
-        panes[int(pid)] = {"session": session, "window": window, "mark": mark.removeprefix("claude:"), "caller": called}
+        try:
+            messages = json.loads(messages) if messages else {}
+        except ValueError:
+            messages = {}
+        panes[int(pid)] = {"session": session, "window": window, "mark": mark, "caller": recorded(called),
+                           "messages": ledger(messages)}
     return panes
 
 
@@ -255,7 +318,7 @@ def agent_processes(procs, home):
         if tool == "claude":
             if argv[1:2] == ["daemon"]:
                 continue
-            registry = claude_registry(pid, home)
+            registry = claude_registry(pid, home, procs)
             session = exact(registry.get("sessionId"))
             name, status = registry.get("name"), CLAUDE_STATUS.get(registry.get("status"))
             if not session:
@@ -353,6 +416,28 @@ def helpers_of(term):
             for key, value in records.items() if isinstance(value, dict)]
 
 
+def pane_agent(found, pane_pid, pane, procs):
+    """found, with owns=True when the window's starter and delivery ledger are its own: the agent whose
+    tool and conversation the window's mark names, or for a mark still unnamed (agy:, codex:, none) the
+    pane's own agent, never one another agent in the pane ran. A Codex client of the shared server
+    holds no rollout and can switch conversations: its window's mark names the one it shows
+    (claude-sessions keeps it on that), so the pane's own Codex is that conversation."""
+    tool, session = marked(pane.get("mark") or "")
+    # The pane's own agent: the pane process itself, or one with no other agent from the pane down to it.
+    above = []
+    if found["pid"] != pane_pid:
+        for pid in procs.ancestors(found["pid"]):
+            above.append(pid)
+            if pid == pane_pid:
+                break
+    own = not any(procs.tool(pid) for pid in above)
+    if own and tool == "codex" == found["tool"] and session:
+        found = {**found, "session": session}
+    if session:
+        return {**found, "owns": (found["tool"], found["session"]) == (tool, session)}
+    return {**found, "owns": own and tool in (None, found["tool"])}
+
+
 def build(store_rows, terminals, procs, home, panes=None, now=None):
     graph = Graph()
     panes = panes or {}
@@ -379,8 +464,8 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
                             "where": term.get("labels", {}).get("where")} if term else None,
                    "pid": None, "cwd": row.get("cwd"), "started": round(row["created"]) if row.get("created") else None,
                    "record": key, "model": row.get("model"), "effort": row.get("effort"),
-                   "helpers": helpers_of(term) if term else [], "caller": row.get("caller"),
-                   "parent_record": row.get("parent_key"), "messages": row.get("messages") or {}})
+                   "helpers": helpers_of(term) if term else [], "caller": recorded(row.get("caller")),
+                   "parent_record": row.get("parent_key"), "messages": ledger(row.get("messages"))})
     # Herdr terminals whose program reports an agent status, flakelab's or not.
     for address, term in live_terms.items():
         if address in graph.by_terminal:
@@ -403,8 +488,12 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
             if pid:
                 term_pids[pid] = address
     for found in agent_processes(procs, home):
-        host, tmux_caller = None, None
-        for ancestor in procs.ancestors(found["pid"]):
+        host, tmux_caller, tmux_messages, parent_process = None, None, {}, None
+        # The process itself first: a pane that execs its agent (a Claude window) has that agent as its pid.
+        for ancestor in (found["pid"], *procs.ancestors(found["pid"])):
+            if ancestor != found["pid"] and not parent_process and procs.tool(ancestor):
+                # An agent another agent ran (`claude -p`, `codex exec`): its own node, under that one.
+                parent_process = {"pid": ancestor, "start": procs.start(ancestor)}
             if ancestor in term_pids:
                 host = {"kind": "herdr", "terminal": term_pids[ancestor],
                         "where": live_terms[term_pids[ancestor]].get("labels", {}).get("where")}
@@ -412,12 +501,16 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
             if ancestor in panes:
                 pane = panes[ancestor]
                 host = {"kind": "tmux", "session": pane["session"], "window": pane["window"]}
-                tmux_caller = pane["caller"]
+                found = pane_agent(found, ancestor, pane, procs)
+                if found.pop("owns", False):
+                    tmux_caller, tmux_messages = pane["caller"], pane.get("messages") or {}
                 break
             comm = (procs.read(ancestor, "comm") or "").strip()
             if comm.startswith("Relay("):
                 host = {"kind": "windows"}  # A WSL shell opened from Windows, e.g. Windows Terminal.
                 break
+        if (host or {}).get("kind") != "tmux":
+            parent_process = None  # Herdr draws its own (parent_terminal); elsewhere none is recorded.
         key = f"{found['tool']}:{found['session']}" if found["session"] else None
         ident = graph.by_session.get(key) if key else None
         spawner = None
@@ -447,7 +540,7 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
                    "status": status or "unknown", "running": True,
                    "host": host or {"kind": "terminal"}, "pid": found["pid"], "start": found["start"],
                    "cwd": found["cwd"], "started": started(found["start"]), "caller": tmux_caller,
-                   "parent_terminal": spawner})
+                   "parent_terminal": spawner, "parent_process": parent_process, "messages": tmux_messages})
     # Edges: who started which (one starter per session), then who sent to whom.
     started_by = {}
     for ident, node in list(graph.nodes.items()):
@@ -461,6 +554,8 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
                                            parent.get("name"))
         if not source and node.get("parent_terminal"):
             source = graph.by_terminal.get(node["parent_terminal"])
+        if not source and node.get("parent_process"):
+            source = graph.find(node["parent_process"])
         if not source and node.get("caller"):
             source = graph.placeholder(node["caller"])
         if source and source != ident:
@@ -481,7 +576,7 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
             if source != ident:
                 graph.edges.append({"from": source, "to": ident, "kind": "message", "count": sent.get("count", 0),
                                     "steer": sent.get("steer", 0), "last": sent.get("last")})
-    drop = ("caller", "parent_record", "parent_terminal", "messages", "start")
+    drop = ("caller", "parent_record", "parent_terminal", "parent_process", "messages", "start")
     nodes = [{key: value for key, value in node.items() if key not in drop} for node in graph.nodes.values()]
     return {"version": 1, "generated": round(now if now is not None else time.time()), "nodes": nodes,
             "edges": graph.edges}
@@ -496,6 +591,20 @@ def store_file():
         return None
 
 
+def herdr_host():
+    """Herdr's save and core, only on a box whose sessions Herdr hosts (FLAKELAB_SESSIONS_BACKEND=herdr):
+    the tmux host never imports a Herdr module."""
+    if os.environ.get("FLAKELAB_SESSIONS_BACKEND") != "herdr":
+        return {}, None, [], "off"
+    try:
+        from herdr_core import Core
+    except ImportError as error:
+        return {}, f"Herdr modules unavailable: {error}", [], "absent"
+    rows, note = read_store(store_file())
+    terminals, herdr = herdr_terminals(Core)
+    return rows, note, terminals, herdr
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["caller"]:
@@ -504,9 +613,7 @@ def main(argv=None):
     if any(word not in ("--json",) for word in argv):
         print("usage: flakelab sessions --map [--json]", file=sys.stderr)
         return 2
-    from herdr_core import Core
-    rows, note = read_store(store_file())
-    terminals, herdr = herdr_terminals(Core)
+    rows, note, terminals, herdr = herdr_host()
     result = build(rows, terminals, Procs(), home_dir(), tmux_panes())
     result["herdr"] = herdr
     if note:

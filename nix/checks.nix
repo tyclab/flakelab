@@ -12,6 +12,8 @@
   tycswapWindows,
   herdrCore,
   herdrWindows,
+  t3code,
+  t3codeWindows,
   openspecPkg,
   openspecSkills,
   resolveUserData,
@@ -88,6 +90,12 @@ in
   herdr-core = herdrCore;
   herdr-windows = herdrWindows;
   nix-herdr-windows = suiteCheckWith [ pkgs.python3 ] "nix-herdr-windows";
+  # The pinned T3 Code builds, passed in from flake.nix: bare `pkgs.t3code` here is
+  # nixpkgs' own, a much older release. Each fails on a stale hash, the CLI on its
+  # install check, the Windows app on a payload it does not recognise.
+  inherit t3code;
+  t3code-windows = t3codeWindows;
+  nix-t3code-windows = suiteCheckWith [ pkgs.python3 ] "nix-t3code-windows";
   # The pinned OpenSpec CLI builds from its upstream flake and ships the expected skill tree.
   openspec = openspecPkg;
   openspec-skills-source = openspecSkills;
@@ -209,6 +217,12 @@ in
     self.nixosConfigurations.default.pkgs.flakelab-rsync
     pkgs.sqlite
   ] "nix-backup";
+  # The gitleaks the nix-backup wrapper runs, not test-nix-backup's fake: what
+  # the transcript gate keeps and redacts depends on its rules.
+  state-gate = suiteCheckWith (with self.nixosConfigurations.default.pkgs; [
+    flakelab-rsync
+    gitleaks
+  ]) "state-gate";
   # No overlay may change what the kernel is built from: a plain NixOS host then
   # compiles its kernel on every update instead of fetching it. An override of
   # rsync did (the kernel build takes rsync), and such a host ran out of disk
@@ -229,12 +243,18 @@ in
   claude-start = suiteCheckWith [ pkgs.python3 ] "claude-start";
   # One block of cases runs lib/codex_threads.py against its stand-in server.
   claude-sessions = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "claude-sessions";
-  claude-wake-parked = suiteCheckWith [ pkgs.jq pkgs.gawk ] "claude-wake-parked";
+  # The wake reads each Claude's registry row through lib/claude_inbox.py.
+  claude-wake-parked = suiteCheckWith [
+    pkgs.jq
+    pkgs.gawk
+    pkgs.python3
+  ] "claude-wake-parked";
   codex-threads = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "codex-threads";
   herdr-sessions = suiteCheckWith [
     (pkgs.python3.withPackages (ps: [ ps.pyte ]))
     pkgs.tmux
   ] "herdr-sessions";
+  session-map = suiteCheckWith [ pkgs.python3 ] "session-map";
   agy-lane = suiteCheckWith [ pkgs.python3 ] "agy-lane";
   herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";
   notify = suiteCheck "notify";
@@ -1019,9 +1039,14 @@ in
         echo '{"env":{"MY_VAR":"mine"}}' > "$settings"
         bash -euo pipefail ${entryEarlier}
         jq -e '.env | .MY_VAR == "mine" and .WHATSAPP_MCP_DIR == "/example/whatsapp-mcp-server" and .PLAYWRIGHT_MCP_EXTENSION == "true"' "$settings" > /dev/null
-        jq -e '.statusLine.command | test("/statusbar/\\*/ \\| sort -V \\| tail -1\\)statusline-command\\.sh\"$")' "$settings" > /dev/null
+        echo "the statusline keeps the session's model and effort selection, then runs the plugin"
+        jq -e '.statusLine | (.command | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$")) and (has("refreshInterval") | not)' "$settings" > /dev/null
+        script=$(jq -r '.statusLine.command' "$settings")
+        grep -q -e '-claude_selection\.py$' "$script"
+        grep -q 'statusline-command.sh"$' "$script"
+        if grep -q tycswap "$script"; then exit 1; fi
 
-        echo "with the auto-switch timer the statusline also feeds tycswap and refreshes every 15 s, and the hook and the observed tick journal their events; without it, the plugin alone again"
+        echo "with the auto-switch timer the statusline also feeds tycswap and refreshes every 15 s, and the hook and the observed tick journal their events; without it, the selection and the plugin again"
         bash -euo pipefail ${entryObserving}
         jq -e '.statusLine.command | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$")' "$settings" > /dev/null
         jq -e '.statusLine.refreshInterval == 15' "$settings" > /dev/null
@@ -1033,7 +1058,7 @@ in
         jq -e '[.hooks.Notification[].hooks[].command] | any(test("/bin/tycswap auto --once --json 2>&1 \\| /nix/store/[^/ ]+/bin/systemd-cat -t flakelab-tycswap-hook \\|\\| true$"))' "$settings" > /dev/null
         grep -q 'statusline-command.sh"$' "$script"
         bash -euo pipefail ${entryEarlier}
-        jq -e '.statusLine | (.command | test("statusline-command\\.sh\"$")) and (has("refreshInterval") | not)' "$settings" > /dev/null
+        jq -e '.statusLine | (.command | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$")) and (has("refreshInterval") | not)' "$settings" > /dev/null
         bash -euo pipefail ${entryLater}
         jq -e --argjson b "$base" '.env | keys == ($b + ["MY_VAR"] | sort)' "$settings" > /dev/null
         jq -e 'has("statusLine") | not' "$settings" > /dev/null
@@ -2013,6 +2038,111 @@ in
       touch "$out"
     '';
 
+  # T3 Code's three options: off, neither package is in either system; each option adds
+  # only its own part; proxmox-vm refuses the Windows app; the rest of the home is unchanged.
+  t3code-options =
+    let
+      inherit (nixpkgs) lib;
+      wslSys = self.nixosConfigurations.default;
+      vmSys = self.nixosConfigurations.proxmox-vm;
+      withT3 = sys: options: sys.extendModules { modules = [ { flakelab = options; } ]; };
+      # Both packages made to throw: a system that still evaluates references neither.
+      poisoned =
+        sys:
+        sys.extendModules {
+          modules = [
+            {
+              nixpkgs.overlays = lib.mkAfter [
+                (_: _: {
+                  t3code = throw "t3code is in a system that did not ask for it";
+                  t3codeWindows = throw "t3codeWindows is in a system that did not ask for it";
+                })
+              ];
+            }
+          ];
+        };
+      drv = sys: sys.config.system.build.toplevel.drvPath;
+      hm = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
+      hasT3 = sys: builtins.any (p: (p.drvPath or "") == t3code.drvPath) (hm sys).home.packages;
+      # Every other package of the home. The flakelab CLI's wrappers name the options, and
+      # hm-session-vars.sh carries the telemetry variable, asserted on its own below.
+      others =
+        sys:
+        map (p: p.drvPath) (
+          builtins.filter (
+            p:
+            !(builtins.elem (p.name or "") [
+              "flakelab"
+              "hm-session-vars.sh"
+            ])
+            && p.drvPath != t3code.drvPath
+          ) (hm sys).home.packages
+        );
+      telemetryVar = sys: (hm sys).home.sessionVariables.T3CODE_TELEMETRY_ENABLED or null;
+      telemetryLine =
+        sys: lib.hasInfix "export T3CODE_TELEMETRY_ENABLED=false" (hm sys).programs.zsh.envExtra;
+      scriptsOf =
+        sys:
+        import ./scripts.nix {
+          inherit (sys) pkgs;
+          cfg = sys.config.flakelab;
+        };
+      wrapper = sys: name: (scriptsOf sys).${name}.text;
+      windowsPackage =
+        sys:
+        lib.hasInfix "FLAKELAB_T3CODE_WINDOWS_PACKAGE=${builtins.unsafeDiscardStringContext t3codeWindows.outPath}\n" (
+          wrapper sys "nix-t3code-windows"
+        );
+      noWindowsPackage =
+        sys: lib.hasInfix "FLAKELAB_T3CODE_WINDOWS_PACKAGE=''\n" (wrapper sys "nix-t3code-windows");
+      telemetryOptIn =
+        sys: lib.hasInfix "FLAKELAB_T3CODE_TELEMETRY=1\n" (wrapper sys "nix-t3code-windows");
+      cli = withT3 wslSys { installT3Code = true; };
+      desktop = withT3 wslSys { installT3CodeWindowsApp = true; };
+      both = withT3 wslSys {
+        installT3Code = true;
+        installT3CodeWindowsApp = true;
+      };
+      telemetry = withT3 wslSys {
+        installT3Code = true;
+        installT3CodeWindowsApp = true;
+        t3codeTelemetry = true;
+      };
+      vmCli = withT3 vmSys { installT3Code = true; };
+      vmDesktop = withT3 vmSys { installT3CodeWindowsApp = true; };
+    in
+    # Off by default: the systems evaluate to the same derivation with both packages poisoned.
+    assert drv (poisoned wslSys) == drv wslSys;
+    assert drv (poisoned vmSys) == drv vmSys;
+    assert !(hasT3 wslSys) && telemetryVar wslSys == null && !(telemetryLine wslSys);
+    assert noWindowsPackage wslSys && noWindowsPackage vmSys;
+    assert lib.hasInfix "FLAKELAB_INSTALL_T3CODE=false\n" (wrapper wslSys "nix-doctor");
+    # The CLI alone: the package, telemetry off in both shells, no Windows app.
+    assert hasT3 cli && telemetryVar cli == "false" && telemetryLine cli;
+    # The poison works: a system that does use a package fails with it.
+    assert noWindowsPackage cli && !(builtins.tryEval (drv (poisoned cli))).success;
+    assert !(builtins.tryEval (drv (poisoned desktop))).success;
+    assert lib.hasInfix "FLAKELAB_INSTALL_T3CODE=true\n" (wrapper cli "nix-doctor");
+    # The Windows app alone: synced from the pinned package, and nothing in the distro's shells.
+    assert !(hasT3 desktop) && telemetryVar desktop == null && !(telemetryLine desktop);
+    assert windowsPackage desktop && !(telemetryOptIn desktop);
+    # Both, and telemetry allowed: no variable is set, and the launcher leaves it out.
+    assert hasT3 both && windowsPackage both && telemetryVar both == "false";
+    assert hasT3 telemetry && telemetryVar telemetry == null && !(telemetryLine telemetry);
+    assert telemetryOptIn telemetry;
+    # The CLI is fine on any target; the Windows app needs a Windows host.
+    assert hasT3 vmCli && builtins.isString (drv vmCli);
+    assert !(builtins.tryEval (drv vmDesktop)).success;
+    # The agent wrappers, tycswap, the PATH order and flakelab sessions stay as they were.
+    assert others both == others wslSys && others telemetry == others wslSys;
+    assert (hm both).home.sessionPath == (hm wslSys).home.sessionPath;
+    assert (scriptsOf both).claude-sessions.drvPath == (scriptsOf wslSys).claude-sessions.drvPath;
+    pkgs.runCommandLocal "flakelab-check-t3code-options" { } ''
+      # On PATH the package puts `t3` and nothing else, so it shadows no other command.
+      test "$(ls ${t3code}/bin)" = t3
+      touch $out
+    '';
+
   # The activation record flakelab-switch-result reads: the snippet must run last
   # in both systems, and the generated text - run under the activation script's
   # own ERR trap - must record a failure before it, a clean run, and survive a
@@ -2986,9 +3116,10 @@ in
     # A started session reports to tycswap wherever tycswap is installed.
     assert lib.hasInfix "/bin/tycswap start --started" (settingsOf self.nixosConfigurations.default);
     assert !(lib.hasInfix "--arg tycswapStarted" (settingsOf bad));
-    # The statusline is the plugin command itself: the retired tee was a store
-    # script whose text (and its accounts ingest) the activation never carried.
-    assert lib.hasInfix "statusline-command.sh" (settingsOf statusline);
+    # The statusline is the selection writer's script on every backend; the
+    # claude-settings check reads that it runs the plugin.
+    assert lib.hasInfix "--arg statusline /nix/store/" (settingsOf statusline);
+    assert lib.hasInfix "-flakelab-claude-statusline " (settingsOf statusline);
     assert !self.nixosConfigurations.default.config.programs.zsh.enableGlobalCompInit;
     pkgs.runCommandLocal "flakelab-check-tycswap-timer" { } ''
       follower=${lib.concatStringsSep " " (lib.toList (hmOf self.nixosConfigurations.default).systemd.user.services.flakelab-tycswap-log.Service.ExecStart)}
@@ -3006,6 +3137,147 @@ in
       grep -q '^export FLAKELAB_INSTALL_TYCSWAP=true$' ${doctorOf on}/bin/nix-doctor
       touch $out
     '';
+
+  # tycswap's spend view reads the transcript archive at TYCSWAP_SPEND_ARCHIVE_DIR, the state
+  # root: in the app unit, the session variables and .zshenv only with installTycswap, an
+  # absolute stateRoot and stateTranscripts. Without them the app and .zshenv drop an
+  # inherited value.
+  tycswap-spend-archive =
+    let
+      inherit (nixpkgs) lib;
+      ext =
+        attrs: self.nixosConfigurations.default.extendModules { modules = [ { flakelab = attrs; } ]; };
+      hmOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
+      appOf = sys: (hmOf sys).systemd.user.services.flakelab-tycswap-app.Service;
+      unitOf = sys: (hmOf sys).xdg.configFile."systemd/user/flakelab-tycswap-app.service".source;
+      root = "/srv/flakelab state/100% done";
+      archive = {
+        stateRoot = root;
+        stateTranscripts = true;
+      };
+      entry = ''"TYCSWAP_SPEND_ARCHIVE_DIR=/srv/flakelab state/100%% done"'';
+      line = "export TYCSWAP_SPEND_ARCHIVE_DIR=${lib.escapeShellArg root}";
+      inShells =
+        sys:
+        ((hmOf sys).home.sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR or null) == root
+        && builtins.elem line (lib.splitString "\n" (hmOf sys).programs.zsh.envExtra);
+      inNoShell =
+        sys:
+        !((hmOf sys).home.sessionVariables ? TYCSWAP_SPEND_ARCHIVE_DIR)
+        && !(lib.hasInfix "export TYCSWAP_SPEND_ARCHIVE_DIR" (hmOf sys).programs.zsh.envExtra);
+      unsetInApp =
+        sys:
+        !(lib.any (lib.hasInfix "TYCSWAP_SPEND_ARCHIVE_DIR") (appOf sys).Environment)
+        && (appOf sys).UnsetEnvironment == [ "TYCSWAP_SPEND_ARCHIVE_DIR" ];
+      named =
+        sys:
+        lib.any (a: !a.assertion && lib.hasInfix "TYCSWAP_SPEND_ARCHIVE_DIR" a.message)
+          (hmOf sys).assertions;
+      app = ext (archive // { tycswapAppPort = 7337; });
+      managedApp = ext (
+        archive
+        // {
+          tycswapAppPort = 7337;
+          tycswapAutoSwitchInterval = "2min";
+        }
+      );
+      shellOnly = ext archive;
+      noTycswap = ext (archive // { installTycswap = false; });
+      noRoot = ext {
+        stateTranscripts = true;
+        tycswapAppPort = 7337;
+      };
+      relativeRoot = ext (
+        archive
+        // {
+          stateRoot = "flakelab-state";
+          tycswapAppPort = 7337;
+        }
+      );
+      noTranscripts = ext {
+        stateRoot = root;
+        tycswapAppPort = 7337;
+      };
+      overlaySet = ext (archive // { sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR = "/elsewhere"; });
+      # Each policy-off box's envExtra, the text its .zshenv runs, started with an inherited value.
+      offShells = {
+        inherit
+          noTycswap
+          noRoot
+          relativeRoot
+          noTranscripts
+          ;
+        default = self.nixosConfigurations.default;
+      };
+    in
+    # (a) The app with the timer off and on; the managed-by entry stays.
+    assert (appOf app).Environment == [ entry ] && (appOf app).UnsetEnvironment == [ ];
+    assert
+      (appOf managedApp).Environment == [
+        "TYCSWAP_AUTO_MANAGED_BY=flakelab-tycswap-autoswitch.timer"
+        entry
+      ];
+    assert inShells app && inShells managedApp;
+    # (b) No app unit, the shells still export it for the CLI.
+    assert !((hmOf shellOnly).systemd.user.services ? flakelab-tycswap-app);
+    assert inShells shellOnly;
+    # (c) to (e): without tycswap, an absolute stateRoot or stateTranscripts, nowhere.
+    assert inNoShell noTycswap && !((hmOf noTycswap).systemd.user.services ? flakelab-tycswap-app);
+    assert inNoShell noRoot && unsetInApp noRoot;
+    assert inNoShell relativeRoot && unsetInApp relativeRoot;
+    assert inNoShell noTranscripts && unsetInApp noTranscripts;
+    assert inNoShell self.nixosConfigurations.default;
+    # (g) The overlay cannot set it; flakelab's own setting passes its assertion.
+    assert named overlaySet;
+    assert !(named app);
+    # (f) The shells and systemd read the escaped value back as the root.
+    pkgs.runCommandLocal "flakelab-check-tycswap-spend-archive"
+      {
+        nativeBuildInputs = [ pkgs.systemd ];
+      }
+      ''
+        printf '%s\n' ${lib.escapeShellArg ((hmOf app).lib.shell.export "TYCSWAP_SPEND_ARCHIVE_DIR" root)} > session.sh
+        printf '%s\n' ${lib.escapeShellArg line} > zshenv
+        for f in ./session.sh ./zshenv; do
+          got=$(env -i ${pkgs.zsh}/bin/zsh -fc '. "$1"; print -r -- "$TYCSWAP_SPEND_ARCHIVE_DIR"' zsh "$f")
+          test "$got" = ${lib.escapeShellArg root}
+        done
+        # A shell started from an old tmux server or parent shell inherits the archive: .zshenv
+        # replaces it where the policy is on and drops it where it is off.
+        export HOME="$TMPDIR/home"
+        inherited() { # <.zshenv text>: the archive a shell carrying a stale one ends up with
+          printf '%s' "$1" > inherited.zshenv
+          env -i HOME="$HOME" TYCSWAP_SPEND_ARCHIVE_DIR=/stale/archive ${pkgs.zsh}/bin/zsh -fc \
+            '. ./inherited.zshenv; print -r -- "''${TYCSWAP_SPEND_ARCHIVE_DIR-unset}"'
+        }
+        test "$(inherited ${lib.escapeShellArg (hmOf app).programs.zsh.envExtra})" = ${lib.escapeShellArg root}
+        ${lib.concatStrings (
+          lib.mapAttrsToList (name: sys: ''
+            got=$(inherited ${lib.escapeShellArg (hmOf sys).programs.zsh.envExtra})
+            if [ "$got" != unset ]; then
+              echo "${name}: the policy is off and a new shell passes on the archive $got" >&2
+              exit 1
+            fi
+          '') offShells
+        )}
+        grep -qxF 'Environment=${entry}' ${unitOf managedApp}
+        grep -qxF 'UnsetEnvironment=TYCSWAP_SPEND_ARCHIVE_DIR' ${unitOf noTranscripts}
+        # A user manager's verify needs a runtime directory. The same entry unquoted is what
+        # systemd would split: its rejection shows the verify ran.
+        export XDG_RUNTIME_DIR="$TMPDIR/run"
+        mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
+        sed 's|^Environment="\(TYCSWAP_SPEND_ARCHIVE_DIR=.*\)"$|Environment=\1|' ${unitOf managedApp} > unquoted.service
+        systemd-analyze --user verify --man=no ./unquoted.service > verify.log 2>&1 || true
+        grep -q 'Invalid environment assignment' verify.log
+        for unit in ${unitOf managedApp} ${unitOf noTranscripts}; do
+          systemd-analyze --user verify --man=no "$unit" > verify.log 2>&1 || true
+          if grep -i environment verify.log; then
+            echo "systemd rejects an environment line of $unit" >&2
+            exit 1
+          fi
+        done
+        touch $out
+      '';
 
   # The prompt's git segment is oh-my-zsh's git_prompt_info, which a theme
   # colours: rendered here with the configured one (synchronously; the prompt

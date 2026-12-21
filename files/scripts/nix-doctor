@@ -63,7 +63,8 @@ while (( $# > 0 )); do
       echo "no GitHub token for nix, or one not rendered or out of date,"
       echo "run-time overrides of the auto-switch settings, Claude plugins installed,"
       echo "a claude in ~/.npm-global/bin that shadows the native one (reported, never"
-      echo "removed), the Claude update blockers, a local flakelab checkout that is"
+      echo "removed), with installT3Code a t3 in ~/.local/bin, the Windows T3 Code app"
+      echo "out of sync (flakelab t3code-windows --dry-run), the Claude update blockers, a local flakelab checkout that is"
       echo "dirty, behind its tracking ref or missing, and the secret-gate findings held"
       echo "back from the shared state root (with the transcripts held back whole)."
       echo ""
@@ -877,6 +878,27 @@ if [[ "$TARGET" == wsl ]]; then
       log_warn "Windows Herdr frontend needs sync: flakelab herdr-windows"
     fi
   fi
+fi
+# Windows T3 Code: silent where installT3CodeWindowsApp was never on.
+if [[ "$TARGET" == wsl ]]; then
+  _t3code_out="$(nix-t3code-windows --dry-run 2>&1)"
+  _t3code_rc=$?
+  if [[ -n "${_t3code_out}" ]]; then
+    log_head "Windows T3 Code"
+    if (( _t3code_rc == 0 )); then
+      log_ok "${_t3code_out}"
+    else
+      print -r -- "${_t3code_out}"
+      log_warn "the T3 Code Windows app needs sync: flakelab t3code-windows"
+    fi
+  fi
+fi
+# T3 Code's own installs (`t3 install`, the desktop app's t3 command in WSL) write
+# ~/.local/bin/t3, which the session and doctor wrappers put ahead of the flake's.
+if [[ "${FLAKELAB_INSTALL_T3CODE:-}" == true && ( -e "${HOME}/.local/bin/t3" || -L "${HOME}/.local/bin/t3" ) ]]; then
+  log_head "T3 Code"
+  log_warn "~/.local/bin/t3 is not the flake's t3, and runs instead of it where ~/.local/bin comes first in PATH (flakelab sessions windows)"
+  log_hint "remove it; one the desktop app wrote goes from its Settings, under the t3 command"
 fi
 # The Windows host's OpenSSH Server, as flakelab update reports it too (lib/windows-sshd.zsh):
 # silent where it was never set up.

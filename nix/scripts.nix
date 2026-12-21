@@ -179,11 +179,20 @@ rec {
   # use; the same package the user's shell has, so a view and the server agree.
   # ~/.local/bin holds the tools a --start window runs (the native installs of
   # Claude Code and Codex); the window gets this PATH, so a caller with
-  # no login environment (the dashboard's service) still starts them.
+  # no login environment (the dashboard's service) still starts them. The
+  # managed Claude launcher (nix/home/claude.nix) comes first: `claude` in a
+  # window is then tycswap's start, as in a login shell, not the native binary.
   # python3 runs lib/codex_threads.py (Codex lanes, the table's STATE) and git
   # tells it a lane folder's repository root, which Codex keys trust by.
+  # A caller without the login environment gets the placement broker too, so a
+  # detached Claude window can ask its placement on the phone (start_session).
   claude-sessions = pkgs.writeShellScriptBin "claude-sessions" ''
     export FLAKELAB_SESSIONS_BACKEND=${lib.escapeShellArg cfg.sessionsBackend}
+    ${lib.optionalString (cfg.installTycswap && cfg.questions.enable) ''
+      export TYCSWAP_PLACEMENT_BROKER="''${TYCSWAP_PLACEMENT_BROKER:-${
+        (import ./mcp-clients.nix { inherit pkgs cfg; }).servers.flakelab-questions.command
+      }}"
+    ''}
     ${lib.optionalString (cfg.stateRoot != null) ''
       export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}
     ''}
@@ -201,7 +210,7 @@ rec {
       ]
     }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}${
       lib.optionalString (cfg.sessionsBackend == "herdr") ":${pkgs.herdr-core}/bin"
-    }:$HOME/.local/bin:$PATH
+    }:$HOME/.local/share/flakelab/claude/bin:$HOME/.local/bin:$PATH
     exec ${zsh} ${s}/claude-sessions "$@"
   '';
 
@@ -330,6 +339,20 @@ rec {
     }
     export FLAKELAB_HERDR_RETIRED_DESKTOP=/usr/share/applications/herdr-app.desktop
     exec ${pkgs.python3}/bin/python3 ${s}/nix-herdr-windows "$@"
+  '';
+
+  # T3 Code's Windows app (installT3CodeWindowsApp): the package is referenced only where
+  # it is on, so a box without it never fetches it; CONFIGURED tells the script that an
+  # empty package means "turned off" (files/scripts/nix-t3code-windows).
+  nix-t3code-windows = pkgs.writeShellScriptBin "nix-t3code-windows" ''
+    export FLAKELAB_T3CODE_WINDOWS_CONFIGURED=1
+    export FLAKELAB_T3CODE_WINDOWS_PACKAGE=${
+      lib.escapeShellArg (
+        if cfg.target == "wsl" && cfg.installT3CodeWindowsApp then "${pkgs.t3codeWindows}" else ""
+      )
+    }
+    export FLAKELAB_T3CODE_TELEMETRY=${if cfg.t3codeTelemetry then "1" else "0"}
+    exec ${pkgs.python3}/bin/python3 ${s}/nix-t3code-windows "$@"
   '';
 
   # $0 yields /nix once packaged, so FLAKELAB_REPO_ROOT carries the repo root instead.
@@ -575,6 +598,7 @@ rec {
     }
     export FLAKELAB_AGY_AGENT_DEFAULTS=${lib.boolToString cfg.agy.agentDefaults}
     export FLAKELAB_INSTALL_TYCSWAP=${lib.boolToString cfg.installTycswap}
+    export FLAKELAB_INSTALL_T3CODE=${lib.boolToString cfg.installT3Code}
     export FLAKELAB_TYCSWAP_AUTOSWITCH=${lib.boolToString (cfg.tycswapAutoSwitchInterval != null)}
     ${trayEnv}
     # Which secrets file the shell sources, decided on the same option as zsh.nix.
@@ -587,6 +611,7 @@ rec {
         pkgs.zsh
         nix-tycswap-tray
         nix-herdr-windows
+        nix-t3code-windows
         nix-access-tokens
         pkgs.git
         pkgs.openssh
