@@ -69,9 +69,10 @@ finding, and SHALL redact every other occurrence, honoring prior explicit decisi
 
 ### Requirement: Every reported literal and encoded finding fails closed
 
-`gate_redact_transcript` SHALL redact every reported location and every Base64, hex or percent
-encoding of a secret it knows, SHALL fail closed when `gate_fingerprint` or its redaction pass
-fails or the redacted copy does not hold the original's records, and SHALL verify that no
+`gate_redact_transcript` SHALL redact every reported location and every encoded copy of a secret
+it knows that the scanner's decoders recover, with no length floor, SHALL fail closed when
+`gate_fingerprint`, the encodings or its redaction pass fail or the redacted copy lacks the
+original's records, and SHALL verify with one literal scanner rule per known secret that no
 non-exempt finding remains.
 
 #### Scenario: Mixed literal and Base64-encoded secret redacts both locations
@@ -88,6 +89,18 @@ non-exempt finding remains.
 - **THEN** those encoded runs are redacted too, review previews mask them, and a session side file
   holding such an encoding stays on this box
 
+#### Scenario: Encodings the scanner's decoders recover are redacted
+
+- **WHEN** a transcript holds a known secret literally and elsewhere its hex in mixed case, a
+  percent encoding of only some of its characters, or Base64 of its JSON-escaped form
+- **THEN** each encoded run is redacted, a rescan with one rule per known secret reports nothing,
+  and a session side file holding such a copy stays on this box
+
+#### Scenario: A failure while the encodings are built or searched holds the file
+
+- **WHEN** a tool that builds or searches the encodings of a known secret fails
+- **THEN** the transcript or side file is held back, never passed as clean
+
 #### Scenario: Session side file with a decoded finding stays local
 
 - **WHEN** a session side file holds a synthetic secret literally and a Base64-encoded copy of it
@@ -96,26 +109,55 @@ non-exempt finding remains.
 #### Scenario: A failed or truncated redaction pass never replaces a transcript
 
 - **WHEN** the literal redaction pass exits with an error, or stops early and leaves fewer records
-  or other record ids than the original
+  or other record ids than the original, or a record that lost a value (two keys that became one)
 - **THEN** the transcript is held back whole and neither the synced copy nor, in review, the local
   file is replaced
 
+#### Scenario: A last line without its newline keeps it that way
+
+- **WHEN** a transcript's last line has no newline (a session still writing it)
+- **THEN** the redacted copy ends the same way, so the grow-only copy matches later
+
+#### Scenario: A review delete replaces only the file it scanned
+
+- **WHEN** a review delete clears a secret whose finding the scanner placed on a kept-model line,
+  or a session appends to the local file while it is scrubbed
+- **THEN** the scrub is decided by whether the redacted copy differs from the scanned one, and the
+  local file is replaced by one atomic exchange only while it is still that copy: what it took out
+  becomes the pre-scrub copy, and a file that changed meanwhile is left as it is and its delete
+  offered again
+
+### Requirement: Secret values stay out of command lines and unverified previews
+
+The gate SHALL hand a secret, a finding or an encoding of one to a tool only through stdin or a
+private file, and SHALL cut a review preview only from a verified redacted copy.
+
+#### Scenario: Previews come from the verified copy and no value is an argument
+
+- **WHEN** a held finding is recorded for review, or any value of a secret is handed to a tool
+- **THEN** its preview is cut from the redacted copy only after that copy is verified (a file that
+  fails is recorded without one), and the value travels by stdin or a private file, never argv
+
 ### Requirement: The scanner report is checked before it is used
 
-`gate_scan` SHALL refuse a scanner report that is not a list of complete findings (a `Tags` list,
-a non-empty `Secret` and `Match`) or that names any file other than exactly a staged regular file.
+`gate_scan` SHALL refuse a scanner report that is not one JSON document holding a list of complete
+findings (a `Tags` list of strings, a `Description` string, a non-empty `Secret` and `Match`) or
+that names any file other than exactly a staged regular file.
 
 #### Scenario: Unmapped or malformed reports refuse publication
 
 - **WHEN** `gitleaks` reports a file that is not exactly one of the staged files (such as a name
-  the scanner and `jq` decode differently), or its report is missing or empty, holds a `Tags`
-  value that is not a list, or has a finding with an empty `Secret` or `Match`
+  the scanner and `jq` decode differently, or one holding a NUL), or its report is missing, empty
+  or more than one document, a finding lacks `Tags` or `Description` or holds a `Tags` value that
+  is not a list of strings, or has an empty `Secret` or `Match`
 - **THEN** `gate_scan` fails closed and nothing of the batch is published
 
 ### Requirement: Nothing reaches the state root past the gate
 
 `nix-backup` SHALL check the gate config before it writes anything to the state root, and agy
-conversation metadata SHALL pass the gate before it is written there.
+conversation metadata SHALL pass the gate before it is written there, also in what a dry run says
+it would write; agy's cleanup SHALL keep a conversation whose metadata beside its copy lacks what
+agy's list gives now.
 
 #### Scenario: Missing gate config writes nothing to the state root
 
@@ -128,7 +170,14 @@ conversation metadata SHALL pass the gate before it is written there.
 
 - **WHEN** agy's conversation list gives a transcript metadata that holds a finding not ruled
   `allow`
-- **THEN** its `.meta.json` is not written to the state root and the run says so
+- **THEN** its `.meta.json` is not written to the state root, a dry run does not name it as one it
+  would write, and the run says so
+
+#### Scenario: agy cleanup waits for the metadata the list gives now
+
+- **WHEN** agy's list gives a conversation a workspace or parent its `.meta.json` beside the copy
+  does not hold (the gate held the newer one back, or the backup has not run since)
+- **THEN** agy-cleanup keeps the conversation and counts it unsynced
 
 ### Requirement: Archive repair is explicit, locked, preimage-checked, and restricted to assistant message.model
 
@@ -159,20 +208,44 @@ refuse any other delta.
 - **WHEN** conflict copies lie beside the archived copy or the original, either ends in a partial
   line, an id holds invalid UTF-8, the original changes while it is gated, a link is on the archive
   path or the work path resolves into the state root, the lock is missing or a link, an option
-  value is empty, or the archive cannot be read
-- **THEN** the helper replaces nothing and exits non-zero (2 for a usage error)
+  value is empty or starts with `-`, `--rollback` comes with any other option or path, or a file or
+  folder of the archive cannot be read
+- **THEN** the helper replaces nothing (a requested dry run never writes) and exits non-zero (2 for
+  a usage error)
+
+#### Scenario: What it refuses is checked again right before the exchange
+
+- **WHEN** the original gains conflict copies, loses its last newline, shrinks or changes in its
+  gated lines after the scan but before the exchange
+- **THEN** that copy is refused and left as it is, and its repaired copy kept in the run folder
+
+#### Scenario: A copy with nothing to repair needs no original
+
+- **WHEN** an archived copy holds the placeholder only outside an assistant `.message.model` and
+  has no local original
+- **THEN** it is counted as having nothing to repair, never refused; a copy with the placeholder
+  there and no original is still refused
 
 ### Requirement: Repair replacement is recoverable
 
-Before each replacement the repair helper SHALL write and sync the preimage and an absolute,
-link-free manifest record, and SHALL replace by an atomic exchange whose swapped-out file must be
-the expected preimage, swapping back otherwise; `--rollback` SHALL replace the same way.
+Before each replacement the repair helper SHALL write and sync the preimage, the repaired copy
+beside the archived one and an absolute, link-free manifest record naming both, and SHALL replace
+by an atomic exchange whose swapped-out file must be the expected preimage, swapping back
+otherwise; no file the exchange took out is deleted unless a copy of it is kept elsewhere, and
+`--rollback` SHALL replace the same way.
 
 #### Scenario: An interrupted repair can be rolled back
 
 - **WHEN** a live repair is stopped right after it replaced a copy
-- **THEN** its manifest already names that copy with both digests and its preimage, and
-  `--rollback` puts the preimage back
+- **THEN** its manifest already names that copy with both digests, its preimage and the file
+  beside it, and `--rollback` puts the preimage back and removes that file
+
+#### Scenario: A write the exchange took out is never lost
+
+- **WHEN** a writer changes the archived copy between the check and the exchange, once or twice,
+  or the run stops or the swap back fails
+- **THEN** the file holding that write stays where the manifest names it, the run fails or refuses
+  the copy, and `--rollback` puts such a write back over the repaired copy
 
 #### Scenario: Rollback restores the preimage only over the copy the repair wrote
 

@@ -88,7 +88,8 @@ Empirical testing against the pinned `gitleaks 8.30.1` binary established three 
 4. **Kept-field rules as built.** Only Claude transcripts keep the field (`backup_transcript_copies`
    with kind `claude`, and a review delete under `~/.claude/projects`); Codex and agy transcripts
    redact every occurrence. A carrier line of a kept model ID is classified once per
-   finding by one `jq` pass: `spare` (its only occurrence of the ID is the verified
+   finding by one `jq` pass (a line another finding's literal or encoded pass already queued is
+   never exempt): `spare` (its only occurrence of the ID is the verified
    `.message.model`), `struct` (the verified field plus other occurrences: every string and key
    holding the ID is redacted, then `.message.model` set back, and the line must hold the ID exactly
    once; two keys that would become one fail the line), or `plain` (no verified field: literal
@@ -104,22 +105,40 @@ Empirical testing against the pinned `gitleaks 8.30.1` binary established three 
 5. **Residual re-scan for every caller.** `gate_redact_transcript` ends with `gate_verify_redacted`:
    the redacted copy is scanned again (one `gitleaks` run per transcript that had findings, about
    40 ms) and any finding that had to go, other than a kept ID on `spare` lines, fails the file.
-   `gate_scrub_transcript`'s own re-scan moved there. A finding tagged only `decoded:unicode` (a
+   `gate_scrub_transcript`'s own re-scan moved there; it scrubs when the redacted copy differs
+   from the scanned one (not by the count of held findings, which a kept-model line can leave at
+   zero) and replaces the local file by `exchange_swap` against the scanned copy's digest, so a
+   session that appended meanwhile keeps its file; the file the exchange took out becomes the
+   pre-scrub copy. A finding tagged only `decoded:unicode` (a
    JSON `\u` escape) goes to the structured pass below, never to a raw span replacement that could
    clobber the verified field. Any other decoded finding resolves the encoded runs on its reported
    lines, beside the once-per-fingerprint literal pass. For every literal secret the gate knows,
    its deterministic encodings (Base64 at the three alignments with the edge characters trimmed,
-   hex in both cases, percent-encoded; at least 12 characters) are searched as fixed strings in the
-   whole file and their lines handled as encoded carriers; the same forms and carriers mask review
-   previews. Then one structured pass redacts, in parsed strings and keys, every needle the raw
-   text does not show (escaped copies), and must leave none. The literal pass's `awk` status is
-   checked (3 means no change, anything else but 0 fails), and the redacted copy must hold the
-   same records as the original (line count and per-line `type`, `uuid`, `requestId`,
-   `message.id`) before it replaces or is placed. Session side files (`backup_side_files`, plain
-   text, literal replacement) had the same bypass; a decoded finding or any encoding of a known
-   secret holds the side file back under that path's existing rule that a secret not matched
-   literally keeps the file on this box. agy's `.meta.json` sidecars are staged and scanned in one
-   batch, and one with a finding not ruled `allow` is not written.
+   hex, percent-encoded and `@uri`; no length floor, as the literal search has none) are searched
+   as fixed strings in any letter case (`grep -i -F`, the matched bytes taken from the file) in
+   the whole file and their lines handled as encoded carriers; a tool that fails while the forms
+   are built or searched fails the file. Then one structured pass redacts, in parsed strings and
+   keys, every needle the raw text does not show (escaped copies), and must leave none. The
+   literal pass's `awk` status is checked (3 means no change, anything else but 0 fails), and the
+   redacted copy must hold the same records as the original (line count, per-line `type`, `uuid`,
+   `requestId`, `message.id` and its number of values, so two keys that became one fail) and end
+   like it (a last line without a newline stays so) before it replaces or is placed.
+   `gate_verify_redacted` scans the copy with the gate config extended by one literal rule per
+   known secret (`flakelab-known-<n>`, the secret escaped as a regular expression), so gitleaks'
+   own decoders (Base64, hex, percent, `\u`, nested to depth 5) find forms no fixed string lists:
+   partial percent, Base64 of a JSON-escaped form. A decoded known-rule finding is replaced by its
+   reported span (columns are byte offsets, one too high after line 1 in gitleaks 8.30.1) and the
+   copy scanned again; anything still found fails the file. Review previews are cut from the
+   verified copy, after the verdict; a file that fails is recorded without one. A value of a
+   secret, a finding or an encoding reaches `jq`, `grep` and `awk` through stdin or a private
+   0600 file, never argv. Session side files (`backup_side_files`, plain text, literal
+   replacement) had the same bypass; a decoded finding, any encoding of a known secret, a failed
+   form search or a finding in the redacted copy's known-rule scan holds the side file back under
+   that path's existing rule that a secret not matched literally keeps the file on this box.
+   agy's `.meta.json` sidecars are staged and scanned in one batch, and one with a finding not
+   ruled `allow` is not written; a dry run says it would write only those the gate passes.
+   agy-cleanup keeps a conversation whose sidecar lacks what agy's list gives now (`agy_meta_rows`
+   and `agy_meta_merge` are shared with the backup).
 
 6. **Config.** `gate_config` takes `FLAKELAB_STATE_GATE_CONFIG`, else the checkout's
    `files/config/gitleaks-state.toml` resolved when the library is sourced (the old in-function
@@ -138,16 +157,18 @@ Empirical testing against the pinned `gitleaks 8.30.1` binary established three 
      `is_sync_artifact` moved from `nix-backup` into `lib/state-sync.zsh` for it.
    - Paths and options: the archive root must be link-free (`:a` equal to `:P`); the work,
      originals and rollback folders are used as the filesystem resolves them (`:P`), so the
-     containment check sees the path that is written. An empty option value is a usage error and
-     `--rollback` stands alone.
+     containment check sees the path that is written. An option value that is empty or starts
+     with `-` is a usage error, and `--rollback` with any other option or path is one.
    - Work folder: `~/.local/state/flakelab/transcript-model-repair/run-<UTC>-<pid>`; only the new
      run folder is made 0700. It is refused inside the state root or the archive root; the stage of
      raw originals
      is removed on exit, `report.tsv` (counts and reasons, no content), `manifest.tsv` and the
      preimages stay for rollback.
    - Candidates: archived copies holding the placeholder (a fixed-string search, then parsed per
-     file, so any JSON spacing counts) with an assistant `.message.model` placeholder; a search or
-     read error exits 1, and a line that is not a JSON object refuses its file. Repeated paths are
+     file, so any JSON spacing counts) with an assistant `.message.model` placeholder; a folder of
+     the archive it cannot list, a search or read error exits 1, and a line that is not a JSON
+     object refuses its file. Whether the archived copy has such a placeholder is decided before
+     the original is looked for: one without has nothing to repair and needs no original. Repeated paths are
      one candidate. Conflict copies beside the archived copy or the original, a partial last line
      in either, invalid UTF-8 and duplicate keys refuse the file. The original's first N lines (N = the copy's lines; the session
      may have grown) are scanned and gated with the current gate and decisions. Each line must
@@ -158,17 +179,24 @@ Empirical testing against the pinned `gitleaks 8.30.1` binary established three 
      `jq --stream` leaf counts with the parsed ones; an unknown-key list is not needed, as every key
      must agree with the gated original.
    - Before the replacement: changed lines must equal the planned ones, every other placeholder
-     must remain, the result must parse equal to the gated original, the residual scan must pass,
-     and the original's gated prefix must still have its digest. The preimage is saved, checked and
-     synced, then the manifest record (absolute destination, both digests, absolute preimage) is
-     appended and synced. `mv --exchange` (coreutils 9.5 or later) swaps the repaired copy in from
-     a temp in the same folder, and the file swapped out must be the preimage; otherwise it is
-     swapped back, the repaired copy is kept in the run's `rejected/` and the file refused.
-     `report.tsv` records each file's outcome.
+     must remain, the result must parse equal to the gated original and the residual scan must
+     pass. The preimage is saved, checked and synced, the repaired copy is put beside the archived
+     one (`exchange_prepare`, `.<name>.flakelab-tmp.*`, synced), then the manifest record
+     (`manifest 2`: absolute destination, both digests, absolute preimage and that file) is
+     appended and synced. Right before the exchange, links, conflict copies, the original's last
+     newline, its line count and its gated prefix digest are checked again. `exchange_swap`
+     (`lib/state-sync.zsh`, `mv --exchange`, coreutils 9.5 or later) swaps the repaired copy in;
+     the file swapped out must be the preimage, otherwise it is swapped back and the repaired copy
+     kept in the run's `rejected/`. A second write that lands before the swap back leaves both
+     files where the manifest names them and fails the run; nothing the exchange took out is
+     deleted unless it is the preimage or the repaired copy. A copy left as it was gets a `kept`
+     record. `report.tsv` records each file's outcome.
    - `--rollback <run>` refuses a manifest without its head line, with a malformed record or
      without a final newline, and puts each preimage back by the same exchange only where the copy,
      reached without links, still has the digest that run wrote; a copy already back to its
-     preimage counts as done.
+     preimage counts as done. A recorded file beside the copy that holds neither digest is a write
+     a stopped run took out: over the repaired copy it is swapped back in, otherwise both stay and
+     are reported; one that holds either digest is removed.
 
 8. **Construct test secret strings dynamically at runtime.**
    Never embed literal `key=secret` assignments in OpenSpec docs or test source files that could
