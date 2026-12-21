@@ -115,7 +115,9 @@ die() { log_error "$1"; exit 1 }
 source "${0:A:h}/lib/state-sync.zsh" || exit 1
 source "${0:A:h}/lib/state-gate.zsh" || exit 1
 
-# The archive is Claude Code's: its verified .message.model is kept.
+# The archive is Claude Code's: its verified .message.model is kept. Its beta
+# names are not (GATE_KEEP_BETAS stays false): the repair restores the model
+# field only, and the copies it compares with had their beta names redacted.
 GATE_KEEP_MODELS=true
 PH="[REDACTED:${GATE_KEPT_MODEL_RULE}]"
 # A model field holding the placeholder, JSON whitespace allowed around the

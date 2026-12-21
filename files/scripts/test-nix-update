@@ -1518,7 +1518,8 @@ check    "an unknown flag exits 2"          "${RC}" "2"
 cat > "${SHIM}/flakelab" <<'STUB'
 #!/usr/bin/env zsh
 print -r -- "$*" >> "${TRAY_LOG}"
-[[ -n "${TRAY_FAILS:-}" ]] && { print -ru2 -- "flakelab-stub: tray: powershell.exe not found"; exit 1 }
+[[ "$1" == tray && -n "${TRAY_FAILS:-}" ]] && { print -ru2 -- "flakelab-stub: tray: powershell.exe not found"; exit 1 }
+[[ "$1" == t3code-windows && -n "${T3CODE_FAILS:-}" ]] && { print -ru2 -- "flakelab-stub: t3code-windows: in use"; exit 1 }
 exit 0
 STUB
 chmod +x "${SHIM}/flakelab"
@@ -1530,7 +1531,8 @@ print -r -- "the wsl target syncs the Windows tray after the switch"
 FLAKELAB_TARGET=wsl run_update "${d}"
 check    "it switches"                 "${RC}" "0"
 check    "and runs flakelab tray sync" "$(grep -cx 'tray sync' "${TRAY_LOG}")" "1"
-check    "and calls flakelab for nothing else" "$(grep -c . "${TRAY_LOG}")" "1"
+check    "then syncs the T3 Code Windows app" "$(grep -cx 't3code-windows' "${TRAY_LOG}")" "1"
+check    "and calls flakelab for nothing else" "$(grep -c . "${TRAY_LOG}")" "2"
 
 print -r -- "a tray that cannot be synced warns and the update still succeeds"
 : > "${TRAY_LOG}"
@@ -1538,6 +1540,12 @@ FLAKELAB_TARGET=wsl TRAY_FAILS=1 run_update "${d}"
 check    "it exits 0"                  "${RC}" "0"
 contains "with the stub's error first"  "${OUT}" "powershell.exe not found"
 contains "and a retry hint"             "${OUT}" "the Windows tray was not synced"
+check    "a tray failure does not skip T3 Code" "$(grep -cx 't3code-windows' "${TRAY_LOG}")" "1"
+: > "${TRAY_LOG}"
+FLAKELAB_TARGET=wsl T3CODE_FAILS=1 run_update "${d}"
+check    "a T3 Code sync failure does not fail the update" "${RC}" "0"
+contains "with its error first" "${OUT}" "t3code-windows: in use"
+contains "and the retry" "${OUT}" "the T3 Code Windows app was not synced: its error precedes this line — retry: flakelab t3code-windows"
 
 print -r -- "another target, and checkout mode, leave the tray alone"
 : > "${TRAY_LOG}"
@@ -1551,6 +1559,7 @@ print -r -- "no flakelab on PATH after the switch is said, not skipped"
 FLAKELAB_TARGET=wsl run_update "${d}"
 check    "it exits 0"                  "${RC}" "0"
 contains "and warns"                    "${OUT}" "flakelab is not on PATH, so the Windows tray was not synced"
+contains "and that the T3 Code Windows sync was skipped" "${OUT}" "the T3 Code Windows sync was skipped too — from a new shell: flakelab t3code-windows"
 
 # ---------------------------------------------------------------------------
 # 7c. The Windows host's OpenSSH Server at the end of a wsl update

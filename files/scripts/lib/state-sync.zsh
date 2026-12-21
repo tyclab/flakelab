@@ -1306,9 +1306,13 @@ backup_transcript_copies() {
 
   local held_file="${GATE_HELD_FILE}" candidate
   ${DRY_RUN} && held_file=""
-  # The verified .message.model is Claude Code's: kept in its transcripts only.
-  local GATE_KEEP_MODELS=false
-  [[ "${TX_KIND}" == claude ]] && GATE_KEEP_MODELS=true
+  # The verified .message.model and .params.betas names are Claude Code's:
+  # kept in its transcripts only.
+  local GATE_KEEP_MODELS=false GATE_KEEP_BETAS=false
+  if [[ "${TX_KIND}" == claude ]]; then
+    GATE_KEEP_MODELS=true
+    GATE_KEEP_BETAS=true
+  fi
   for (( i = 1; i <= ${#srcs}; i++ )); do
     # Named as its copy is: agy's transcripts share one file name.
     name="${dsts[i]:t}"

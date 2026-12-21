@@ -224,6 +224,24 @@ in
       description = "Port of `tycswap app --headless`, tycswap's dashboard as the user service flakelab-tycswap-app on 127.0.0.1, for the Windows tray: a distro has no tray, so the Windows binary shows the icon and drives this dashboard over WSL2's localhost forwarding (`tycswap.exe app --remote http://127.0.0.1:<port> --token-file \\\\wsl.localhost\\<distro>\\home\\<user>\\.local\\share\\tycswap\\remote.token`). On the wsl target `flakelab tray` installs that binary from the flake's pin and registers it as an at-logon scheduled task; `flakelab update` runs it after every switch. The app writes that token on every start and the tray reads it again by itself. With tycswapAutoSwitchInterval set the timer ticks and the service sets TYCSWAP_AUTO_MANAGED_BY, so the app hosts no second engine and the tray's and dashboard's auto-switch toggle writes tycswap's `autoswitch.enabled`, which every tick honours; without the timer the toggle also starts and stops the engine inside the app. null (the default) installs no service. Needs installTycswap.";
     };
 
+    installT3Code = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Install T3 Code's `t3` CLI and server (https://github.com/pingdotgg/t3code), pinned to a release in flake.nix, not nixpkgs' older `t3code`. Nothing starts `t3 serve`. With t3codeTelemetry off, shells export T3CODE_TELEMETRY_ENABLED=false. Independent of flakelab sessions and tycswap: its Claude and Codex providers run the `claude` and `codex` the server finds on PATH, flakelab's launchers included.";
+    };
+
+    installT3CodeWindowsApp = mkOption {
+      type = types.bool;
+      default = false;
+      description = "wsl target only. Sync T3 Code's Windows x64 desktop app from the release installT3Code pins, taken out of its installer at build time, to %LOCALAPPDATA%\\Programs\\t3code-flakelab on flakelab update, with the Start menu entry T3 Code (flakelab). That entry starts the app with T3CODE_DISABLE_AUTO_UPDATE=true and, with t3codeTelemetry off, T3CODE_TELEMETRY_ENABLED=false; starting `T3 Code (Beta).exe` directly skips both. Nothing starts the app. Turning it off removes the files flakelab wrote and leaves T3 Code's own data.";
+    };
+
+    t3codeTelemetry = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Let T3 Code send its usage telemetry. false (the default) exports T3CODE_TELEMETRY_ENABLED=false in shells (installT3Code) and in the Windows Start menu entry (installT3CodeWindowsApp); true sets nothing, so upstream's default and a DO_NOT_TRACK=1, which T3 Code puts first, apply.";
+    };
+
     # The tiering is the whole point, and it is easy to get backwards:
     #   hard_deny  cannot be cleared by anything, including a direct operator
     #              instruction. Reserve it for boundaries that are never legitimate.

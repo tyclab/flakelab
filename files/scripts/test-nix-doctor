@@ -32,11 +32,18 @@ TOOLS="${BASE}/tools"
 mkdir -p "${TOOLS}"
 for f in ${^path}/*(N-*); do
   case "${f:t}" in
-    systemctl|loginctl|ssh|ssh-add|glab|gh|bw|claude|codex|agy|unshare|tycswap|cswap|flakelab-switch-result|flakelab-nix-access-tokens|*.exe|wslpath|xdg-open) continue ;;
+    systemctl|loginctl|ssh|ssh-add|glab|gh|bw|claude|codex|agy|unshare|tycswap|cswap|flakelab-switch-result|flakelab-nix-access-tokens|nix-t3code-windows|*.exe|wslpath|xdg-open) continue ;;
   esac
   [[ -e "${TOOLS}/${f:t}" ]] || ln -s "${f}" "${TOOLS}/${f:t}"
 done
 mkdir -p "${BASE}/home" "${BASE}/overlay"
+cat > "${TOOLS}/nix-t3code-windows" <<'STUB'
+#!/usr/bin/env zsh
+[[ "$1" == --dry-run ]] || exit 2
+[[ -n "${FAKE_T3CODE_SILENT:-}" ]] || print -r -- "${FAKE_T3CODE_OUT:-t3code-windows: current}"
+exit "${FAKE_T3CODE_RC:-0}"
+STUB
+chmod +x "${TOOLS}/nix-t3code-windows"
 # User namespaces as the box has them are not the suite's to depend on: FAKE_UNSHARE_RC decides.
 print -rl -- '#!/bin/sh' 'exit "${FAKE_UNSHARE_RC:-0}"' > "${TOOLS}/unshare"
 chmod +x "${TOOLS}/unshare"
@@ -727,6 +734,25 @@ for label home in clean "${BASE}/home" migrated "${BASE}/migrated"; do
   out="$(doctor_run PATH="${TOOLS}" HOME="${home}" FLAKELAB_TARGET=wsl)"
   lacks "a ${label} home: the doctor says nothing of Herdr" "${out:l}" "herdr"
 done
+print -r -- "T3 Code"
+out="$(section 'Windows T3 Code' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl)"
+contains "the T3 Code Windows app's status is shown" "${out}" "[ OK ] t3code-windows: current"
+out="$(section 'Windows T3 Code' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_T3CODE_RC=1 FAKE_T3CODE_OUT='t3code-windows: would write C:/x/T3 Code (Beta).exe')"
+contains "its drift is listed" "${out}" "t3code-windows: would write C:/x/T3 Code (Beta).exe"
+contains "and warns with the command that syncs it" "${out}" "the T3 Code Windows app needs sync: flakelab t3code-windows"
+out="$(doctor_run PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_T3CODE_SILENT=1)"
+lacks "a box without the T3 Code Windows app shows no section" "${out}" "==> Windows T3 Code"
+out="$(doctor_run PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=proxmox-vm FAKE_T3CODE_RC=1)"
+lacks "another target asks for no Windows sync" "${out}" "==> Windows T3 Code"
+T3HOME="${BASE}/t3home"; mkdir -p "${T3HOME}/.local/bin"
+print -rl -- '#!/bin/sh' 'exit 0' > "${T3HOME}/.local/bin/t3"; chmod +x "${T3HOME}/.local/bin/t3"
+out="$(section 'T3 Code' PATH="${TOOLS}" HOME="${T3HOME}" FLAKELAB_TARGET=proxmox-vm FLAKELAB_INSTALL_T3CODE=true)"
+contains "a t3 in ~/.local/bin warns that it runs instead of the flake's" "${out}" "~/.local/bin/t3 is not the flake's t3"
+contains "and says how to remove it" "${out}" "remove it"
+out="$(doctor_run PATH="${TOOLS}" HOME="${T3HOME}" FLAKELAB_TARGET=proxmox-vm FLAKELAB_INSTALL_T3CODE=false)"
+lacks "with installT3Code off it is none of the doctor's business" "${out}" "==> T3 Code"
+out="$(doctor_run PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=proxmox-vm FLAKELAB_INSTALL_T3CODE=true)"
+lacks "with no other t3 there is no section" "${out}" "==> T3 Code"
 out="$(switcher_section FLAKELAB_TARGET=wsl FLAKELAB_TYCSWAP_APP_PORT=7337 FAKE_TRAY_OUT=$'tray: exe: tycswap 0.8.2 at C:\\x\\tycswap.exe\ntray: task: io.github.tyclab.tycswap.remote starts the distro and the tray at logon\ntray: run key: none (the task is the only start)\ntray: running: pid 7 since 2026-10-30 17:09:33')"
 contains "a clean status is three OK lines: the exe" "${out}" "[ OK ] tray exe: tycswap 0.8.2"
 contains "the task"                                   "${out}" "[ OK ] tray task: io.github.tyclab.tycswap.remote"

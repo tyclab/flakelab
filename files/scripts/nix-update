@@ -671,8 +671,11 @@ if [[ "${FLAKELAB_TARGET:-}" == wsl ]]; then
   if command -v flakelab > /dev/null 2>&1; then
     flakelab tray sync \
       || _say yellow "⚠ the Windows tray was not synced: its error precedes this line — retry: flakelab tray"
+    flakelab t3code-windows \
+      || _say yellow "⚠ the T3 Code Windows app was not synced: its error precedes this line — retry: flakelab t3code-windows"
   else
     _say yellow "⚠ flakelab is not on PATH, so the Windows tray was not synced — from a new shell: flakelab tray"
+    _say yellow "⚠ the T3 Code Windows sync was skipped too — from a new shell: flakelab t3code-windows"
   fi
 fi
 

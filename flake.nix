@@ -229,6 +229,164 @@
       };
       tycswapOverlay = _final: _prev: { inherit tycswap tycswapWindows; };
 
+      # T3 Code (github.com/pingdotgg/t3code), both builds from one upstream release,
+      # and not nixpkgs' `t3code`, which lags far behind. Each `sha256` is the hex
+      # digest the release page lists for its asset (SHA256SUMS lists the Linux one).
+      # checks.t3code and checks.t3code-windows fail on a stale hash.
+      t3codeRelease = {
+        version = "0.1.17";
+        linuxSha256 = "bf4f5fb427ccc44d980f67884252febc8f34f5902ac07734c1cac2b2b33f332e";
+        windowsSha256 = "f880fbfe8fad8b880a751d4e658ba4e6ca5a4a3129a3f3b3748a1181790263e1";
+      };
+      # The `t3` CLI and server: a Node single-executable application with its
+      # native addons beside it, kept as upstream lays it out, because `t3` loads
+      # them from its own directory.
+      t3code = pkgs.stdenv.mkDerivation {
+        pname = "t3code";
+        inherit (t3codeRelease) version;
+        src = pkgs.fetchurl {
+          url = "https://github.com/pingdotgg/t3code/releases/download/v${t3codeRelease.version}/t3-${t3codeRelease.version}-linux-x64.tar.gz";
+          sha256 = t3codeRelease.linuxSha256;
+        };
+        nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+        # libstdc++ and libgcc_s for t3 and the addons; the loader the speech
+        # backend's Vulkan library asks for, which falls back to the CPU without
+        # a GPU driver.
+        buildInputs = [
+          pkgs.stdenv.cc.cc.lib
+          pkgs.vulkan-loader
+        ];
+        dontConfigure = true;
+        dontBuild = true;
+        # A strip rewrites the ELF sections the application blob rides in.
+        dontStrip = true;
+        # The two musl copies of glibc addons are never loaded on a glibc system,
+        # and nixpkgs' glibc toolchain has no musl libc to patch them against.
+        installPhase = ''
+          runHook preInstall
+          rm -r node_modules/@yuuang/ffi-rs-linux-x64-musl node_modules/@koromix/koffi-linux-x64/musl_x64
+          mkdir -p "$out/libexec" "$out/bin"
+          cp -r . "$out/libexec/t3code"
+          ln -s ../libexec/t3code/t3 "$out/bin/t3"
+          runHook postInstall
+        '';
+        # Upstream's own archive check (scripts/smoke-cli-archive.ts) without a host
+        # Node or PATH, plus a terminal through the bundled node-pty in the serving
+        # process, as the server opens one.
+        doInstallCheck = true;
+        nativeInstallCheckInputs = [ pkgs.curl ];
+        installCheckPhase = ''
+          runHook preInstallCheck
+          export HOME="$TMPDIR/home"
+          mkdir -p "$HOME"
+          t3() { env -i HOME="$HOME" TMPDIR="$TMPDIR" "$@"; }
+          t3 "$out/bin/t3" --version | grep -F '${t3codeRelease.version}'
+          set +e
+          t3 "$out/bin/t3" __service-launcher 2> launcher.err
+          rc=$?
+          set -e
+          [ "$rc" = 1 ] && grep -q 'T3CODE_HOME is required' launcher.err
+          cat > pty-probe.cjs <<'EOF'
+          // In the serving process only, not in children that inherit NODE_OPTIONS.
+          delete process.env.NODE_OPTIONS;
+          const path = require("node:path");
+          const fs = require("node:fs");
+          const pty = require(path.join(path.dirname(process.execPath), "node_modules/node-pty"));
+          const term = pty.spawn("${pkgs.bash}/bin/sh", ["-c", "test -t 0 && test -t 1 && echo pty-ok"], {
+            cols: 80, rows: 24, env: {},
+          });
+          let out = "";
+          term.onData((data) => { out += data; });
+          term.onExit(({ exitCode }) => {
+            fs.writeFileSync(process.env.PTY_RESULT, exitCode === 0 && out.includes("pty-ok") ? "ok" : out);
+          });
+          EOF
+          t3 T3CODE_HOME="$HOME" T3CODE_TELEMETRY_ENABLED=false PTY_RESULT="$PWD/pty.result" \
+            NODE_OPTIONS="--require $PWD/pty-probe.cjs" \
+            "$out/bin/t3" serve --host 127.0.0.1 --port 47700 --no-browser > serve.log 2>&1 &
+          server=$!
+          for _ in $(seq 120); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:47700/)" = 200 ] && break
+            sleep 0.25
+          done
+          ready=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:47700/ || true)
+          for _ in $(seq 40); do [ -s pty.result ] && break; sleep 0.25; done
+          kill "$server"
+          wait "$server" || true
+          if [ "$ready" != 200 ] || [ "$(cat pty.result 2>/dev/null)" != ok ]; then
+            cat serve.log pty.result >&2 || true
+            echo "t3 serve answered $ready; terminal: $(cat pty.result 2>/dev/null)" >&2
+            exit 1
+          fi
+          runHook postInstallCheck
+        '';
+        meta = {
+          description = "T3 Code's t3 CLI and server";
+          homepage = "https://github.com/pingdotgg/t3code";
+          license = nixpkgs.lib.licenses.mit;
+          sourceProvenance = [ nixpkgs.lib.sourceTypes.binaryNativeCode ];
+          platforms = [ "x86_64-linux" ];
+          mainProgram = "t3";
+        };
+      };
+      # The Windows x64 desktop app. Upstream ships it only inside its NSIS
+      # installer (T3-Code-<version>-x64.zip is the macOS build): 7-Zip reads the
+      # installer as an archive and takes out the application payload, so the
+      # installer never runs. A layout the checks below do not recognise fails the
+      # build instead of syncing a broken copy to Windows.
+      t3codeWindows = pkgs.stdenvNoCC.mkDerivation {
+        pname = "t3code-windows";
+        inherit (t3codeRelease) version;
+        src = pkgs.fetchurl {
+          url = "https://github.com/pingdotgg/t3code/releases/download/v${t3codeRelease.version}/T3-Code-${t3codeRelease.version}-x64.exe";
+          sha256 = t3codeRelease.windowsSha256;
+        };
+        nativeBuildInputs = [
+          pkgs._7zz
+          pkgs.python3
+        ];
+        dontUnpack = true;
+        dontConfigure = true;
+        dontBuild = true;
+        dontFixup = true;
+        installPhase = ''
+          runHook preInstall
+          7zz x -bd -y -o"$TMPDIR/installer" "$src" '$PLUGINSDIR/app-64.7z' > /dev/null
+          7zz x -bd -y -o"$out" "$TMPDIR/installer/\$PLUGINSDIR/app-64.7z" > /dev/null
+          cd "$out"
+          for f in 'T3 Code (Beta).exe' resources/app.asar resources/server.asar \
+            resources/app-update.yml resources/wsl-runtime.tar.gz; do
+            [ -s "$f" ] || { echo "t3code-windows: $f missing from the installer's payload" >&2; exit 1; }
+          done
+          # A PE32+ image for x86-64, not the arm64 or ia32 build.
+          python3 -I -c '
+          import struct, sys
+          data = open(sys.argv[1], "rb").read(4096)
+          pe = struct.unpack_from("<I", data, 0x3C)[0]
+          machine, = struct.unpack_from("<H", data, pe + 4)
+          magic, = struct.unpack_from("<H", data, pe + 24)
+          sys.exit(0 if data[:2] == b"MZ" and data[pe:pe + 4] == b"PE\0\0" and machine == 0x8664 and magic == 0x20B else "not a PE32+ x86-64 image")
+          ' 'T3 Code (Beta).exe'
+          7zz l -slt 'T3 Code (Beta).exe' | grep -Fqx 'FileVersion: ${t3codeRelease.version}'
+          # The update feed is upstream's own; the flakelab launcher turns updates off.
+          for line in 'provider: github' 'owner: pingdotgg' 'repo: t3code'; do
+            grep -Fqx "$line" resources/app-update.yml
+          done
+          # The server runtime the app stages into WSL is the release's Linux CLI archive.
+          [ "$(sha256sum < resources/wsl-runtime.tar.gz | cut -d' ' -f1)" = ${t3codeRelease.linuxSha256} ]
+          [ "$(tr -d '\r\n' < resources/wsl-runtime.tar.gz.sha256)" = ${t3codeRelease.linuxSha256} ]
+          runHook postInstall
+        '';
+        meta = {
+          description = "T3 Code's Windows x64 desktop app, taken out of its installer";
+          homepage = "https://github.com/pingdotgg/t3code";
+          license = nixpkgs.lib.licenses.mit;
+          sourceProvenance = [ nixpkgs.lib.sourceTypes.binaryNativeCode ];
+          platforms = [ "x86_64-linux" ];
+        };
+      };
+      t3codeOverlay = _final: _prev: { inherit t3code t3codeWindows; };
+
       openspecPkg = openspec.packages.${system}.openspec;
       # Copy only the generated skills tree from the same pinned release and verify every
       # expected workflow skill exists at build time so an upstream rename fails in CI.
@@ -389,6 +547,7 @@
                         bubblewrapOverlay
                         rsyncOverlay
                         tycswapOverlay
+                        t3codeOverlay
                         openspecOverlay
                       ];
                     }
@@ -448,6 +607,8 @@
           system
           tycswap
           tycswapWindows
+          t3code
+          t3codeWindows
           openspecPkg
           openspecSkills
           resolveUserData

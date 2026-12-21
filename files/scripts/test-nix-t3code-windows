@@ -1,0 +1,514 @@
+#!/usr/bin/env zsh
+set -eu
+python3 - "${0:A:h}/nix-t3code-windows" <<'PY'
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPT = sys.argv.pop()
+EXE = 'T3 Code (Beta).exe'
+
+
+class SyncTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.profile = self.root / 'Windows User'
+        self.home = self.root / 'guest'
+        self.program = self.profile / 'AppData/Local/Programs/t3code-flakelab'
+        self.shortcut = self.profile / 'AppData/Roaming/Microsoft/Windows/Start Menu/Programs/T3 Code (flakelab).lnk'
+        self.state = self.home / '.local/state/flakelab/t3code-windows.json'
+        for path in [self.home, self.profile / 'AppData/Local', self.profile / 'AppData/Roaming']:
+            path.mkdir(parents=True)
+        self.pin = self.package('pin-1', {EXE: 'exe 1', 'resources/app.asar': 'app 1', 'resources/server.asar': 'server 1',
+                                          'locales/en-US.pak': 'locale', 'ffmpeg.dll': 'ffmpeg'})
+        stub = self.root / 'powershell'
+        stub.write_text('#!' + sys.executable + '''
+import json, os, sys, time
+from pathlib import Path
+a = sys.argv
+p = Path(a[a.index("-Shortcut")+1])
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text("shortcut:" + a[a.index("-Launcher")+1] + "|" + a[a.index("-Exe")+1])
+f = a[a.index("-File")+1]
+calls = Path(__file__).with_suffix(".calls")
+staged = calls.with_name("powershell.calls.new")
+staged.write_text((calls.read_text() if calls.exists() else "") + json.dumps([f, Path(f).read_text(), a[1:]]) + "\\n")
+os.replace(staged, calls)  # whole: a test that sees the file reads the complete record
+os.environ.get("FAKE_PS_HANG") and time.sleep(30)
+''')
+        stub.chmod(0o755)
+        convert = self.root / 'wslpath'
+        convert.write_text('#!' + sys.executable + '\nimport sys\nprint(sys.argv[2])\n')
+        convert.chmod(0o755)
+        self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.root), FLAKELAB_T3CODE_WINDOWS_CONFIGURED='1',
+                        FLAKELAB_T3CODE_WINDOWS_PROFILE=str(self.profile), FLAKELAB_T3CODE_WINDOWS_PACKAGE=str(self.pin),
+                        FLAKELAB_POWERSHELL_EXE=str(stub), FLAKELAB_WSLPATH=str(convert))
+        self.env.pop('FLAKELAB_T3CODE_TELEMETRY', None)
+
+    def package(self, name, files):
+        root = self.root / 'store' / name
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        return root
+
+    def run_sync(self, *args, code=0):
+        result = subprocess.run([sys.executable, SCRIPT, *args], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result
+
+    def tree(self):
+        return {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob('*') if p.is_file() and p.name != 'powershell.calls'}
+
+    def calls(self):
+        calls = self.root / 'powershell.calls'
+        return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
+    def test_not_configured_is_silent(self):
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        for args in [(), ('--dry-run',)]:
+            result = self.run_sync(*args)
+            self.assertEqual(result.stdout + result.stderr, '')
+        self.assertFalse(self.program.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_a_checkout_run_without_the_wrapper_refuses_and_removes_nothing(self):
+        self.run_sync()
+        before = self.tree()
+        del self.env['FLAKELAB_T3CODE_WINDOWS_CONFIGURED']
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        for args in [(), ('--dry-run',)]:
+            result = self.run_sync(*args, code=2)
+            self.assertIn('run it as flakelab t3code-windows', result.stderr)
+        self.assertEqual(before, self.tree())
+
+    def test_fresh_install_and_dry_run(self):
+        result = self.run_sync('--dry-run', code=1)
+        self.assertIn('would update ' + str(self.program) + ' to pin-1', result.stdout)
+        self.assertIn('would create shortcut ' + str(self.shortcut), result.stdout)
+        self.assertFalse(self.program.exists())
+        self.run_sync()
+        for rel in [EXE, 'resources/app.asar', 'resources/server.asar', 'locales/en-US.pak', 'ffmpeg.dll']:
+            self.assertEqual((self.program / rel).read_bytes(), (self.pin / rel).read_bytes())
+        self.assertEqual(list(self.program.rglob('*.flakelab-new*')), [])
+        launcher = (self.program / 't3code-flakelab.cmd').read_bytes().decode()
+        self.assertIn('\r\nset "T3CODE_DISABLE_AUTO_UPDATE=true"\r\n', launcher)
+        self.assertIn('\r\nset "T3CODE_TELEMETRY_ENABLED=false"\r\n', launcher)
+        self.assertTrue(launcher.endswith('start "" "%~dp0T3 Code (Beta).exe"\r\n'))
+        # The shortcut runs the launcher, never the bare exe; the app itself is not started.
+        self.assertEqual(self.shortcut.read_text(), f'shortcut:{self.program / "t3code-flakelab.cmd"}|{self.program / EXE}')
+        self.assertEqual(len(self.calls()), 1)
+        record = json.loads(self.state.read_text())
+        self.assertEqual(record['package'], str(self.pin))
+        self.assertEqual(record['files'][str(self.program / EXE)]['size'], len('exe 1'))
+        self.assertEqual(self.run_sync('--dry-run').stdout, 't3code-windows: current\n')
+
+    def test_second_sync_and_dry_run_change_nothing(self):
+        self.run_sync()
+        before = self.tree()
+        self.assertEqual(self.run_sync().stdout, 't3code-windows: current\n')
+        self.run_sync('--dry-run')
+        self.assertEqual(before, self.tree())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_version_upgrade_copies_only_what_changed(self):
+        self.run_sync()
+        kept = (self.program / 'ffmpeg.dll').stat().st_mtime_ns
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = str(self.package('pin-2', {
+            EXE: 'exe 2', 'resources/app.asar': 'app 2', 'resources/server.asar': 'server 2',
+            'ffmpeg.dll': 'ffmpeg', 'resources/new.dll': 'new'}))
+        self.assertIn('would update ' + str(self.program) + ' to pin-2', self.run_sync('--dry-run', code=1).stdout)
+        result = self.run_sync()
+        self.assertIn('remove ' + str(self.program / 'locales/en-US.pak'), result.stdout)
+        self.assertNotIn('ffmpeg.dll', result.stdout)
+        self.assertEqual((self.program / EXE).read_text(), 'exe 2')
+        self.assertEqual((self.program / 'resources/new.dll').read_text(), 'new')
+        self.assertFalse((self.program / 'locales').exists())
+        self.assertEqual((self.program / 'ffmpeg.dll').stat().st_mtime_ns, kept)
+        self.run_sync('--dry-run')
+
+    def test_a_changed_or_deleted_file_is_drift_and_repaired(self):
+        self.run_sync()
+        (self.program / 'resources/server.asar').write_text('damaged')
+        (self.program / 'ffmpeg.dll').unlink()
+        result = self.run_sync('--dry-run', code=1)
+        self.assertIn('would write ' + str(self.program / 'resources/server.asar'), result.stdout)
+        self.assertIn('would write ' + str(self.program / 'ffmpeg.dll'), result.stdout)
+        self.run_sync()
+        self.assertEqual((self.program / 'resources/server.asar').read_text(), 'server 1')
+        self.run_sync('--dry-run')
+
+    def test_changed_shortcut_is_recreated(self):
+        self.run_sync()
+        self.shortcut.write_text('pointed at the bare exe')
+        self.assertIn('would create shortcut', self.run_sync('--dry-run', code=1).stdout)
+        self.run_sync()
+        self.assertTrue(self.shortcut.read_text().startswith('shortcut:'))
+        self.run_sync('--dry-run')
+
+    def test_telemetry_opt_in_drops_only_the_telemetry_setting(self):
+        self.run_sync()
+        self.env['FLAKELAB_T3CODE_TELEMETRY'] = '1'
+        self.assertIn('would write ' + str(self.program / 't3code-flakelab.cmd'), self.run_sync('--dry-run', code=1).stdout)
+        self.run_sync()
+        launcher = (self.program / 't3code-flakelab.cmd').read_text()
+        self.assertNotIn('T3CODE_TELEMETRY_ENABLED', launcher)
+        self.assertIn('T3CODE_DISABLE_AUTO_UPDATE=true', launcher)
+        self.run_sync('--dry-run')
+
+    def lock(self):
+        """Windows refuses to open a running app's executable for writing."""
+        (self.program / EXE).chmod(0o444)
+        self.addCleanup(lambda: (self.program / EXE).exists() and (self.program / EXE).chmod(0o644))
+
+    def test_a_running_app_blocks_an_upgrade_before_anything_changes(self):
+        self.run_sync()
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = str(self.package('pin-2', {EXE: 'exe 2'}))
+        record, before = self.state.read_text(), self.tree()
+        self.lock()
+        result = self.run_sync(code=1)
+        self.assertIn('is in use. Close T3 Code, then retry flakelab t3code-windows.', result.stderr)
+        self.assertEqual((record, before), (self.state.read_text(), self.tree()))
+
+    def test_a_running_app_blocks_removal_and_keeps_the_record(self):
+        self.run_sync()
+        record = self.state.read_text()
+        self.lock()
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.assertIn('is in use', self.run_sync(code=1).stderr)
+        self.assertEqual(self.state.read_text(), record)
+        self.assertTrue(self.shortcut.exists())
+        (self.program / EXE).chmod(0o644)
+        self.run_sync()
+        self.assertFalse(self.program.exists())
+
+    def unmount(self, read_only):
+        """The profile as an unmounted /mnt/c shows it: gone, and under a directory nobody may write if read_only."""
+        hidden = self.root / 'mounted'
+        self.profile.rename(hidden)
+        if read_only:
+            self.root.chmod(0o555)
+
+        def remount():
+            self.root.chmod(0o755)
+            hidden.rename(self.profile)
+        return remount
+
+    def test_option_on_while_windows_is_unreachable_names_the_path(self):
+        remount = self.unmount(read_only=True)
+        try:
+            result = self.run_sync(code=1)
+        finally:
+            remount()
+        self.assertEqual(result.stderr, f't3code-windows: {self.profile} is unreachable, so nothing was synced; '
+                         'retry flakelab t3code-windows once it is reachable.\n')
+        self.assertFalse(self.program.exists())
+
+    def test_option_off_while_windows_is_unreachable_keeps_the_record(self):
+        self.run_sync()
+        record = self.state.read_text()
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        remount = self.unmount(read_only=False)
+        try:
+            result = self.run_sync(code=1)
+        finally:
+            remount()
+        self.assertIn('the ownership record is kept, and the next run removes them', result.stderr)
+        self.assertEqual(self.state.read_text(), record)
+        self.run_sync()
+        self.assertFalse(self.program.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_an_unowned_file_in_the_way_is_refused_and_left_alone(self):
+        (self.program / 'resources').mkdir(parents=True)
+        (self.program / 'resources/app.asar').write_text('someone else')
+        result = self.run_sync(code=1)
+        self.assertIn('exists and flakelab did not write it', result.stderr)
+        self.assertEqual((self.program / 'resources/app.asar').read_text(), 'someone else')
+        self.assertFalse((self.program / EXE).exists())
+        self.assertFalse(self.state.exists())
+
+    def test_turning_it_off_removes_only_what_flakelab_wrote(self):
+        self.run_sync()
+        (self.program / 'notes.txt').write_text('mine')
+        (self.program / 'resources/app.asar').write_text('user edit')
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        dry = self.run_sync('--dry-run', code=1).stdout
+        self.assertIn('would remove ' + str(self.program / EXE), dry)
+        self.assertNotIn('app.asar', dry)
+        result = self.run_sync()
+        self.assertIn('keep ' + str(self.program / 'resources/app.asar'), result.stdout)
+        self.assertEqual(sorted(str(p.relative_to(self.program)) for p in self.program.rglob('*') if p.is_file()),
+                         ['notes.txt', 'resources/app.asar'])
+        self.assertFalse(self.shortcut.exists())
+        self.assertFalse(self.state.exists())
+        # Once off and clean, a retry has nothing to do.
+        self.assertEqual(self.run_sync().stdout + self.run_sync('--dry-run').stdout, '')
+
+    def test_a_record_naming_another_path_is_refused(self):
+        self.run_sync()
+        victim = self.profile / 'Documents/thesis.docx'
+        victim.parent.mkdir()
+        victim.write_text('precious')
+        record = json.loads(self.state.read_text())
+        record['files'][str(victim)] = {'sha256': None}
+        self.state.write_text(json.dumps(record))
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.assertIn('outside the managed paths', self.run_sync(code=1).stderr)
+        self.assertEqual(victim.read_text(), 'precious')
+        self.assertTrue((self.program / EXE).exists())
+
+    def test_a_linked_program_folder_is_refused(self):
+        self.run_sync()
+        moved = self.root / 'elsewhere'
+        self.program.rename(moved)
+        self.program.symlink_to(moved)
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.assertIn('is a link', self.run_sync(code=1).stderr)
+        self.assertTrue((moved / EXE).exists())
+        self.assertTrue(self.state.exists())
+
+    def test_an_interrupted_upgrade_is_finished_by_a_retry(self):
+        self.run_sync()
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = str(self.package('pin-2', {
+            EXE: 'exe 2', 'resources/app.asar': 'app 2', 'resources/server.asar': 'server 2',
+            'locales/en-US.pak': 'locale', 'ffmpeg.dll': 'ffmpeg'}))
+        (self.program / 'resources').chmod(0o555)
+        try:
+            self.run_sync(code=1)
+        finally:
+            (self.program / 'resources').chmod(0o755)
+        self.assertEqual((self.program / EXE).read_text(), 'exe 2')
+        self.assertEqual((self.program / 'resources/app.asar').read_text(), 'app 1')
+        self.run_sync('--dry-run', code=1)
+        self.run_sync()
+        self.assertEqual((self.program / 'resources/app.asar').read_text(), 'app 2')
+        self.assertEqual(list(self.program.rglob('*.flakelab-new*')), [])
+        self.run_sync('--dry-run')
+
+    def stage(self, path, data):
+        """What a kill during a write leaves: the record names the staging copy and the bytes to come."""
+        record = json.loads(self.state.read_text())
+        entry = record['files'].setdefault(str(path), {})
+        entry['pending'] = hashlib.sha256(data.encode()).hexdigest()
+        entry['staging'] = str(path.with_name(f'{path.stem}.0123456789abcdef.flakelab-new{path.suffix}'))
+        self.state.write_text(json.dumps(record))
+        return Path(entry['staging'])
+
+    def test_a_run_killed_before_its_rename_is_finished_by_a_retry(self):
+        self.run_sync()
+        dll = self.program / 'ffmpeg.dll'
+        dll.write_text('damaged')
+        staging = self.stage(dll, 'ffmpeg')
+        staging.write_text('half')
+        dry = self.run_sync('--dry-run', code=1).stdout
+        self.assertIn('would remove ' + str(staging), dry)
+        self.assertIn('would write ' + str(dll), dry)
+        self.run_sync()
+        self.assertFalse(staging.exists())
+        self.assertEqual(dll.read_text(), 'ffmpeg')
+        self.run_sync('--dry-run')
+
+    def test_a_run_killed_after_its_rename_owns_only_the_bytes_it_wrote(self):
+        self.run_sync()
+        new, other = self.program / 'resources/new.dll', self.program / 'resources/other.dll'
+        new.write_text('new')
+        self.stage(new, 'new')
+        # Pending too, but what is there now is not what that run was writing.
+        other.write_text('someone else')
+        self.stage(other, 'other')
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = str(self.package('pin-2', {
+            EXE: 'exe 1', 'resources/app.asar': 'app 1', 'resources/server.asar': 'server 1', 'locales/en-US.pak': 'locale',
+            'ffmpeg.dll': 'ffmpeg', 'resources/new.dll': 'new', 'resources/other.dll': 'other'}))
+        self.assertIn(f'{other} exists and flakelab did not write it', self.run_sync(code=1).stderr)
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.assertIn('remove ' + str(new), self.run_sync().stdout)
+        self.assertEqual([str(p.relative_to(self.program)) for p in self.program.rglob('*') if p.is_file()], ['resources/other.dll'])
+        self.assertFalse(self.state.exists())
+
+    def test_unowned_files_beside_managed_ones_are_left_alone(self):
+        # A file or a link with a staging-like name is not flakelab's: never written, never removed.
+        sentinel = self.root / 'sentinel'
+        sentinel.write_text('theirs')
+        self.program.mkdir(parents=True)
+        (self.program / 'ffmpeg.dll.flakelab-new').write_text('mine')
+        (self.program / (EXE + '.flakelab-new')).symlink_to(sentinel)
+        self.run_sync()
+        self.assertEqual((self.program / 'ffmpeg.dll').read_text(), 'ffmpeg')
+        self.assertFalse((self.program / EXE).is_symlink())
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.run_sync()
+        self.assertFalse((self.program / EXE).exists())
+        self.assertEqual((self.program / 'ffmpeg.dll.flakelab-new').read_text(), 'mine')
+        self.assertTrue((self.program / (EXE + '.flakelab-new')).is_symlink())
+        self.assertEqual(sentinel.read_text(), 'theirs')
+
+    def test_a_link_at_a_managed_file_is_refused_not_written_through(self):
+        self.run_sync()
+        sentinel = self.root / 'sentinel'
+        sentinel.write_text('theirs')
+        launcher = self.program / 't3code-flakelab.cmd'
+        launcher.unlink()
+        launcher.symlink_to(sentinel)
+        self.env['FLAKELAB_T3CODE_TELEMETRY'] = '1'
+        self.assertIn(f'{launcher} is a link', self.run_sync(code=1).stderr)
+        self.assertEqual(sentinel.read_text(), 'theirs')
+        launcher.unlink()
+        self.shortcut.unlink()
+        self.shortcut.symlink_to(sentinel)
+        self.assertIn(f'{self.shortcut} is a link', self.run_sync(code=1).stderr)
+        self.assertEqual(sentinel.read_text(), 'theirs')
+
+    def test_removal_compares_digests_not_size_and_mtime(self):
+        self.run_sync()
+        dll = self.program / 'ffmpeg.dll'
+        st = dll.stat()
+        dll.write_text('FFMPEG')
+        os.utime(dll, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.assertNotIn('ffmpeg.dll', self.run_sync('--dry-run', code=1).stdout)
+        self.assertIn('keep ' + str(dll), self.run_sync().stdout)
+        self.assertEqual(dll.read_text(), 'FFMPEG')
+
+    def test_an_interrupted_upgrade_claims_no_file_it_did_not_write(self):
+        self.run_sync()
+        server = self.program / 'resources/server.asar'
+        server.write_text('my edit')
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = str(self.package('pin-2', {
+            EXE: 'exe 2', 'resources/app.asar': 'app 2', 'resources/server.asar': 'server 2',
+            'locales/en-US.pak': 'locale 2', 'ffmpeg.dll': 'ffmpeg'}))
+        locales, moved = self.program / 'locales', self.root / 'moved-locales'
+        locales.rename(moved)
+        locales.symlink_to(moved)
+        self.assertIn('is a link', self.run_sync(code=1).stderr)
+        locales.unlink()
+        moved.rename(locales)
+        self.assertEqual(server.read_text(), 'my edit')
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.assertIn('keep ' + str(server), self.run_sync().stdout)
+        self.assertEqual(server.read_text(), 'my edit')
+        self.assertEqual(sorted(str(p.relative_to(self.program)) for p in self.program.rglob('*') if p.is_file()),
+                         ['resources/server.asar'])
+
+    def test_an_unreachable_appdata_root_is_an_error_not_an_empty_tree(self):
+        self.run_sync()
+        record = self.state.read_text()
+        roaming, hidden = self.profile / 'AppData/Roaming', self.root / 'hidden-roaming'
+        roaming.rename(hidden)
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        try:
+            result = self.run_sync(code=1)
+        finally:
+            hidden.rename(roaming)
+        self.assertIn(f'{roaming} is unreachable', result.stderr)
+        self.assertEqual(self.state.read_text(), record)
+        self.assertTrue((self.program / EXE).exists())
+        self.run_sync()
+        self.assertFalse(self.shortcut.exists())
+        self.assertFalse(self.program.exists())
+
+    def test_a_record_naming_another_directory_is_refused(self):
+        self.run_sync()
+        victim = self.profile / 'Documents/empty'
+        victim.mkdir(parents=True)
+        record = json.loads(self.state.read_text())
+        record['directories'].append(str(victim))
+        self.state.write_text(json.dumps(record))
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.assertIn('outside the managed paths', self.run_sync(code=1).stderr)
+        self.assertTrue(victim.is_dir())
+        self.assertTrue((self.program / EXE).exists())
+
+    def test_a_missing_or_unreadable_package_is_an_error_not_an_empty_one(self):
+        self.run_sync()
+        broken = self.package('pin-2', {EXE: 'exe 2', 'resources/app.asar': 'app 2'})
+        before = (self.tree(), self.state.read_text())
+        (broken / 'resources').chmod(0)
+        try:
+            for package in [self.root / 'store/absent', broken]:
+                self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = str(package)
+                for args in [(), ('--dry-run',)]:
+                    self.assertIn(str(package), self.run_sync(*args, code=1).stderr)
+        finally:
+            (broken / 'resources').chmod(0o755)
+        self.assertEqual(before, (self.tree(), self.state.read_text()))
+
+    def test_runs_wait_for_each_other(self):
+        lock = self.state.with_name('t3code-windows.lock')
+        lock.parent.mkdir(parents=True)
+        with open(lock, 'a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertIn('another flakelab t3code-windows run is in progress', self.run_sync('--dry-run', code=1).stderr)
+            sync = subprocess.Popen([sys.executable, SCRIPT], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(lambda: sync.poll() is None and sync.kill())
+            # Printed before it blocks, so reading it is the synchronization.
+            self.assertIn('waiting for another flakelab t3code-windows run', sync.stderr.readline())
+            self.assertFalse(self.program.exists())
+        out, err = sync.communicate(timeout=60)
+        self.assertEqual(sync.returncode, 0, out + err)
+        self.assertEqual((self.program / EXE).read_text(), 'exe 1')
+
+    def test_a_moved_windows_profile_moves_the_app(self):
+        self.run_sync()
+        (self.program / 'notes.txt').write_text('mine')
+        moved = self.root / 'Moved User'
+        for path in [moved / 'AppData/Local', moved / 'AppData/Roaming']:
+            path.mkdir(parents=True)
+        self.env['FLAKELAB_T3CODE_WINDOWS_PROFILE'] = str(moved)
+        program = moved / 'AppData/Local/Programs/t3code-flakelab'
+        shortcut = moved / 'AppData/Roaming/Microsoft/Windows/Start Menu/Programs/T3 Code (flakelab).lnk'
+        dry = self.run_sync('--dry-run', code=1).stdout
+        self.assertIn('would remove ' + str(self.program / EXE), dry)
+        self.assertIn('would update ' + str(program) + ' to pin-1', dry)
+        self.run_sync()
+        self.assertEqual((program / EXE).read_text(), 'exe 1')
+        self.assertEqual(shortcut.read_text(), f'shortcut:{program / "t3code-flakelab.cmd"}|{program / EXE}')
+        self.assertFalse((self.program / EXE).exists())
+        self.assertFalse(self.shortcut.exists())
+        self.assertEqual((self.program / 'notes.txt').read_text(), 'mine')
+        self.assertEqual(json.loads(self.state.read_text())['roots'][0], str(moved))
+        self.assertEqual(self.run_sync('--dry-run').stdout, 't3code-windows: current\n')
+
+    def test_shortcut_script_runs_from_a_copy_on_the_windows_drive(self):
+        self.run_sync()
+        copy, text, argv = self.calls()[0]
+        self.assertTrue(Path(copy).is_relative_to(self.profile / 'AppData/Local/Temp'), copy)
+        self.assertEqual(text, Path(SCRIPT).with_name('t3code-windows-shortcut.ps1').read_text())
+        self.assertFalse(Path(copy).exists())
+        self.assertRegex(Path(copy).name, r'^flakelab-t3code-windows-shortcut-[a-z0-9_]{8}\.ps1$')
+        self.assertIn('-ExecutionPolicy', argv)
+
+    def test_a_run_stopped_with_term_removes_the_copy_and_keeps_the_record(self):
+        self.env['FAKE_PS_HANG'] = '1'
+        calls = self.root / 'powershell.calls'
+        sync = subprocess.Popen([sys.executable, SCRIPT], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for _ in range(100):
+            if calls.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(calls.exists(), 'PowerShell never ran')
+        copy = Path(self.calls()[0][0])
+        sync.terminate()
+        out, _ = sync.communicate(timeout=20)
+        self.assertEqual(sync.returncode, 128 + signal.SIGTERM, out)
+        self.assertFalse(copy.exists())
+        self.assertTrue(str(self.program / EXE) in json.loads(self.state.read_text())['files'])
+        self.env.pop('FAKE_PS_HANG')
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.run_sync()
+        self.assertFalse(self.program.exists())
+        self.assertFalse(self.shortcut.exists())
+
+
+unittest.main()
+PY

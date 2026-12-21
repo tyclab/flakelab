@@ -10,6 +10,8 @@
   system,
   tycswap,
   tycswapWindows,
+  t3code,
+  t3codeWindows,
   openspecPkg,
   openspecSkills,
   resolveUserData,
@@ -82,6 +84,12 @@ in
   # a stale hash fails here, not on a box's `flakelab update`.
   inherit tycswap;
   tycswap-windows = tycswapWindows;
+  # The pinned T3 Code builds, passed in from flake.nix: bare `pkgs.t3code` here is
+  # nixpkgs' own, a much older release. Each fails on a stale hash, the CLI on its
+  # install check, the Windows app on a payload it does not recognise.
+  inherit t3code;
+  t3code-windows = t3codeWindows;
+  nix-t3code-windows = suiteCheckWith [ pkgs.python3 ] "nix-t3code-windows";
   # The pinned OpenSpec CLI builds from its upstream flake and ships the expected skill tree.
   openspec = openspecPkg;
   openspec-skills-source = openspecSkills;
@@ -1940,6 +1948,111 @@ in
     assert builtins.isString wsl.system.build.toplevel.drvPath;
     assert builtins.isString vm.system.build.toplevel.drvPath;
     pkgs.runCommandLocal "flakelab-check-targets" { } "touch $out";
+
+  # T3 Code's three options: off, neither package is in either system; each option adds
+  # only its own part; proxmox-vm refuses the Windows app; the rest of the home is unchanged.
+  t3code-options =
+    let
+      inherit (nixpkgs) lib;
+      wslSys = self.nixosConfigurations.default;
+      vmSys = self.nixosConfigurations.proxmox-vm;
+      withT3 = sys: options: sys.extendModules { modules = [ { flakelab = options; } ]; };
+      # Both packages made to throw: a system that still evaluates references neither.
+      poisoned =
+        sys:
+        sys.extendModules {
+          modules = [
+            {
+              nixpkgs.overlays = lib.mkAfter [
+                (_: _: {
+                  t3code = throw "t3code is in a system that did not ask for it";
+                  t3codeWindows = throw "t3codeWindows is in a system that did not ask for it";
+                })
+              ];
+            }
+          ];
+        };
+      drv = sys: sys.config.system.build.toplevel.drvPath;
+      hm = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
+      hasT3 = sys: builtins.any (p: (p.drvPath or "") == t3code.drvPath) (hm sys).home.packages;
+      # Every other package of the home. The flakelab CLI's wrappers name the options, and
+      # hm-session-vars.sh carries the telemetry variable, asserted on its own below.
+      others =
+        sys:
+        map (p: p.drvPath) (
+          builtins.filter (
+            p:
+            !(builtins.elem (p.name or "") [
+              "flakelab"
+              "hm-session-vars.sh"
+            ])
+            && p.drvPath != t3code.drvPath
+          ) (hm sys).home.packages
+        );
+      telemetryVar = sys: (hm sys).home.sessionVariables.T3CODE_TELEMETRY_ENABLED or null;
+      telemetryLine =
+        sys: lib.hasInfix "export T3CODE_TELEMETRY_ENABLED=false" (hm sys).programs.zsh.envExtra;
+      scriptsOf =
+        sys:
+        import ./scripts.nix {
+          inherit (sys) pkgs;
+          cfg = sys.config.flakelab;
+        };
+      wrapper = sys: name: (scriptsOf sys).${name}.text;
+      windowsPackage =
+        sys:
+        lib.hasInfix "FLAKELAB_T3CODE_WINDOWS_PACKAGE=${builtins.unsafeDiscardStringContext t3codeWindows.outPath}\n" (
+          wrapper sys "nix-t3code-windows"
+        );
+      noWindowsPackage =
+        sys: lib.hasInfix "FLAKELAB_T3CODE_WINDOWS_PACKAGE=''\n" (wrapper sys "nix-t3code-windows");
+      telemetryOptIn =
+        sys: lib.hasInfix "FLAKELAB_T3CODE_TELEMETRY=1\n" (wrapper sys "nix-t3code-windows");
+      cli = withT3 wslSys { installT3Code = true; };
+      desktop = withT3 wslSys { installT3CodeWindowsApp = true; };
+      both = withT3 wslSys {
+        installT3Code = true;
+        installT3CodeWindowsApp = true;
+      };
+      telemetry = withT3 wslSys {
+        installT3Code = true;
+        installT3CodeWindowsApp = true;
+        t3codeTelemetry = true;
+      };
+      vmCli = withT3 vmSys { installT3Code = true; };
+      vmDesktop = withT3 vmSys { installT3CodeWindowsApp = true; };
+    in
+    # Off by default: the systems evaluate to the same derivation with both packages poisoned.
+    assert drv (poisoned wslSys) == drv wslSys;
+    assert drv (poisoned vmSys) == drv vmSys;
+    assert !(hasT3 wslSys) && telemetryVar wslSys == null && !(telemetryLine wslSys);
+    assert noWindowsPackage wslSys && noWindowsPackage vmSys;
+    assert lib.hasInfix "FLAKELAB_INSTALL_T3CODE=false\n" (wrapper wslSys "nix-doctor");
+    # The CLI alone: the package, telemetry off in both shells, no Windows app.
+    assert hasT3 cli && telemetryVar cli == "false" && telemetryLine cli;
+    # The poison works: a system that does use a package fails with it.
+    assert noWindowsPackage cli && !(builtins.tryEval (drv (poisoned cli))).success;
+    assert !(builtins.tryEval (drv (poisoned desktop))).success;
+    assert lib.hasInfix "FLAKELAB_INSTALL_T3CODE=true\n" (wrapper cli "nix-doctor");
+    # The Windows app alone: synced from the pinned package, and nothing in the distro's shells.
+    assert !(hasT3 desktop) && telemetryVar desktop == null && !(telemetryLine desktop);
+    assert windowsPackage desktop && !(telemetryOptIn desktop);
+    # Both, and telemetry allowed: no variable is set, and the launcher leaves it out.
+    assert hasT3 both && windowsPackage both && telemetryVar both == "false";
+    assert hasT3 telemetry && telemetryVar telemetry == null && !(telemetryLine telemetry);
+    assert telemetryOptIn telemetry;
+    # The CLI is fine on any target; the Windows app needs a Windows host.
+    assert hasT3 vmCli && builtins.isString (drv vmCli);
+    assert !(builtins.tryEval (drv vmDesktop)).success;
+    # The agent wrappers, tycswap, the PATH order and flakelab sessions stay as they were.
+    assert others both == others wslSys && others telemetry == others wslSys;
+    assert (hm both).home.sessionPath == (hm wslSys).home.sessionPath;
+    assert (scriptsOf both).claude-sessions.drvPath == (scriptsOf wslSys).claude-sessions.drvPath;
+    pkgs.runCommandLocal "flakelab-check-t3code-options" { } ''
+      # On PATH the package puts `t3` and nothing else, so it shadows no other command.
+      test "$(ls ${t3code}/bin)" = t3
+      touch $out
+    '';
 
   # The activation record flakelab-switch-result reads: the snippet must run last
   # in both systems, and the generated text - run under the activation script's
