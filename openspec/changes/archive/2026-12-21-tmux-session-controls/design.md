@@ -45,37 +45,49 @@ modules (`claude_lane.py`, `agy_lane.py`, `codex_threads.py`, `open_tab.py`, `se
 
 1. **Extract backend-independent transport and utility modules.**
    - `files/scripts/lib/session_common.py`: `Refusal`, `clean_agent_env` (capturing caller identity
-     first, then stripping parent/stale `TMUX`, `TMUX_PANE`, `HOLD`, `FAMILY`, and current-pin
-     `TYCSWAP_START_RETURN`, while keeping child tmux coordinates and deliberate provider settings),
-     per-lane lock/serialization helpers, and content-free delivery-edge ledger (`count`, `last`,
-     `steer`) so `session_map.py` keeps message-edge provenance without Herdr.
+     first, then stripping parent/stale `TMUX`, `TMUX_PANE`, `HOLD`, `FAMILY`, current-pin
+     `TYCSWAP_START_RETURN` and the tycswap-inherited `CLAUDE_SECURESTORAGE_CONFIG_DIR`, while
+     keeping child tmux coordinates and deliberate provider settings; a tmux server that
+     `flakelab sessions` starts gets the same environment), and the content-free delivery-edge
+     ledger (`count`, `last`, `steer`, kept in a window's `@flakelab_messages`) so `session_map.py`
+     keeps message-edge provenance without Herdr. The per-lane lock is zsh's `zsystem flock` in
+     `claude-sessions` and `claude-wake-parked`, its only takers, on one file per lane under
+     `$XDG_RUNTIME_DIR/flakelab-sessions`.
    - `files/scripts/lib/claude_inbox.py`: native Claude Unix inbox client extracted from
      `herdr_claude.py:24-64,204-245` preserving single-registry-row lookup (resolving the actual
      profile registry at `claude-sessions:1425-1435`), owned direct socket check, peer UID/PID and
      process-start check, `next`/`now` priorities, explicit refusal when waiting for approval or
      wrong ownership, and strict ban on keyboard retry after an uncertain post-submit error.
-   - `files/scripts/lib/codex_threads.py`: restore direct app-server `send`/`steer` (`turn/start`
-     idle, `turn/steer` with one `expectedTurnId` working), `compact` (`thread/compact/start` after
-     second idle check), `--wait`, cold daemon startup, pre-window trust, and `--close --force`
-     interrupt + background cleanup + revalidation.
+   - `files/scripts/lib/codex_threads.py`: restore direct app-server `send`/`steer` (the thread's
+     state decides for both, as in the Herdr adapter: `turn/start` idle, `turn/steer` with one
+     `expectedTurnId` working), `compact` (`thread/compact/start` after second idle check),
+     `--wait`, cold daemon startup, pre-window trust, and `--close --force` interrupt + background
+     cleanup + revalidation.
+   - Claude `--send`/`--steer` go only through the inbox: a Claude without `messagingSocketPath` is
+     refused, never typed into. Typing (with the faint-SGR filter of `lib/claude_input.zsh`) stays
+     for `/compact`, `/exit` and the wake's fallback.
 
 2. **Safe unique targeting and consistent managed marks across CLI and web.**
-   Ensure plain `--start`, prompted `--start`, restored views, and `web.py` launches write complete
-   `@flakelab_session` marks passing launch-command verification (`claude-sessions:1398-1410,1530-1555`).
-   Resolve targets strictly by unique verified server/socket + window/pane + PID/start + live native
-   conversation (accounting for Codex in-client thread switches, respawns, and splits; keeping a
-   window handle while native ID is still unknown; refusing ambiguous or missing matches). Keep
-   `--close --force`/`--archive` refused for Claude and `agy`.
+   Ensure plain `--start`, prompted `--start`, restored views, and `web.py` launches (which go
+   through `claude-sessions --start`) write complete `@flakelab_session` marks passing
+   launch-command verification: `claude:<id>` for every Claude start, `agy:`/`agy:<id>`, the bare
+   id for a prompted Codex start and `codex:` for a plain one, whose id stays unknown. Resolve a
+   target to one window by id or by the one mark naming it, refusing ambiguous, unmarked or missing
+   matches; check the native process by PID/start before typing; send Claude and Codex messages to
+   the conversation id through the native transport, so a thread switched inside a Codex client
+   does not redirect them. Keep `--close --force`/`--archive` refused for Claude and `agy`.
 
 3. **Harden `claude-wake-parked` and `agy` two-phase launch on `tmux` before cutover.**
    - `claude-wake-parked`: bind suppression and eligibility to `(session_id, pid, start_time)` rather
      than bare tmux pane ID, honor held restores (no automatic wake of a held session before
      explicit input), and re-check turn/login/reset state immediately before waking to prevent races
      with manual sends.
-   - `agy_lane.py`: strip/reject raw conflicting `--remote-control` flags, bind exact PID/start,
-     wait for empty safe prompt, prevent double first sends before session ID appears, re-check
-     pane state after paste and before Enter, undo only unchanged working markers, preserve idle
-     `/compact`, and keep explicit mid-turn `--steer` refusal.
+   - `agy_lane.py`: with Remote Control on (agy then drops `-i`), start without the prompt, bind
+     exact PID/start, wait for the empty safe prompt, type the first prompt once after the session
+     ID appears, re-check pane state after paste and before Enter, and undo only unchanged working
+     markers; without Remote Control `-i` carries it. Reject a raw `--remote-control` beside a raw
+     `-i`, preserve idle `/compact`, and refuse `--steer` always: agy takes a message only while
+     idle.
 
 4. **Decouple `session_map.py` and keep `/api/agents` projection explicit.**
    Reuse tmux enumeration in `session_map.py`, gate Herdr enrichment and Herdr save reads strictly
@@ -85,11 +97,13 @@ modules (`claude_lane.py`, `agy_lane.py`, `codex_threads.py`, `open_tab.py`, `se
    projection) explicitly. Preserve standard, `sessions/*/projects`, and group profile discovery.
 
 5. **Fix Windows Terminal socket propagation and test ownership.**
-   Pass custom tmux socket (`-L`/`-S`) through `open_tab.py` / `claude-sessions:1045-1092`, target
-   exact grouped view without duplicating child processes on WT failure, keep title sanitization
-   and hex-encoded argv, and port `test-herdr-claude.py` + `testdata/herdr/claude-input-paints.json`
+   The tab `claude-sessions --open` hands `open_tab.py` runs `tmux -S <socket> attach-session -t
+=<view>`, the socket read from the server that holds the view (`open_tab.py` itself is
+   unchanged); a WT failure removes the view, never the window. Keep title sanitization and
+   hex-encoded argv, and port `test-herdr-claude.py` + `testdata/herdr/claude-input-paints.json`
    cases plus independent `test_session_map.py` / `test_agy_lane.py` registrations in `Makefile` and
-   `nix/checks.nix` now.
+   `nix/checks.nix` now. `test-claude-selection.py` stays in `test-herdr-sessions`:
+   `claude_selection.py` serves only `herdr_claude.py`.
 
 ## Risks / Trade-offs
 

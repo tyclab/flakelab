@@ -16,8 +16,8 @@ selectable during the cross-host rollout bridge.
 - Extract vendor-native transports and shared helpers out of `herdr_*` into backend-independent
   modules under `files/scripts/lib/` so `tmux` mode never imports `herdr_core` or `herdr_sessions`:
   - `session_common.py`: `Refusal`, `clean_agent_env` (sanitizing `TMUX`, `TMUX_PANE`, `HOLD`,
-    `FAMILY`, and `TYCSWAP_START_RETURN` on current pins while preserving child tmux coordinates
-    and deliberate provider settings), and shared state/delivery helpers.
+    `FAMILY`, `TYCSWAP_START_RETURN` on current pins and the tycswap-inherited login link while
+    preserving child tmux coordinates and deliberate provider settings), and the delivery ledger.
   - `claude_inbox.py`: native Claude Unix inbox socket delivery (`messagingSocketPath`) with
     registry/socket/UID/PID/start verification, `next`/`now` priorities, explicit non-retry on
     uncertain post-submit outcomes, and separate idle `/compact`.
@@ -43,8 +43,8 @@ selectable during the cross-host rollout bridge.
     content-free message-delivery edge bookkeeping (`count`, `last`, `steer`), keep `/api/agents`
     (`agent_explorer.py`) projection explicit, and register independent map/agy tests in `Makefile`
     and `nix/checks.nix` before `remove-herdr` deletes `test-herdr-sessions`.
-  - Fix custom tmux socket propagation and exact grouped-view targeting in `open_tab.py` /
-    `claude-sessions` for Windows Terminal views while keeping headless `tmux attach` intact and
+  - Fix custom tmux socket propagation and exact grouped-view targeting in `claude-sessions` for
+    Windows Terminal views while keeping headless `tmux attach` intact and
     preserving standard, `sessions/*/projects`, and group Claude profile transcript discovery.
 - Keep `sessionsBackend = "herdr"` selectable during the bridge window.
 
@@ -63,9 +63,13 @@ None.
 ## Impact
 
 - Scripts and libraries: `files/scripts/claude-sessions`, `files/scripts/claude-wake-parked`,
-  `files/scripts/lib/{session_common.py,claude_inbox.py,codex_threads.py,claude_lane.py,agy_lane.py,session_map.py,agent_explorer.py,open_tab.py,web.py,claude_input.zsh}`.
-- Tests and build: `files/scripts/test-claude-sessions`, `files/scripts/lib/test_agy_lane.py`,
-  `files/scripts/lib/test_session_map.py`, `files/scripts/test-claude-wake-parked`,
-  `files/scripts/test-web`, `Makefile`, `nix/scripts.nix`, `nix/checks.nix`.
+  `files/scripts/lib/{session_common.py,claude_inbox.py,codex_threads.py,claude_lane.py,agy_lane.py,session_map.py}`
+  and the Herdr modules that now import from them; `agent_explorer.py`, `open_tab.py`, `web.py` and
+  `claude_input.zsh` needed no change.
+- Tests and build: `files/scripts/test-claude-sessions`, `files/scripts/lib/test-sessions-tmux.py`,
+  `files/scripts/lib/test_agy_lane.py`, `files/scripts/lib/test_session_map.py`,
+  `files/scripts/test-session-map`, `files/scripts/test-claude-wake-parked`, `files/scripts/test-web`,
+  `Makefile`, `nix/scripts.nix`, `nix/checks.nix`.
+- Docs: `docs/agents/cli-development.md` and `known-issues.md` describe the tmux controls.
 - Backward compatibility: `sessionsBackend = "herdr"` remains selectable and functional until
   `remove-herdr` lands after all overlays migrate.

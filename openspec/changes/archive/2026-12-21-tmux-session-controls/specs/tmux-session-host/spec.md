@@ -33,10 +33,17 @@ Under `FLAKELAB_SESSIONS_BACKEND=tmux`, `claude-sessions`, `claude-wake-parked`,
 ### Requirement: Cross-vendor spawning enforces unique targeting, profile isolation, and close safety
 
 Any running vendor session (Claude, Codex, `agy`) or non-interactive caller SHALL be able to start,
-inspect, message, compact, and close child sessions of any vendor on `tmux` with unique verified
-targeting (server/socket, window/pane, PID/start, current native conversation), serialized
-wake/send/compact/close operations, sanitized parent environment, and preserved per-tool
+inspect, message, compact, and close child sessions of any vendor on `tmux` with unique targeting,
+wake/send/compact/close serialized per lane, a sanitized parent environment, and preserved per-tool
 `--close --force`/`--archive` rules.
+
+#### Scenario: A control resolves its target to one window and one process
+
+- **WHEN** a control names a window id or a conversation id
+- **THEN** it acts on the one window of the tmux server it runs against with that id or with the
+  one `@flakelab_session` mark naming the conversation, checks the native process by PID/start
+  before anything is typed, and sends Claude and Codex messages to the conversation id through the
+  native transport
 
 #### Scenario: Nested Claude parent spawns a child without inheriting managed profile as explicit
 
@@ -44,7 +51,8 @@ wake/send/compact/close operations, sanitized parent environment, and preserved 
   or start-return variables runs `flakelab sessions --start claude` without explicit profile flags
 - **THEN** `claude_lane.py` captures caller identity, sanitizes parent/stale server context before
   placement, resolves the managed launcher and placement broker, and starts the child cleanly
-  without disturbing sibling windows
+  without disturbing sibling windows; neither the child nor a tmux server the start brings up
+  carries the caller's identity, tycswap start marks or inherited tycswap login link
 
 #### Scenario: Ambiguous target or unsupported force close is refused safely
 
@@ -61,11 +69,17 @@ wake/send/compact/close operations, sanitized parent environment, and preserved 
 
 ### Requirement: Claude and Codex use verified native transports on tmux
 
-On `tmux`, Claude `--send`/`--steer` SHALL prefer the verified Unix inbox socket (checking registry
-row, direct socket ownership, peer UID/PID, start, and state; `next`/`now` priorities; NEVER
-keyboard-retrying uncertain post-submit errors; guarded faint-SGR idle fallback) plus idle
-`/compact`. Codex SHALL use `codex_threads.py` RPC (`turn/start`, `turn/steer` with single
-`expectedTurnId`, `thread/compact/start`, `--wait`) with cold daemon start and pre-window trust.
+On `tmux`, Claude `--send`/`--steer` SHALL deliver only through the verified Unix inbox socket and
+SHALL refuse a Claude without one; idle `/compact` is typed after the checks `/exit` uses. Codex
+`--send`/`--steer` SHALL use `codex_threads.py` RPC, the thread's state choosing `turn/start`
+(idle) or `turn/steer` (working), plus `thread/compact/start` and `--wait`, with cold daemon start
+and pre-window trust.
+
+#### Scenario: Messaging a Claude through its inbox
+
+- **WHEN** `--send` or `--steer` targets a Claude session on `tmux`
+- **THEN** the registry row, direct socket ownership, peer UID/PID, start and state are checked,
+  the message goes with priority `next` or `now`, and nothing is typed into its pane
 
 #### Scenario: Steering a busy Codex session uses expectedTurnId without raw keystrokes
 
@@ -76,31 +90,39 @@ keyboard-retrying uncertain post-submit errors; guarded faint-SGR idle fallback)
 
 #### Scenario: Delivering to Claude with faint placeholder text or uncertain inbox outcome
 
-- **WHEN** a Claude session shows faint SGR placeholder text, `--send` ignores the placeholder and
-  delivers cleanly; when an inbox send fails ambiguously after submission or target awaits approval
-- **THEN** the command reports the explicit refusal/unknown outcome and never retries via tmux
-  `send-keys`
+- **WHEN** `--send` targets a Claude whose input box shows a faint SGR placeholder, `--compact`
+  reads that box, or an inbox send fails ambiguously after submission
+- **THEN** the message goes through the inbox regardless of the box, the placeholder counts as an
+  empty box for `/compact`, and an ambiguous inbox failure is reported as an unknown outcome and
+  never retried via tmux `send-keys`
 
 ### Requirement: Antigravity uses guarded two-phase start, idle compaction, and explicit busy refusal
 
-On `tmux`, `agy` lanes SHALL perform a two-phase prompted start (handling raw conflicting
-`--remote-control` flags, binding exact process identity, awaiting an empty safe prompt, preventing
-duplicate first sends before session ID creation, re-verifying after paste and before Enter, and
-rolling back only unchanged markers), SHALL support guarded idle `--send` and `/compact`, and SHALL
-refuse `--steer` while mid-turn.
+On `tmux`, an `agy` lane started with a prompt while Remote Control is on SHALL start in two
+phases, typing the first prompt once after the session ID appears; without Remote Control `-i`
+carries it. `agy` lanes SHALL support guarded idle `--send` and `/compact` and SHALL refuse
+`--steer`, since `agy` takes a message only while idle.
+
+#### Scenario: A raw Remote Control flag beside a raw first prompt
+
+- **WHEN** `--start agy` gets both `--remote-control` and `-i` among its raw arguments
+- **THEN** the start is refused before any window opens
 
 #### Scenario: Starting an agy session with an initial prompt preserves Remote Control and guards input
 
-- **WHEN** `flakelab sessions --start agy` runs with `--prompt` or `--prompt-file` on `tmux`
-- **THEN** `agy` launches once, waits for prompt readiness, delivers Unicode/wrapped text safely
-  after pre-Enter re-verification, and refuses mid-turn `--steer` explicitly
+- **WHEN** `flakelab sessions --start agy` runs with `--prompt` or `--prompt-file` on `tmux` with
+  Remote Control on
+- **THEN** `agy` launches once without `-i`, the lane is bound to its exact PID/start, the first
+  prompt waits for the empty prompt, Unicode/wrapped text is delivered after pre-Enter
+  re-verification, a refused send rolls back only an unchanged working marker, and `--steer` is
+  refused explicitly
 
 ### Requirement: Parked-session wake, WT views, and transcript discovery work safely on tmux
 
 `claude-wake-parked` SHALL bind wakes to verified session+process identity (guarding pane reuse,
-newer turns, restore holds, login/reset changes, and manual races). Optional WT views
-(`open_tab.py`) SHALL propagate custom tmux sockets and exact grouped targets detachably, degrading
-cleanly on headless hosts. `claude-sessions` SHALL retain standard, `sessions/*/projects`, and
+restore holds, login/reset changes, and manual races). Optional WT views (`open_tab.py`) SHALL
+attach the tmux server by its socket and the exact grouped view detachably, degrading cleanly on
+headless hosts. `claude-sessions` SHALL retain standard, `sessions/*/projects`, and
 group profile discovery and `--save`/`--resume`.
 
 #### Scenario: Closing a Windows Terminal view or running on a headless host preserves sessions
