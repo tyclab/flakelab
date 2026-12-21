@@ -366,11 +366,14 @@ field, but a synced copy is rewritten only when its session grows, so copies
 made before stay redacted. `files/scripts/transcript-model-repair` restores the
 field from the local originals while they exist (Claude deletes them after
 `claudeCleanupPeriodDays`). Run it with `nix-backup`'s environment and the copy
-deployed beside it:
+deployed beside it, from whichever of the two units the box runs:
 
 ```sh
-nb="$(systemctl --user show -p ExecStart --value flakelab-state-sync.service \
-  | grep -oE '/nix/store/[^ ;]+/bin/nix-backup' | head -n 1)"
+for unit in flakelab-state-sync flakelab-backup; do
+  nb="$(systemctl --user show -p ExecStart --value "${unit}.service" \
+    | grep -oE '/nix/store/[^ ;]+/bin/nix-backup' | head -n 1)"
+  [[ -n "${nb}" ]] && break
+done
 repair() (
   eval "$(grep '^export ' "${nb}")"
   exec zsh "$(dirname "$(awk '$1 == "exec" { print $3 }' "${nb}")")/transcript-model-repair" "$@"
@@ -380,15 +383,21 @@ repair             # replaces what it can verify, keeps each preimage
 repair             # a second run replaces nothing
 ```
 
-`--original <dir>` reads a preserved copy of `~/.claude/projects` instead. A
-file is refused when its copy differs from what the current gate makes of the
-original anywhere but an assistant `.message.model`; a running backup or sync
-stops the repair. Each run writes a folder under
+`--original <dir>` reads a preserved copy of `~/.claude/projects` instead;
+`--archive <dir>` must be a path without links. A file is refused when its copy
+differs from what the current gate makes of the original anywhere but an
+assistant `.message.model`, or when the original changes while it is read; a
+running backup or sync stops the repair. Each run writes a folder under
 `~/.local/state/flakelab/transcript-model-repair/`: `report.tsv` (status, path,
 lines, fields, reason per file) and, after a live run, the preimages with
-`manifest.tsv`. `repair --rollback <run folder>` puts the preimages back where a
-copy is still the one that run wrote. Delete the folder once the repair is
-confirmed.
+`manifest.tsv`. The helper writes a file's preimage and manifest record to disk
+before it exchanges the file (`mv --exchange`, coreutils 9.5 or later), so a run
+that is stopped can still be rolled back; delete the `.<name>.flakelab-tmp.*`
+such a run may leave beside a copy once the copy is checked. A copy that changed in the moment of
+the exchange is swapped back, and the repaired copy is kept in the run's
+`rejected/`. `repair --rollback <run folder>` puts the preimages back where a
+copy is still the one that run wrote, from any directory. Delete the folder once
+the repair is confirmed.
 
 ## A tycswap release did not reach `main`
 
