@@ -643,6 +643,26 @@ google-antigravity/antigravity-cli, read 2026-12-12 on agy 1.5.30:
   hook does not trigger the hang (verified on 1.6.0). flakelab writes no
   wildcard `PreToolUse` ask hook and does not set `always-proceed`.
 
+## Herdr left on a box that skipped its last release
+
+A box that switches straight from Herdr to a version without it keeps two things
+the last Herdr release's update removed:
+
+- The Windows app copy. Delete what its record lists, then the record:
+
+  ```sh
+  rec=~/.local/state/flakelab/herdr-windows.json
+  jq -r '.files | keys[]' "$rec" | while IFS= read -r f; do rm -f -- "$f"; done
+  jq -r '.directories[]' "$rec" | sort -r | while IFS= read -r d; do rmdir -- "$d" 2>/dev/null; done
+  rm -- "$rec"
+  ```
+
+  The app's own settings under `%USERPROFILE%\.config\herdr-app` stay.
+
+- A running Herdr core. A tmux server started from a Herdr terminal runs in its
+  `hc-hold-*` unit (`systemd-cgls --user-unit 'hc-hold-*'`): end or move those
+  sessions first, then `systemctl --user stop 'hc-*'`.
+
 ## Known limitations
 
 Not bugs — things the flake does not do yet:
