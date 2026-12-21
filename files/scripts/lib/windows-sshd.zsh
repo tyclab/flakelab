@@ -17,8 +17,8 @@ _winsshd_wslpath() {
   "${w}" "$@" 2> /dev/null
 }
 
-# winsshd_config_path: %ProgramData%\ssh\sshd_config as a WSL path, ProgramData as Windows names it (the way
-# nix-herdr-windows resolves %USERPROFILE%). Returns 1 when Windows gives no answer within 10 s.
+# winsshd_config_path: %ProgramData%\ssh\sshd_config as a WSL path, ProgramData as cmd.exe expands it.
+# Returns 1 when Windows gives no answer within 10 s.
 winsshd_config_path() {
   local cmd win dir
   cmd="${FLAKELAB_CMD_EXE:-$(command -v cmd.exe 2> /dev/null || print -r -- /mnt/c/Windows/System32/cmd.exe)}"

@@ -34,7 +34,6 @@ typeset -a WRAPPERS=(
   nix-update nix-update-all nix-doctor nix-backup claude-sessions notify web flakelab-mcp nix-clone-repos
   nix-provision nix-overlay-generate build-dev-wsl-nix test-provision-nix
   get_current_wsl_distro_name nix-tycswap-tray clone-repos activate-hooks report-stale-repos
-  nix-herdr-windows
   nix-t3code-windows
   glab-group-projects
 )
@@ -76,11 +75,10 @@ chmod +x "${MENUDISPATCH}/flakelab-menu"
 typeset -a ORDER=(
   update update-all doctor backup sessions notify web mcp clone provision overlay-gen build-distro
   test-provision distro-name tray clone-repos activate-hooks stale-repos
-  herdr-windows
   t3code-windows
   glab-projects
 )
-typeset -a WSL_ONLY=( provision build-distro test-provision distro-name tray herdr-windows t3code-windows )
+typeset -a WSL_ONLY=( provision build-distro test-provision distro-name tray t3code-windows )
 
 # run_router <target|""> <args...> — sets OUT and RC; an empty target leaves the env
 # var genuinely unset, which is what checkout mode looks like.
@@ -115,7 +113,7 @@ check "menu entries cover every public router command" "$listed" "$(printf '%s\n
 
 print -r -- "no FLAKELAB_TARGET (checkout mode): every verb available"
 run_router "" --help
-check "--help lists all 21 commands" "$(count_listed)" "21"
+check "--help lists all 20 commands" "$(count_listed)" "20"
 check "--help exits 0" "${RC}" "0"
 
 run_router "" mcp
@@ -229,7 +227,8 @@ contains "a path with spaces remains one option value" "${OUT}" "argv-word: [${B
 at_tty 'tray\rstatus\r' "${MENUENV[@]}" zsh "${ROUTER}"
 contains "the Windows tray is reachable on a WSL target" "${OUT}" "ran:nix-tycswap-tray status"
 run_router wsl herdr-windows --dry-run
-contains "the Windows frontend status reaches its wrapper" "${OUT}" "ran:nix-herdr-windows --dry-run"
+check "the removed herdr-windows exits 2" "${RC}" "2"
+contains "and is reported unknown" "${OUT}" "unknown command: herdr-windows"
 run_router wsl t3code-windows --dry-run
 contains "the T3 Code Windows app's status reaches its wrapper" "${OUT}" "ran:nix-t3code-windows --dry-run"
 run_router proxmox-vm t3code-windows
@@ -337,12 +336,12 @@ print -r -- ""
 print -r -- "a shell from before TycSnap's removal: its hook's calls are quiet, its codex alias runs Codex"
 # Such a shell calls `flakelab sessions --tab-state enter|update <dir>|exit` from its
 # prompt hooks and has `alias codex='command flakelab sessions --tab-state codex'`.
-# The sessions wrapper as nix/scripts.nix writes it: the backend and pins in front.
+# The sessions wrapper as nix/scripts.nix writes it: its pins in front.
 OLDSHELL="${BASE}/oldshell"
 mkdir -p "${OLDSHELL}/dispatch" "${OLDSHELL}/bin" "${OLDSHELL}/home"
 cat > "${OLDSHELL}/dispatch/claude-sessions" <<STUB
 #!/usr/bin/env zsh
-export FLAKELAB_SESSIONS_BACKEND="\${OLD_BACKEND}" HOME=${(q)OLDSHELL}/home
+export HOME=${(q)OLDSHELL}/home
 export PATH="/sessions-pins:\$PATH"
 exec zsh ${(q)SCRIPT_DIR}/claude-sessions "\$@"
 STUB
@@ -350,28 +349,26 @@ cat > "${OLDSHELL}/bin/codex" <<'STUB'
 #!/usr/bin/env zsh
 print -r -- "ran:codex"
 for arg in "$@"; do print -r -- "argv-word: [$arg]"; done
-print -r -- "path=${PATH} backend=${FLAKELAB_SESSIONS_BACKEND:-unset}"
+print -r -- "path=${PATH}"
 exit 7
 STUB
 chmod +x "${OLDSHELL}/dispatch/claude-sessions" "${OLDSHELL}/bin/codex"
-OLDENV=(env -u FLAKELAB_SESSIONS_BACKEND HOME="${OLDSHELL}/home" ZDOTDIR="${OLDSHELL}/home"
+OLDENV=(env HOME="${OLDSHELL}/home" ZDOTDIR="${OLDSHELL}/home"
   FLAKELAB_DISPATCH_DIR="${OLDSHELL}/dispatch" FLAKELAB_TARGET=wsl PATH="${OLDSHELL}/bin:${PATH}")
-for backend in tmux herdr; do
-  for call in enter update exit; do
-    words=(--tab-state "${call}")
-    [[ "${call}" == update ]] && words+=("${OLDSHELL}/home")
-    OUT="$("${OLDENV[@]}" OLD_BACKEND="${backend}" "${ROUTER}" sessions "${words[@]}" 2>"${OLDSHELL}/stderr")"; RC=$?
-    check "${backend}: --tab-state ${call} exits 0, so the hook stops asking" "${RC}" "0"
-    check "${backend}: --tab-state ${call} prints nothing, so the hook sets no title" "${OUT}" ""
-    check "${backend}: --tab-state ${call} writes nothing to the terminal" "$(<"${OLDSHELL}/stderr")" ""
-  done
-  OUT="$("${OLDENV[@]}" OLD_BACKEND="${backend}" "${ROUTER}" sessions --tab-state codex resume --last "two words" "" 2>&1)"; RC=$?
-  check "${backend}: --tab-state codex runs the caller's codex with its arguments and environment" "${OUT}" \
-    "ran:codex"$'\n'"argv-word: [resume]"$'\n'"argv-word: [--last]"$'\n'"argv-word: [two words]"$'\n'"argv-word: []"$'\n'"path=${OLDSHELL}/bin:${PATH} backend=unset"
-  check "${backend}: and returns Codex's own exit status" "${RC}" "7"
+for call in enter update exit; do
+  words=(--tab-state "${call}")
+  [[ "${call}" == update ]] && words+=("${OLDSHELL}/home")
+  OUT="$("${OLDENV[@]}" "${ROUTER}" sessions "${words[@]}" 2>"${OLDSHELL}/stderr")"; RC=$?
+  check "--tab-state ${call} exits 0, so the hook stops asking" "${RC}" "0"
+  check "--tab-state ${call} prints nothing, so the hook sets no title" "${OUT}" ""
+  check "--tab-state ${call} writes nothing to the terminal" "$(<"${OLDSHELL}/stderr")" ""
 done
-# The router passes every other value on; the tmux script's own parser refuses it.
-OUT="$("${OLDENV[@]}" OLD_BACKEND=tmux "${ROUTER}" sessions --tab-state name x 2>&1)"; RC=$?
+OUT="$("${OLDENV[@]}" "${ROUTER}" sessions --tab-state codex resume --last "two words" "" 2>&1)"; RC=$?
+check "--tab-state codex runs the caller's codex with its arguments and environment" "${OUT}" \
+  "ran:codex"$'\n'"argv-word: [resume]"$'\n'"argv-word: [--last]"$'\n'"argv-word: [two words]"$'\n'"argv-word: []"$'\n'"path=${OLDSHELL}/bin:${PATH}"
+check "and returns Codex's own exit status" "${RC}" "7"
+# The router passes every other value on; the script's own parser refuses it.
+OUT="$("${OLDENV[@]}" "${ROUTER}" sessions --tab-state name x 2>&1)"; RC=$?
 check "any other --tab-state is still refused as a usage error" "${RC}" "2"
 contains "naming the option" "${OUT}" "Unknown option: --tab-state"
 

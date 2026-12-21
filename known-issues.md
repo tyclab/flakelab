@@ -581,29 +581,21 @@ Measured 2026-12-10 with agy 1.5.28 (`docs/agents/cli-development.md`).
   a viewer that takes the next keys. `--compact` and `--close` type `/compact`
   and `/exit`; type others in the terminal.
 - **`starting` until the first turn.** The hooks name a conversation's state
-  from its first turn on. Before that, a lane counts as idle on Herdr once agy
-  reports idle to it, and on tmux once agy's cursor waits in its empty input
-  box above the prompt footer. A lane started without a prompt has no
-  conversation id until its first message; its tmux window stays marked
-  `agy:`.
+  from its first turn on. Before that, a lane counts as idle once agy's cursor
+  waits in its empty input box above the prompt footer. A lane started without
+  a prompt has no conversation id until its first message; its tmux window
+  stays marked `agy:`.
 - **Dialogs after a turn.** A turn's Stop hook cannot see what agy shows after
-  it (the feedback survey, an artifact review). Herdr refuses to type while
-  agy reports a dialog; on tmux agy's cursor must show in its empty input box
-  above the prompt footer, and a permission dialog or a viewer hides it.
-  Which of these agy reports to Herdr was not measured.
-- **A custom `statusLine` on tmux.** Without `stack_with_default`, it
-  replaces the footer `? for shortcuts` that a tmux lane needs to read idle:
-  `--wait` then times out and `--close` refuses. Herdr lanes are unaffected.
-- **Herdr's idle precondition.** agy reports `done` to Herdr after every turn
-  and `idle` only before the first (herdr-core 0.1.22). `terminal.send`'s
-  `if` takes `idle` or `working` alone, so flakelab passes `if: "idle"` only
-  while agy reports `idle`; after a turn its own check of the hooks' state
-  and Herdr's refusal of a blocked terminal guard the typing.
-- **Resume.** agy keeps no model per conversation: a tmux save line has none,
-  so a tmux resume opens on agy's default model; Herdr passes the saved
-  `--model` and `--effort`. `agy --conversation <id>` with an id agy lacks
-  starts a new conversation with a warning only, so flakelab resumes only a
-  conversation whose `conversations/<id>.db` exists.
+  it (the feedback survey, an artifact review). agy's cursor must show in its
+  empty input box above the prompt footer before flakelab types, and a
+  permission dialog or a viewer hides it.
+- **A custom `statusLine`.** Without `stack_with_default`, it replaces the
+  footer `? for shortcuts` that a lane needs to read idle: `--wait` then times
+  out and `--close` refuses.
+- **Resume.** agy keeps no model per conversation: a save line has none, so a
+  resume opens on agy's default model. `agy --conversation <id>` with an id
+  agy lacks starts a new conversation with a warning only, so flakelab resumes
+  only a conversation whose `conversations/<id>.db` exists.
 - **No helper list.** agy keeps no record of a conversation's helpers that
   flakelab can read.
 - **Linked git worktrees.** In agy's terminal sandbox every `git` command in a
@@ -631,9 +623,8 @@ google-antigravity/antigravity-cli, read 2026-12-12 on agy 1.5.30:
   Remote Control in every lane (`lib/agy_lane.py`).
 - **#2337** (open): `agy --remote-control -i PROMPT` turns Remote Control on
   and drops the prompt; on 1.5.30 in every order of the two flags. A lane
-  starts with the flag and gets its brief as its first message (Herdr
-  `lib/herdr_sessions.py` `agy_brief`, tmux `lib/agy_lane.py` `tmux_brief`).
-  Where no brief can be sent (`--here`, a brief that starts with `/`, a
+  starts with the flag and gets its brief as its first message
+  (`lib/agy_lane.py` `tmux_brief`). Where no brief can be sent (`--here`, a
   prompt among the words after `--`) the prompt wins, the lane starts
   without Remote Control and the start says so (`lib/agy_lane.py`
   `REMOTE_FLAG`).
@@ -651,6 +642,26 @@ google-antigravity/antigravity-cli, read 2026-12-12 on agy 1.5.30:
   `agy acp` on 1.5.30; bare `toolPermission = always-proceed` without such a
   hook does not trigger the hang (verified on 1.6.0). flakelab writes no
   wildcard `PreToolUse` ask hook and does not set `always-proceed`.
+
+## Herdr left on a box that skipped its last release
+
+A box that switches straight from Herdr to a version without it keeps two things
+the last Herdr release's update removed:
+
+- The Windows app copy. Delete what its record lists, then the record:
+
+  ```sh
+  rec=~/.local/state/flakelab/herdr-windows.json
+  jq -r '.files | keys[]' "$rec" | while IFS= read -r f; do rm -f -- "$f"; done
+  jq -r '.directories[]' "$rec" | sort -r | while IFS= read -r d; do rmdir -- "$d" 2>/dev/null; done
+  rm -- "$rec"
+  ```
+
+  The app's own settings under `%USERPROFILE%\.config\herdr-app` stay.
+
+- A running Herdr core. A tmux server started from a Herdr terminal runs in its
+  `hc-hold-*` unit (`systemd-cgls --user-unit 'hc-hold-*'`): end or move those
+  sessions first, then `systemctl --user stop 'hc-*'`.
 
 ## Known limitations
 

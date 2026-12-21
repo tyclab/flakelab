@@ -488,10 +488,7 @@ def daemon_env():
     """The environment `codex app-server daemon start` gets: the caller's, without the calling
     agent's identity, so the shared server is nobody's child conversation."""
     from session_common import clean_agent_env
-    env = clean_agent_env(providers=True)
-    for key in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE", "HC_SOCKET", "HC_SESSION"):
-        env.pop(key, None)
-    return env
+    return clean_agent_env(providers=True)
 
 
 def connect_or_start():
@@ -641,7 +638,7 @@ def state(args):
 
 # A Codex TUI started with -c 'tui.terminal_title=["thread-id"]' titles its terminal with the id
 # of the conversation it shows, and changes it when the client switches to another: the whole id,
-# or its first 29 characters and "..." (the Herdr adapter, lib/herdr_codex.py, read it so).
+# or its first 29 characters and "...".
 TITLE = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-(?:[0-9a-f]{12}|[0-9a-f]{5}\.\.\.))", re.I)
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 

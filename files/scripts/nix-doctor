@@ -865,20 +865,6 @@ if [[ -d "${OLD_ACCT_STORE}" ]]; then
   log_hint "move its logins into tycswap, then remove it: README, \"Migrating from flakelab accounts\""
 fi
 
-# Windows Herdr: silent where installHerdrWindowsApp was never on.
-if [[ "$TARGET" == wsl ]]; then
-  _herdr_out="$(nix-herdr-windows --dry-run 2>&1)"
-  _herdr_rc=$?
-  if [[ -n "${_herdr_out}" ]]; then
-    log_head "Windows Herdr"
-    if (( _herdr_rc == 0 )); then
-      log_ok "${_herdr_out}"
-    else
-      print -r -- "${_herdr_out}"
-      log_warn "Windows Herdr frontend needs sync: flakelab herdr-windows"
-    fi
-  fi
-fi
 # Windows T3 Code: silent where installT3CodeWindowsApp was never on.
 if [[ "$TARGET" == wsl ]]; then
   _t3code_out="$(nix-t3code-windows --dry-run 2>&1)"
