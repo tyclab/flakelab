@@ -18,6 +18,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 TESTS = Path(__file__).resolve().parent
 TOOL = TESTS / "agent_explorer.py"
+WEB = TESTS.parent.parent / "config/web"
 _spec = importlib.util.spec_from_file_location("agent_explorer", TOOL)
 be = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(be)
@@ -26,8 +27,8 @@ T0 = 1796900000000
 MIN = 60000
 GENERATED = 1796929393
 TEMPLATE = ('<!DOCTYPE html><html><head><title>t</title></head><body>'
-            '<script id="agents-data" type="application/json">__AGENTS_DATA__</script>'
-            '<script>/*__APP_JS__*/</script></body></html>\n')
+            '<script id="agents-data" type="application/json" data-api="/api/agents"></script>'
+            '<script src="/agents.js"></script></body></html>\n')
 APP_JS = 'const DATA = JSON.parse(document.getElementById("agents-data").textContent);\n'
 
 SID_W = "11111111-aaaa-4aaa-8aaa-111111111111"
@@ -516,6 +517,23 @@ class ExplorerTest(unittest.TestCase):
         self.assertEqual(row, [SID_W[:8], "demo-build", "29", "3", "10", "5", "53", "5", "3"])
         self.assertNotIn("session-01", proc.stderr)  # the summary uses real names, not aliases
 
+    def test_the_page_the_dashboard_serves_is_the_default_template(self):
+        # files/config/web as `flakelab web` serves it: its data element and its script tag take the
+        # snapshot and the app, so the standalone page needs no server.
+        out = Path(self.tmp) / "default/page.html"
+        env = {k: v for k, v in os.environ.items() if k != "FLAKELAB_WEB_STATIC"}
+        env.update(HOME=str(self.fx.home), PYTHONDONTWRITEBYTECODE="1")
+        proc = subprocess.run([sys.executable, str(TOOL), "--map-file", str(self.fx.map_file), "--claude-dir",
+                               str(self.fx.claude), "--out", str(out)], capture_output=True, text=True, env=env,
+                              timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        html = out.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(extract_payload(html))["v"], 2)
+        app = (WEB / "agents.js").read_text(encoding="utf-8")
+        self.assertIn("<script>" + app + "</script>", html)
+        self.assertNotIn('src="/agents.js"', html)
+        self.assertNotIn("data-api", html, "a snapshot asks no server")
+
     def test_session_filter(self):
         d = be.build_data(self.fx.map_data(), self.fx.claude, self.fx.home, session_filter=(SID_A[:8],))
         self.assertEqual([s["sid"] for s in d["sessions"]], [SID_A])
@@ -523,9 +541,9 @@ class ExplorerTest(unittest.TestCase):
 
     def test_placeholder_and_script_errors(self):
         with self.assertRaises(be.BuildError):
-            be.render_html(self.data, TEMPLATE.replace("__AGENTS_DATA__", ""), APP_JS)
+            be.render_html(self.data, TEMPLATE.replace(be.DATA_TAG, ""), APP_JS)
         with self.assertRaises(be.BuildError):
-            be.render_html(self.data, TEMPLATE.replace("/*__APP_JS__*/", "/*__APP_JS__*//*__APP_JS__*/"), APP_JS)
+            be.render_html(self.data, TEMPLATE.replace(be.APP_TAG, be.APP_TAG * 2), APP_JS)
         with self.assertRaises(be.BuildError):
             be.render_html(self.data, TEMPLATE, "var x = '</SCRIPT>';")
         bad = Path(self.tmp) / "bad.html"
@@ -535,13 +553,14 @@ class ExplorerTest(unittest.TestCase):
                                str(self.fx.claude), "--template", str(bad), "--app-js", str(self.fx.app_js),
                                "--out", str(Path(self.tmp) / "x.html")], capture_output=True, text=True, env=env)
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("__AGENTS_DATA__", proc.stderr)
+        self.assertIn('<script id="agents-data"', proc.stderr)
 
     def test_placeholders_replaced_once_each(self):
-        # app.js text that names the data placeholder must not be filled with data
-        html = be.render_html(self.data, TEMPLATE, "/* __AGENTS_DATA__ */\n")
-        self.assertIn("/* __AGENTS_DATA__ */", html)
-        self.assertNotIn("/*__APP_JS__*/", html)
+        # app.js text that ends in the data element's opening tag must not be filled with data
+        app = "// " + be.DATA_TAG.removesuffix("</script>")
+        html = be.render_html(self.data, TEMPLATE, app)
+        self.assertIn("<script>" + app + "</script>", html)
+        self.assertNotIn(be.APP_TAG, html)
         self.assertEqual(json.loads(extract_payload(html))["v"], 2)
 
     def test_json_escaping(self):
