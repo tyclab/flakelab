@@ -39,7 +39,7 @@
 
 ## 3. Checks before handover
 
-- [ ] 3.1 Run `make lint`, `nix fmt` with `git diff --exit-code`, `gitleaks dir openspec/` and
+- [x] 3.1 Run `make lint`, `nix fmt` with `git diff --exit-code`, `gitleaks dir openspec/` and
       `openspec validate t3code-managed-policy --strict`, all passing.
 
 ## Workflow follow-up

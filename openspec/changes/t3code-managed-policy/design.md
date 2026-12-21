@@ -85,7 +85,8 @@ Read from the pinned 0.1.17 payloads (`resources/app.asar`, `resources/server.as
 - [An invalid policy stops T3 Code from starting] → The document is checked against the schema's
   keys at evaluation, and written byte for byte from the store.
 - [A prompt left unanswered past five minutes] → The run reports the policy as not written; a
-  later answer finds the staged file gone and writes nothing, and the next run compares again.
+  later yes to a write finds the staged file gone and writes nothing; to a removal it removes
+  the file, which the next run, comparing again, finds gone and forgets.
 
 ## Migration Plan
 
