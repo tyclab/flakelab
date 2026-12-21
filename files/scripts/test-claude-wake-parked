@@ -23,7 +23,12 @@ STUBS="${BASE}/bin" PANES="${BASE}/panes"
 mkdir -p "$STUBS" "$PANES"
 export TMUX_LOG="${BASE}/tmux.log" PANE_DIR="$PANES" STATUS_JSON="${BASE}/status.json" FLAKELAB_WAKE_STATE="${BASE}/state"
 export FLAKELAB_WAKE_SETTLE=0
-# The stub pane shows typed text in its input box (line 3 of a screen) unless <pane>.swallow exists.
+# Each Claude below is a fake process with a registry row under this home; nothing reads the real one.
+export HOME="${BASE}/home" XDG_RUNTIME_DIR="${BASE}/run" FLAKELAB_TYCSWAP_ROOT="${BASE}/tycswap" INBOX_LOG="${BASE}/inbox.log"
+unset CLAUDE_CONFIG_DIR XDG_DATA_HOME
+mkdir -p "${HOME}/.claude/sessions" "$XDG_RUNTIME_DIR"
+# The stub pane shows typed text in its input box (line 3 of a screen) unless <pane>.swallow exists;
+# <pane>.ontype runs once text is typed; <pane>.restore is its window's @flakelab_restore_input.
 cat > "${STUBS}/tmux" <<'STUB'
 #!/usr/bin/env zsh
 case "$1" in
@@ -40,11 +45,27 @@ case "$1" in
     n="${3#%}"
     if [[ "$4" == -l ]]; then
       [[ -e "${PANE_DIR}/${n}.swallow" ]] || print -r -- "$5" > "${PANE_DIR}/${n}.typed"
+      [[ ! -e "${PANE_DIR}/${n}.ontype" ]] || zsh "${PANE_DIR}/${n}.ontype"
     else
       rm -f "${PANE_DIR}/${n}.typed"
     fi ;;
+  show-options) cat "${PANE_DIR}/${@[-2]#%}.restore" 2>/dev/null ;;
+  set-option) print -r -- "$*" >> "${TMUX_LOG}"; [[ "$3" == -u ]] && rm -f "${PANE_DIR:?}/${5#%}.restore" ;;
   *) exit 1 ;;
 esac
+STUB
+# Claude's inbox, as lib/claude_inbox.py send would take it; the registry reads stay real.
+export REAL_PYTHON="$(command -v python3)"
+cat > "${STUBS}/python3" <<'STUB'
+#!/usr/bin/env zsh
+if [[ "$1" == */lib/claude_inbox.py && "$2" == send ]]; then
+  shift 2
+  print -r -- "$* <$(cat)>" >> "$INBOX_LOG"
+  [[ -r "${PANE_DIR}/inbox.fail" ]] && { cat "${PANE_DIR}/inbox.fail" >&2; exit 1 }
+  print -r -- '{"submitted":true}'
+else
+  exec "$REAL_PYTHON" "$@"
+fi
 STUB
 cat > "${STUBS}/tycswap" <<'STUB'
 #!/usr/bin/env zsh
@@ -67,16 +88,31 @@ screen() { # file, input line, footer lines...
   local f="$1" input="$2"; shift 2
   print -rl -- "● Done with the step." "$RULE lane ─" "$input" "$RULE" "$@" "  ⏵⏵ auto mode on" > "${PANES}/$f"
 }
-PROC="${BASE}/proc" FDIR="${BASE}/tycswap/fable/store" CV="/home/u/.local/share/claude/versions/2.1.325"
+PROC="${BASE}/proc" FDIR="${BASE}/tycswap/fable/store" CV="${HOME}/.local/share/claude/versions/2.1.325"
 export FLAKELAB_WAKE_PROC="$PROC"
-proc() { # pid, exe, children, environ entries (none: no environ file)
+sid_of() { printf '00000000-0000-4000-8000-%012d' "$1" }
+proc() { # pid, exe, children, environ entries (none: no environ file); a Claude gets a registry row
   local p="$1"
   mkdir -p "${PROC}/${p}/task/${p}"
   ln -sfn "$2" "${PROC}/${p}/exe"
   print -r -- "$3" > "${PROC}/${p}/task/${p}/children"
+  if [[ "${2:t}" == claude || "$2" == */claude/versions/* ]]; then
+    print -r -- "${p} (claude) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 ${p}00 0" > "${PROC}/${p}/stat"
+    registry "$p" idle
+  fi
   shift 3
   (( $# )) && printf '%s\0' "$@" > "${PROC}/${p}/environ"
   return 0
+}
+registry() { # pid, status, [inbox socket path]
+  jq -n --argjson pid "$1" --arg sid "$(sid_of "$1")" --arg start "${1}00" --arg status "$2" --arg sock "${3:-}" \
+    '{pid:$pid, sessionId:$sid, procStart:$start, version:"2.1.325", status:$status} + (if $sock == "" then {} else {messagingSocketPath:$sock} end)' \
+    > "${HOME}/.claude/sessions/${1}.json"
+}
+statefile() { print -r -- "${FLAKELAB_WAKE_STATE}/$(sid_of "$1")-${1}-${1}00" }
+said() { # pid, input uuid: the transcript's last explicit input
+  mkdir -p "${HOME}/.claude/projects/-work"
+  jq -nc --arg u "$2" '{type:"user", uuid:$u, message:{content:"go on"}}' >> "${HOME}/.claude/projects/-work/$(sid_of "$1").jsonl"
 }
 proc 1100 "$CV" "" "PATH=/bin"
 PARKED=("  ⚠ Usage limit reached · limit resets 3am" "    Continuing automatically at 3am · Esc to cancel")
@@ -99,8 +135,10 @@ screen 13 "❯ " "${PARKED[@]}"
 : > "${PANES}/13.swallow"
 # The banner as the last line of the conversation, above the input box.
 print -rl -- "● Working on it." "  ⎿  You've hit your 5-hour limit · resets 3:40am (Europe/Berlin)" "$RULE lane ─" "❯ " "$RULE" "  ⏵⏵ auto mode on" > "${PANES}/14"
-print -rl -- "%1 0 claude 1100" "%2 0 claude 1100" "%3 0 claude 1100" "%4 0 codex 1100" "%5 0 2.1.325 1100" "%6 0 claude 1100" "%7 0 claude 1100" \
-  "%8 0 claude 1100" "%9 0 claude 1100" "%10 1 claude 1100" "%11 0 claude 1100" "%12 0 claude 1100" "%13 0 claude 1100" "%14 0 claude 1100" > "${PANES}/list"
+# Each pane its own Claude: a wake belongs to the process, not to the pane.
+for n in {1..14}; do proc $(( 1100 + n )) "$CV" "" "PATH=/bin"; done
+print -rl -- "%1 0 claude 1101" "%2 0 claude 1102" "%3 0 claude 1103" "%4 0 codex 1104" "%5 0 2.1.325 1105" "%6 0 claude 1106" "%7 0 claude 1107" \
+  "%8 0 claude 1108" "%9 0 claude 1109" "%10 1 claude 1110" "%11 0 claude 1111" "%12 0 claude 1112" "%13 0 claude 1113" "%14 0 claude 1114" > "${PANES}/list"
 run() { OUT="$("$CMD" 2>&1)"; RC=$?; SENT="$(cat "$TMUX_LOG" 2>/dev/null)"; }
 
 print -r -- "the live account has 5-hour and weekly room, Fable spent"
@@ -126,10 +164,11 @@ contains "and is reported" "$OUT" "not submitted in %13"
 contains "a banner at the end of the conversation counts" "$SENT" "send-keys -t %14 -l"
 contains "each wake is reported" "$OUT" "woke %1 (account 7"
 
-print -r -- "once per pane, account and window"
+print -r -- "once per Claude process, account and window"
 : > "$TMUX_LOG"
 run
 excludes "a second run wakes nobody again" "$SENT" "Enter"
+check "the state names the session, its process and its start" "$(<"$(statefile 1101)")" "default|7|$(( ($(date -u -d "$R5" +%s) + 30) / 60 ))|$(( ($(date -u -d "$R7" +%s) + 30) / 60 ))"
 R5="2026-11-16T05:30:00.120000+00:00" R7="2026-11-18T22:59:59.101010+00:00" RF="2026-11-18T23:00:00.000001+00:00"
 status 4 88 100
 : > "$TMUX_LOG"
@@ -186,7 +225,7 @@ check "and touches nothing" "$SENT" ""
 proc 2100 /run/current-system/sw/bin/zsh "2102 2101" "PATH=/bin"
 proc 2102 /nix/store/x-nodejs/bin/node "" "CLAUDE_SECURESTORAGE_CONFIG_DIR=/elsewhere"
 proc 2101 "$CV" "" "PATH=/bin" "CLAUDE_SECURESTORAGE_CONFIG_DIR=${FDIR}"
-proc 2200 /home/u/.local/bin/claude "" "PATH=/bin"
+proc 2200 "${HOME}/.local/bin/claude" "" "PATH=/bin"
 proc 2300 "$CV" ""
 proc 2400 "$CV" "" "CLAUDE_SECURESTORAGE_CONFIG_DIR=${FDIR}"
 proc 2500 /run/current-system/sw/bin/zsh "2501"
@@ -226,7 +265,7 @@ check "exits 0" "$RC" "0"
 contains "a Fable-store pane parked on its Fable limit is woken on the Fable login's account" "$SENT" "send-keys -t %21 -l ${FMSG}"
 contains "followed by Enter" "$SENT" "send-keys -t %21 Enter"
 contains "and reported with that account" "$OUT" "woke %21 (account 3"
-check "its state key names the store" "$(<"${FLAKELAB_WAKE_STATE}/21")" "fable|3|$(( ($(date -u -d "$RF" +%s) + 30) / 60 ))|$(( ($(date -u -d "$R5" +%s) + 30) / 60 ))"
+check "its state key names the store" "$(<"$(statefile 2101)")" "fable|3|$(( ($(date -u -d "$RF" +%s) + 30) / 60 ))|$(( ($(date -u -d "$R5" +%s) + 30) / 60 ))"
 contains "a Fable-store pane whose own process is Claude, parked on its 5-hour limit, is woken on the Fable store's room" "$SENT" "send-keys -t %24 -l ${FMSG}"
 excludes "a default pane is not woken by the Fable store's room" "$SENT" "-t %22 "
 excludes "a pane whose environment is unreadable waits" "$SENT" "-t %23 "
@@ -246,13 +285,7 @@ excludes "a private profile gets no wake on default room" "$SENT" "-t %27 "
 excludes "shared room does not resolve a named Mythos limit" "$SENT" "-t %28 "
 excludes "a Fable-store pane is not woken because the shared login has room" "$SENT" "-t %21 "
 excludes "nor is one parked on its 5-hour limit" "$SENT" "-t %24 "
-check "a default pane's state key names the store" "${$(<"${FLAKELAB_WAKE_STATE}/22")%%|*}" "default"
-
-print -r -- "a state key written before the stores were named"
-print -r -- "${$(<"${FLAKELAB_WAKE_STATE}/22")#default|}" > "${FLAKELAB_WAKE_STATE}/22"
-: > "$TMUX_LOG"
-run
-excludes "reads as the shared login's" "$SENT" "-t %22 "
+check "a default pane's state key names the store" "${$(<"$(statefile 2200)")%%|*}" "default"
 
 print -r -- "the Fable store is not on"
 rm -rf "$FLAKELAB_WAKE_STATE"
@@ -301,8 +334,104 @@ ln -sfn "${BASE}/unknown-store" "${BASE}/links/session"
 run
 check "an unresolved or unknown link gets no unrelated account's room" "$SENT" ""
 
+print -r -- "the process behind the pane"
+rm -rf "${FLAKELAB_WAKE_STATE:?}"
+proc 4100 "$CV" "" "PATH=/bin"
+screen 41 "❯ " "${PARKED[@]}"
+print -r -- "%41 0 claude 4100" > "${PANES}/list"
+status 4 88 100
+: > "$TMUX_LOG"
+run
+contains "a parked session is woken" "$SENT" "send-keys -t %41 Enter"
+proc 4200 "$CV" "" "PATH=/bin"
+print -r -- "%41 0 claude 4200" > "${PANES}/list"
+: > "$TMUX_LOG"
+run
+contains "another Claude in the same pane is its own wake in the same window" "$SENT" "send-keys -t %41 Enter"
+rm -f "${HOME:?}/.claude/sessions/4200.json"
+rm -rf "${FLAKELAB_WAKE_STATE:?}"
+: > "$TMUX_LOG"
+run
+check "a Claude without a live registry row is not known and not woken" "$SENT" ""
+proc 4200 "$CV" "" "PATH=/bin"
+print -r -- "4200 (claude) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 999 0" > "${PROC}/4200/stat"
+run
+check "nor one whose process start differs from its row (a reused pid)" "$SENT" ""
+
+print -r -- "a restored session"
+rm -rf "${FLAKELAB_WAKE_STATE:?}"
+proc 4300 "$CV" "" "PATH=/bin"
+said 4300 "11111111-1111-4111-8111-111111111111"
+screen 43 "❯ " "${PARKED[@]}"
+print -r -- "%43 0 claude 4300" > "${PANES}/list"
+print -r -- "11111111-1111-4111-8111-111111111111" > "${PANES}/43.restore"
+: > "$TMUX_LOG"
+run
+check "is not woken while it has had no input since flakelab restored it" "$SENT" ""
+contains "and says so" "$OUT" "held %43"
+print -r -- none > "${PANES}/43.restore"
+rm -f "${HOME:?}/.claude/projects/-work/$(sid_of 4300).jsonl"
+run
+check "nor when it had no input at all" "$SENT" ""
+said 4300 "22222222-2222-4222-8222-222222222222"
+run
+contains "an explicit input since lifts the hold" "$SENT" "send-keys -t %43 Enter"
+[[ ! -e "${PANES}/43.restore" ]] && ok "and the hold is cleared" || bad "and the hold is cleared"
+
+print -r -- "changes between the typed line and Enter"
+rm -rf "${FLAKELAB_WAKE_STATE:?}"
+proc 4400 "$CV" "" "PATH=/bin"
+screen 44 "❯ " "${PARKED[@]}"
+print -r -- "%44 0 claude 4400" > "${PANES}/list"
+mkdir -p "${HOME}/.claude/projects/-work"
+print -r -- "jq -nc '{type:\"user\", uuid:\"33333333-3333-4333-8333-333333333333\", message:{content:\"mine\"}}' >> ${(q)HOME}/.claude/projects/-work/$(sid_of 4400).jsonl" > "${PANES}/44.ontype"
+: > "$TMUX_LOG"
+run
+contains "the line is typed" "$SENT" "send-keys -t %44 -l"
+excludes "a manual send meanwhile keeps the Enter" "$SENT" "send-keys -t %44 Enter"
+contains "and is reported" "$OUT" "not submitted in %44"
+rm -f "${PANES:?}/44.ontype" "${PANES:?}/44.typed"
+rm -rf "${FLAKELAB_WAKE_STATE:?}"
+print -r -- "${(q)REAL_PYTHON} -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"active\"][\"usage\"][\"fiveHour\"][\"pct\"]=99; json.dump(d,open(p,\"w\"))' ${(q)STATUS_JSON}" > "${PANES}/44.ontype"
+: > "$TMUX_LOG"
+run
+contains "the line is typed again" "$SENT" "send-keys -t %44 -l"
+excludes "no room any more by the Enter keeps it" "$SENT" "send-keys -t %44 Enter"
+rm -f "${PANES:?}/44.ontype" "${PANES:?}/44.typed"
+status 4 88 100
+print -r -- "jq -n --argjson pid 4400 --arg sid $(sid_of 4400) '{pid:\$pid, sessionId:\$sid, procStart:\"440000\", version:\"2.1.325\", status:\"busy\"}' > ${(q)HOME}/.claude/sessions/4400.json" > "${PANES}/44.ontype"
+: > "$TMUX_LOG"
+run
+contains "typed once more" "$SENT" "send-keys -t %44 -l"
+excludes "nor a Claude that started a turn" "$SENT" "send-keys -t %44 Enter"
+rm -f "${PANES:?}/44.ontype" "${PANES:?}/44.typed"
+
+print -r -- "a Claude with an inbox"
+rm -rf "${FLAKELAB_WAKE_STATE:?}"
+proc 4500 "$CV" "" "PATH=/bin"
+registry 4500 idle "${BASE}/inbox.sock"
+screen 45 "❯ " "${PARKED[@]}"
+print -r -- "%45 0 claude 4500" > "${PANES}/list"
+: > "$TMUX_LOG"; : > "$INBOX_LOG"
+run
+contains "gets the wake through its inbox, idle only and pinned to the process the pane shows" "$(<"$INBOX_LOG")" "--idle-only --expect 4500:450000 $(sid_of 4500) next <${SMSG}>"
+check "nothing is typed" "$SENT" ""
+contains "and is reported" "$OUT" "woke %45"
+rm -rf "${FLAKELAB_WAKE_STATE:?}"
+print -r -- "Error: No message sent while native Claude is busy" > "${PANES}/inbox.fail"
+: > "$INBOX_LOG"
+run
+contains "a refusal is reported" "$OUT" "not woken %45: No message sent while native Claude is busy"
+run
+check "and tried again on the next run" "$(grep -c . "$INBOX_LOG")" "2"
+print -r -- "Error: Claude inbox transport failed: [Errno 32] Broken pipe; outcome unknown, not retried" > "${PANES}/inbox.fail"
+: > "$INBOX_LOG"
+run; run
+check "an outcome that is not known is never sent again in that window" "$(grep -c . "$INBOX_LOG")" "1"
+rm -f "${PANES:?}/inbox.fail"
+
 print -r -- "Herdr shares the store/window policy and uses native messages"
-export REAL_PYTHON="$(command -v python3)" HERDR_LOG="${BASE}/herdr.log"
+export HERDR_LOG="${BASE}/herdr.log"
 cat > "${STUBS}/python3" <<'STUB'
 #!/usr/bin/env zsh
 if [[ "$1" == */lib/herdr_sessions.py ]]; then

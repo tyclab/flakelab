@@ -15,8 +15,12 @@ import unittest
 from unittest.mock import patch
 
 import agy_lane
-from herdr_core import Refusal, RpcError
+from session_common import Refusal
 from test_session_map import FakeProc
+
+
+class RpcError(Refusal):
+    """What Herdr's core raises for a refused call (herdr_core.RpcError), without importing it."""
 
 SID = "0f1a7316-b4c8-4ae4-a724-884beade03d4"
 OTHER = "6f1c0d2e-2222-4a2b-8c3d-000000000002"
@@ -541,6 +545,10 @@ class Tmux(Base):
             agy_lane.tmux_lane("@20")
         with self.tmux(self.lane(panes="2")), self.assertRaisesRegex(Refusal, "2 panes"):
             agy_lane.tmux_lane(SID)
+        # Two windows on one conversation (a copy marked by hand): neither is typed into.
+        twin = self.lane().replace("@20", "@21").replace("%40", "%41")
+        with self.tmux(self.lane() + twin), self.assertRaisesRegex(Refusal, "names 2 agy lanes"):
+            agy_lane.tmux_lane(SID)
 
     def test_idle_needs_the_cursor_in_the_empty_box_above_the_footer_as_well_as_the_hooks(self):
         self.agy(80)
@@ -610,6 +618,20 @@ class Tmux(Base):
             self.assertEqual(agy_lane.named(80, 30)["state"], "exited")
             self.agy(80, session=None, argv=("agy", "plugin", "validate"))
             self.assertEqual(agy_lane.named(80, 30)["state"], "exited", "an agy subcommand never names one")
+
+    def test_a_launcher_that_execs_agy_while_it_is_read_is_still_starting(self):
+        launcher = ("python3", f"{agy_lane.LIB}/agy_lane.py", "exec", "--", "agy", "-i", "go")
+        self.proc.add(80, "python3", 1, argv=launcher)
+        real = agy_lane.process
+
+        def then_exec(root, procs=None):
+            found = real(root, procs)
+            shutil.rmtree(self.proc.root / "80")
+            self.agy(80, session=None, argv=("agy", "-i", "go"))  # the exec, right after the look
+            return found
+        with patch.object(agy_lane, "process", side_effect=then_exec):
+            self.assertEqual(agy_lane.observe(80, pane=True)["state"], "starting")
+        self.assertEqual(agy_lane.observe(80, pane=True)["state"], "starting", "agy before its first message")
 
     def test_only_flakelabs_window_command_or_launcher_is_on_its_way_to_agy(self):
         shell = ("zsh", "-c", self.command().replace("-i go", "-i \"$(cat -- /x/brief)\""))

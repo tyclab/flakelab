@@ -229,12 +229,18 @@ in
   claude-start = suiteCheckWith [ pkgs.python3 ] "claude-start";
   # One block of cases runs lib/codex_threads.py against its stand-in server.
   claude-sessions = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "claude-sessions";
-  claude-wake-parked = suiteCheckWith [ pkgs.jq pkgs.gawk ] "claude-wake-parked";
+  # The wake reads each Claude's registry row through lib/claude_inbox.py.
+  claude-wake-parked = suiteCheckWith [
+    pkgs.jq
+    pkgs.gawk
+    pkgs.python3
+  ] "claude-wake-parked";
   codex-threads = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "codex-threads";
   herdr-sessions = suiteCheckWith [
     (pkgs.python3.withPackages (ps: [ ps.pyte ]))
     pkgs.tmux
   ] "herdr-sessions";
+  session-map = suiteCheckWith [ pkgs.python3 ] "session-map";
   agy-lane = suiteCheckWith [ pkgs.python3 ] "agy-lane";
   herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";
   notify = suiteCheck "notify";

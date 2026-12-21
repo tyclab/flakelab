@@ -194,11 +194,43 @@ class FramesTest(unittest.TestCase):
 class PreflightTest(Case):
     """U-preflight: what the command needs is asked for before anything is changed."""
 
+    def fake_codex(self, body):
+        """A `codex` on PATH that stands in for the real one: no real server is ever started."""
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "codex").write_text("#!/bin/sh\nprintf '%s ' \"$@\" > \"$CODEX_HOME/codex-args\"\n"
+                                       "env > \"$CODEX_HOME/codex-env\"\n" + body)
+        (bin_dir / "codex").chmod(0o755)
+        return {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
     def test_no_server_is_named_with_what_to_run(self):
         self.fake.stop()
-        rc, out, err = self.start("--model", LUNA)
+        rc, out, err = self.start("--model", LUNA, env=self.fake_codex("echo 'daemon refused' >&2; exit 1\n"))
         self.assertEqual((rc, out), (1, None))
         self.assertIn("codex app-server daemon start", err)
+        self.assertIn("daemon refused", err)
+
+    def test_a_box_without_a_server_starts_codex_s_own_daemon_once_and_goes_on(self):
+        self.fake.stop()
+        pid_file = self.root / "server.pid"
+        # The stand-in daemon start runs the fake server in the background, as the real one detaches.
+        body = (f"{sys.executable} {HERE / 'codex_fake_server.py'} \"$CODEX_HOME\" {self.root / 'scenario.json'} "
+                f"> \"$CODEX_HOME/server.out\" 2>&1 &\necho $! > {pid_file}\n"
+                "for i in $(seq 50); do grep -q ready \"$CODEX_HOME/server.out\" 2>/dev/null && exit 0; sleep 0.1; done; exit 1\n")
+        (self.root / "scenario.json").write_text(json.dumps({"auto_trust": True}))
+        env = {**self.fake_codex(body), "CLAUDECODE": "1", "CODEX_THREAD_ID": T3, "TYCSWAP_START_RETURN": "x"}
+
+        def stop_server():
+            if pid_file.exists():
+                os.kill(int(pid_file.read_text()), 15)
+        self.addCleanup(stop_server)
+        rc, out, err = self.start("--model", LUNA, "--trust", env=env)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((self.home / "codex-args").read_text().split(), ["app-server", "daemon", "start"])
+        started_env = (self.home / "codex-env").read_text()
+        for key in ("CLAUDECODE=", "CODEX_THREAD_ID=", "TYCSWAP_START_RETURN="):
+            self.assertNotIn(key, started_env, "the shared server is nobody's child conversation")
+        self.assertTrue(out["session"])
 
     def test_a_wrong_accept_value_is_refused(self):
         self.fake.bad_accept = True
@@ -598,6 +630,72 @@ class StateTest(Case):
         self.fake.add_thread(T1)
         rc, out, _ = self.run_helper("state", T1, T1)
         self.assertEqual((rc, len(out), len(self.called("thread/read"))), (0, 1, 1))
+
+
+class MessageTest(Case):
+    """send, compact and wait: Codex's own calls, never a keystroke."""
+
+    def send(self, tid, text=b"look at the failing test"):
+        return self.run_helper("send", tid, stdin=text)
+
+    def test_idle_starts_a_turn_and_working_steers_the_one_running_turn(self):
+        self.fake.add_thread(T1)
+        self.fake.add_thread(T2, state="working", turn="turn-running")
+        rc, out, err = self.send(T1)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((out["sent"], out["state"]), ("turn", "idle"))
+        self.assertEqual(self.called("turn/start")[0]["input"], [{"type": "text", "text": "look at the failing test"}])
+        rc, out, err = self.send(T2, "über ✓\n".encode())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((out["sent"], out["turn"]), ("steer", "turn-running"))
+        self.assertEqual(self.called("turn/steer")[0]["expectedTurnId"], "turn-running")
+        self.assertEqual(self.fake.steered, [(T2, [{"type": "text", "text": "über ✓\n"}])])
+
+    def test_a_waiting_session_ambiguous_turns_or_an_empty_message_send_nothing(self):
+        self.fake.add_thread(T1, state="approval")
+        self.fake.add_thread(T2, state="working")
+        self.fake.threads[T2]["turns"].insert(0, ["other-running", "inProgress"])
+        self.fake.threads[T2]["turns"].append(["second-running", "inProgress"])
+        for tid, text, code, word in ((T1, b"go", 1, "approval"), (T2, b"go", 1, "2 running turns"), (T1, b"  \n", 2, "empty")):
+            rc, out, err = self.send(tid, text)
+            self.assertEqual((rc, out), (code, None))
+            self.assertIn(word, err)
+        self.assertEqual(self.called("turn/start") + self.called("turn/steer"), [])
+
+    def test_a_lost_answer_is_reported_as_uncertain_and_never_sent_again(self):
+        self.fake.add_thread(T1, state="working")
+        self.fake.fail = {"turn/steer": ["lost"]}
+        rc, out, err = self.run_helper("send", T1, stdin=b"go", env={"FLAKELAB_CODEX_CALL_SECONDS": "1"}, timeout=30)
+        self.assertEqual((rc, out), (1, None))
+        self.assertIn("may have arrived and is not sent again", err)
+        self.assertEqual(len(self.called("turn/steer")), 1)
+
+    def test_compaction_needs_two_idle_looks(self):
+        self.fake.add_thread(T1)
+        self.fake.add_thread(T2, state="working")
+        self.fake.add_thread(T3)
+        self.fake.flip = {T3: [1, "working"]}
+        rc, out, err = self.run_helper("compact", T1)
+        self.assertEqual((rc, out), (0, {"session": T1, "compacting": True}), err)
+        for tid in (T2, T3):
+            rc, out, err = self.run_helper("compact", tid)
+            self.assertEqual((rc, out), (1, None))
+            self.assertIn("compaction needs an idle session", err)
+        self.assertEqual(self.fake.compacted, [T1])
+
+    def test_wait_reports_the_common_words_and_a_distinct_timeout(self):
+        self.fake.add_thread(T1, state="question")
+        self.fake.add_thread(T2, state="working")
+        self.fake.add_thread(T3, state="working")
+        self.fake.flip = {T3: [2, "idle"]}
+        rc, out, _ = self.run_helper("wait", T1)
+        self.assertEqual(out, {"session": T1, "state": "blocked", "native": "question"})
+        rc, out, _ = self.run_helper("wait", "--timeout", "1", T2, timeout=30)
+        self.assertEqual(out["state"], "timeout")
+        rc, out, _ = self.run_helper("wait", "--timeout", "20", T3, timeout=60)
+        self.assertEqual(out["state"], "idle")
+        rc, out, _ = self.run_helper("wait", "99999999-0000-7000-8000-000000000000")
+        self.assertEqual(out["state"], "absent")
 
 
 class CloseTest(Case):

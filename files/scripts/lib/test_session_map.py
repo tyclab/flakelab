@@ -58,8 +58,12 @@ class Caller(unittest.TestCase):
         self.proc.add(10, "2.1.340", 1, exe="/home/u/.local/share/claude/versions/2.1.340")
         self.proc.add(20, "zsh", 10)
         self.proc.add(30, "python3", 20)
-        found = sm.caller({"CLAUDE_CODE_SESSION_ID": LEAD, "HC_TERMINAL_ID": "t5"}, 30, self.procs(), self.home)
+        herdr = {"CLAUDE_CODE_SESSION_ID": LEAD, "HC_TERMINAL_ID": "t5", "FLAKELAB_SESSIONS_BACKEND": "herdr"}
+        found = sm.caller(herdr, 30, self.procs(), self.home)
         self.assertEqual(found, {"tool": "claude", "session": LEAD, "pid": 10, "start": 1000, "terminal": "t5"})
+        # A shell that outlived Herdr keeps its terminal's id: on the tmux host it names nothing.
+        found = sm.caller({**herdr, "FLAKELAB_SESSIONS_BACKEND": "tmux"}, 30, self.procs(), self.home)
+        self.assertIsNone(found["terminal"])
 
     def test_claude_without_the_variable_falls_back_to_its_registry(self):
         self.proc.add(10, "claude", 1, exe="/nix/store/x-claude/bin/claude")
@@ -249,6 +253,30 @@ class Build(unittest.TestCase):
         self.assertEqual(nodes[f"codex:{WORKER}"]["status"], "unknown")
         self.assertEqual(result["edges"], [])
 
+    def test_a_tmux_window_carries_its_starter_and_the_messages_it_got(self):
+        sent = {"tool": "claude", "session": LEAD, "pid": 903, "start": 90300}
+        panes = {800: {"session": "agents", "window": "agy-lamps", "mark": f"agy:{AGY}", "caller": sent,
+                       "messages": {f"claude:{LEAD}": {**sent, "count": 3, "steer": 0, "last": 1796700100}}}}
+        result = sm.build({}, [], sm.Procs(self.proc.root), self.home, panes, now=0)
+        nodes = {node["id"]: node for node in result["nodes"]}
+        self.assertEqual(nodes[f"agy:{AGY}"]["host"], {"kind": "tmux", "session": "agents", "window": "agy-lamps"})
+        self.assertIn({"from": f"claude:{LEAD}", "to": f"agy:{AGY}", "kind": "started"}, result["edges"])
+        self.assertIn({"from": f"claude:{LEAD}", "to": f"agy:{AGY}", "kind": "message", "count": 3, "steer": 0,
+                       "last": 1796700100}, result["edges"])
+        self.assertNotIn("messages", nodes[f"agy:{AGY}"], "the ledger is an edge, never node content")
+
+    def test_the_tmux_host_reads_no_herdr_save_or_core(self):
+        for backend in ("tmux", None):
+            with self.subTest(backend=backend), patch.dict(os.environ, {"FLAKELAB_SESSIONS_BACKEND": backend or ""}), \
+                    patch.object(sm, "store_file", side_effect=AssertionError("the Herdr save was named")), \
+                    patch.object(sm, "herdr_terminals", side_effect=AssertionError("the Herdr core was asked")):
+                self.assertEqual(sm.herdr_host(), ({}, None, [], "off"))
+        with patch.dict(os.environ, {"FLAKELAB_SESSIONS_BACKEND": "herdr"}), \
+                patch.object(sm, "store_file", return_value=None), \
+                patch.object(sm, "herdr_terminals", return_value=([], "absent")) as asked:
+            self.assertEqual(sm.herdr_host(), ({}, None, [], "absent"))
+            asked.assert_called_once()
+
     def test_sources_fail_soft_and_the_save_is_only_read(self):
         save = self.base / "save.json"
         self.assertEqual(sm.read_store(save), ({}, None))
@@ -266,12 +294,17 @@ class Build(unittest.TestCase):
         self.assertEqual((terminals, state.startswith("unreachable")), ([], True))
 
     def test_tmux_marks_are_parsed_and_a_missing_server_is_empty(self):
-        line = "\x1f".join(["800", "agents", "agy-lamps", "", json.dumps({"tool": "claude", "session": LEAD})])
-        run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=line + "\nbad\n")  # noqa: E731
+        ledger = {f"claude:{LEAD}": {"tool": "claude", "session": LEAD, "count": 2, "steer": 1, "last": 5}}
+        line = "\x1f".join(["800", "agents", "agy-lamps", "", json.dumps({"tool": "claude", "session": LEAD}),
+                            json.dumps(ledger)])
+        older = "\x1f".join(["801", "agents", "old", "", ""])  # a window from before the ledger
+        run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=line + "\n" + older + "\nbad\n")  # noqa: E731
         with patch.object(sm.shutil, "which", return_value="/bin/tmux"):
             panes = sm.tmux_panes(run)
             self.assertEqual(panes, {800: {"session": "agents", "window": "agy-lamps", "mark": "",
-                                           "caller": {"tool": "claude", "session": LEAD}}})
+                                           "caller": {"tool": "claude", "session": LEAD}, "messages": ledger},
+                                     801: {"session": "agents", "window": "old", "mark": "", "caller": None,
+                                           "messages": {}}})
             self.assertEqual(sm.tmux_panes(lambda *a, **k: SimpleNamespace(returncode=1, stdout="")), {})
 
     def test_agy_status_reads_agy_lane_hook_state_for_matching_process(self):

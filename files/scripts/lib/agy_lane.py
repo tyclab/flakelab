@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 
-from herdr_core import Refusal
+from session_common import Refusal, clean_agent_env
 import session_map
 
 UUID = session_map.UUID
@@ -266,8 +266,9 @@ REMOTE_FLAG = "--remote-control"
 # its first input and drops a first prompt given beside it (the issue: flag before -i, 1.5.25; measured
 # on 1.5.30: in every order). So the flag never goes beside a first prompt. On Herdr `flakelab sessions
 # --start` sends the brief as the lane's first message (herdr_sessions.agy_brief); where no brief can be
-# sent (tmux, --here, a prompt among the words after --) the prompt wins and the lane starts without
-# Remote Control. Change back when the flag keeps -i's prompt: the flag on every start, the brief with -i.
+# sent (--here, a prompt among the words after --) the prompt wins and the lane starts without Remote
+# Control; on tmux the brief is typed once agy waits for input (tmux_brief). Change back when the flag
+# keeps -i's prompt: the flag on every start, the brief with -i.
 PROMPT_FLAGS = ("-i", "--prompt-interactive")
 
 
@@ -349,11 +350,8 @@ def clean_env(cwd, keep_tmux=False):
     PWD is the resolved folder that trust() listed: agy may take its workspace from PWD. PATH ends
     with flakelab.agy.lanePath's folders.
     """
-    from herdr_sessions import clean_agent_env
-    env = clean_agent_env()
-    if keep_tmux:
-        # In a tmux pane these name the pane agy really runs in.
-        env.update({key: os.environ[key] for key in ("TMUX", "TMUX_PANE") if key in os.environ})
+    # In a tmux pane TMUX and TMUX_PANE name the pane agy really runs in.
+    env = clean_agent_env(keep_tmux=keep_tmux)
     env["PWD"] = cwd
     path = lane_path(env.get("PATH"))
     if path is not None:
@@ -512,10 +510,12 @@ def observe(root, procs=None, pane=False):
     pane: root is a tmux lane's pane process, which becomes agy by exec: starting until then.
     """
     procs = procs or session_map.Procs()
+    # Whether the pane still runs the launcher is read before agy is looked for: the launcher
+    # execs agy, and in the other order an exec between the two reads matches neither.
+    starting = bool(pane and root and launching(procs, root))
     pid = process(root, procs)
     if not pid:
-        state = "starting" if pane and root and launching(procs, root) else "exited"
-        return {"state": state, "session": None, "pid": None}
+        return {"state": "starting" if starting else "exited", "session": None, "pid": None}
     session = session_map.agy_session(procs, pid)
     result = {"session": session, "pid": pid, "start": procs.start(pid)}
     # Without a conversation, agy has had no first message yet.
@@ -627,6 +627,7 @@ def tmux_lane(target):
     except subprocess.CalledProcessError:  # no agents session, so no lane
         return None
     procs = session_map.Procs()
+    found = []
     for line in rows.splitlines():
         window, panes, pane, pid, mode, dead, mark, command = (line.split("\x1f", 7) + [""] * 8)[:8]
         if not mark.startswith("agy:") or dead == "1" or not lane_command(command) or not pid.isdigit():
@@ -643,10 +644,13 @@ def tmux_lane(target):
         except (OSError, TypeError):
             folder = ""
         # A named lane whose agy holds no conversation (yet, or a new one) is not that lane: never idle.
-        return {**observed, "session": observed.get("session") or marked or None,
-                "unnamed": bool(marked) and not observed.get("session"),
-                "window": window, "pane": pane, "in_mode": mode == "1", "cwd": folder}
-    return None
+        found.append({**observed, "session": observed.get("session") or marked or None,
+                      "unnamed": bool(marked) and not observed.get("session"),
+                      "window": window, "pane": pane, "in_mode": mode == "1", "cwd": folder})
+    if len({lane["window"] for lane in found}) > 1:
+        raise Refusal(f"{target} names {len(found)} agy lanes ({', '.join(lane['window'] for lane in found)}); "
+                      "name one by its window id, nothing was typed")
+    return found[0] if found else None
 
 
 def screen(pane):
@@ -664,16 +668,18 @@ def screen(pane):
     rules = [index for index, line in enumerate(lines) if RULE.fullmatch(line.strip())]
     box = cursor = None
     end = False
+    rows = 0
     if len(rules) >= 2 and rules[-1] - rules[-2] > 1 and lines[rules[-2] + 1].lstrip().startswith(">"):
         first, last = rules[-2] + 1, rules[-1] - 1
         box = "\n".join(line.strip() for line in lines[first:last + 1]).removeprefix(">").strip()
+        rows = last - first + 1
         prompt = lines[first].index(">") + 2
         if shown == "1" and x.isdigit() and y.isdigit() and first <= int(y) <= last:
             cursor = (int(x) - prompt, int(y) - first)
             # Right after the box's last character; tmux counts cells, so only where each character is one.
             end = int(y) == last and lines[last].strip() != "" and lines[last].isascii() and int(x) == len(lines[last])
     after = [line.strip() for line in lines[rules[-1] + 1:]] if rules else []
-    return {"box": box, "cursor": cursor, "end": end, "after": after}
+    return {"box": box, "cursor": cursor, "end": end, "after": after, "rows": rows}
 
 
 def tmux_state(lane):
@@ -708,40 +714,139 @@ def tmux_wait(target, seconds):
     return 0 if state == "idle" else 1
 
 
-def tmux_close(target):
-    """Type /exit into an idle agy lane's empty input box, wait for agy to end; print its folder and conversation."""
+# Seconds between typing and the look before Enter: agy redraws its box in under 0.5 s. The env
+# name is the suites' seam.
+SETTLE = float(os.environ.get("FLAKELAB_AGY_SETTLE", "1"))
+
+
+def idle_lane(target, what):
     lane = tmux_lane(target)
     if not lane:
-        raise Refusal(f"not closed: no agy lane of flakelab holds {target}")
+        raise Refusal(f"{what}: no agy lane of flakelab holds {target}")
     state = tmux_state(lane)
     if state != "idle":
-        raise Refusal(f"not closed: {target} is {state}")
-    keys(lane["pane"], "-l", "/exit")
-    time.sleep(1)
-    # Enter only into the same agy, still idle by its hooks, out of copy mode, whose box holds
-    # just /exit under its completion list: a dialog, a turn or a draft since would take it.
+        raise Refusal(f"{what}: {target} is {state}; agy takes input only while idle")
+    return lane
+
+
+def same_lane(lane):
+    """The lane read again, nearest the Enter: the same agy process and conversation, else None."""
+    try:
+        again = tmux_lane(lane["window"])
+    except Refusal:  # another conversation or a second pane
+        return None
+    if (again and lane.get("pid") is not None and not again["in_mode"]
+            and all(again.get(key) == lane.get(key) for key in ("pid", "start", "session", "pane"))):
+        return again
+    return None
+
+
+def type_slash(lane, command, what, turn=False):
+    """Type one slash command into an idle agy's empty input box and press Enter, only while the
+    same agy, still idle by its hooks and out of copy mode, shows just that command above its
+    completion list: a dialog, a turn or a draft since would take the Enter.
+
+    turn: the command runs a turn whose hooks replace the working mark (/compact); /exit runs none.
+    """
+    keys(lane["pane"], "-l", command)
+    time.sleep(SETTLE)
     try:
         seen = screen(lane["pane"])
     except subprocess.CalledProcessError:
-        seen = {"box": None, "cursor": None, "end": False, "after": []}
-    try:
-        again = tmux_lane(lane["window"])  # last, nearest the Enter
-    except Refusal:  # another conversation or a second pane
-        again = None
-    same = (bool(again) and lane.get("pid") is not None
-            and all(again.get(key) == lane.get(key) for key in ("pid", "start", "session")))
-    if (not same or again["state"] != lane["state"] or again["in_mode"] or seen["box"] != "/exit"
-            or seen["cursor"] != (len("/exit"), 0)
-            or not (seen["after"][:1] and seen["after"][0].startswith("> /exit"))
+        seen = {"box": None, "cursor": None, "end": False, "after": [], "rows": 0}
+    again = same_lane(lane)
+    if (not again or again["state"] != lane["state"] or seen["box"] != command
+            or seen["cursor"] != (len(command), 0)
+            or not (seen["after"][:1] and seen["after"][0].startswith("> " + command))
             or not any(line.startswith("esc to cancel") for line in seen["after"])):
         # Erased only in the same agy, out of copy mode, whose cursor stands right after what was typed.
-        if same and not again["in_mode"] and seen["end"] and (seen["box"] or "").endswith("/exit"):
+        if again and seen["end"] and (seen["box"] or "").endswith(command):
             try:
-                keys(lane["pane"], *["BSpace"] * len("/exit"))
+                keys(lane["pane"], *["BSpace"] * len(command))
             except subprocess.CalledProcessError:  # the pane is gone
                 pass
-        raise Refusal(f"not closed: {lane['window']} changed while /exit was typed; Enter was not sent")
-    keys(lane["pane"], "Enter")
+        raise Refusal(f"{what}: {lane['window']} changed while {command} was typed; Enter was not sent")
+    undo = sending(lane) if turn else (lambda: None)
+    try:
+        keys(lane["pane"], "Enter")
+    except BaseException:
+        undo()
+        raise
+
+
+def flat(text):
+    return "".join(text.split())
+
+
+def paste(pane, text):
+    """Text into the pane as one bracketed paste: a line break in it does not submit."""
+    name = f"flakelab-agy-{os.getpid()}"
+    subprocess.run(["tmux", "load-buffer", "-b", name, "-"], input=text.encode(), check=True, timeout=10)
+    subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", name, "-t", pane], check=True, timeout=10)
+
+
+def type_text(lane, text, what):
+    """Paste text into an idle agy's empty input box and press Enter after a second look: the same
+    agy and conversation, out of copy mode, whose box holds that text (line wrapping aside) with
+    the cursor on its last line. Otherwise Enter is not sent and the text stays as a draft, said so;
+    the working mark goes back only where no hook wrote since."""
+    if not text.strip():
+        raise Refusal(f"{what}: the message is empty; nothing was typed")
+    undo = sending(lane)
+    try:
+        paste(lane["pane"], text)
+        time.sleep(SETTLE)
+        try:
+            seen = screen(lane["pane"])
+        except subprocess.CalledProcessError:
+            seen = {"box": None, "cursor": None, "end": False, "after": [], "rows": 0}
+        if (not same_lane(lane) or flat(seen["box"] or "") != flat(text)
+                or not seen["cursor"] or seen["cursor"][1] != seen["rows"] - 1):
+            raise Refusal(f"{what}: {lane['window']} does not show the pasted text as typed, or changed meanwhile; "
+                          "Enter was not sent, and what was pasted may stay in agy's input box")
+        keys(lane["pane"], "Enter")
+    except BaseException:
+        undo()
+        raise
+    return {"session": lane.get("session"), "window": lane["window"], "submitted": True}
+
+
+def tmux_send(target, text):
+    """A message into an idle agy lane; a slash command goes through --compact or --close."""
+    if text.lstrip().startswith("/"):
+        raise Refusal("agy runs a slash command without a turn; use --compact or --close, or type it "
+                      "in the terminal. No message sent")
+    return type_text(idle_lane(target, "not sent"), text, "not sent")
+
+
+def tmux_compact(target):
+    lane = idle_lane(target, "not compacted")
+    type_slash(lane, "/compact", "not compacted", turn=True)
+    return {"session": lane.get("session"), "window": lane["window"], "compacting": True}
+
+
+def tmux_brief(window, text, seconds):
+    """The first prompt of a lane started with Remote Control, which agy takes as its first input
+    and holds a conversation for (REMOTE_FLAG): typed once, once that agy waits in its empty box."""
+    deadline = time.monotonic() + seconds
+    while True:
+        lane = tmux_lane(window)
+        if lane is None:
+            raise Refusal(f"the agy in {window} ended before it took its first prompt")
+        state = tmux_state(lane) if lane.get("session") else "starting"
+        if state == "idle":
+            break
+        if state not in ("starting", "working") or time.monotonic() >= deadline:
+            raise Refusal(f"the agy in {window} is {state} and did not wait for input within {seconds:g} s; "
+                          "its first prompt was not typed")
+        time.sleep(0.25)
+    return type_text(lane, text, "first prompt not sent")
+
+
+def tmux_close(target):
+    """Type /exit into an idle agy lane's empty input box, wait for agy to end; print its folder and conversation."""
+    lane = idle_lane(target, "not closed")
+    type_slash(lane, "/exit", "not closed")
     deadline = time.monotonic() + 15
     while running(lane["pid"], lane["start"]):
         if time.monotonic() >= deadline:
@@ -788,6 +893,19 @@ def main(argv_=None):
         return 0
     if command == "tmux" and rest[:1] == ["wait"] and len(rest) in (2, 3):
         return tmux_wait(rest[1], float(rest[2]) if len(rest) == 3 else float("inf"))
+    if command == "tmux" and rest[:1] == ["state"] and len(rest) == 2:
+        lane = tmux_lane(rest[1])
+        print(json.dumps({"session": (lane or {}).get("session") or rest[1], "window": (lane or {}).get("window"),
+                          "state": tmux_state(lane) if lane else "absent"}, separators=(",", ":")))
+        return 0
+    if command == "tmux" and rest[:1] in (["send"], ["compact"]) and len(rest) == 2:
+        result = (tmux_send(rest[1], sys.stdin.buffer.read().decode("utf-8")) if rest[0] == "send"
+                  else tmux_compact(rest[1]))
+        print(json.dumps(result))
+        return 0
+    if command == "tmux" and rest[:1] == ["brief"] and len(rest) == 3:
+        print(json.dumps(tmux_brief(rest[1], sys.stdin.buffer.read().decode("utf-8"), float(rest[2]))))
+        return 0
     if command == "tmux" and rest[:1] == ["has"] and len(rest) == 2:
         return 0 if tmux_lane(rest[1]) else 1
     if command == "remote-control" and not rest:  # for the tmux start's note: whether the option is on
@@ -796,7 +914,8 @@ def main(argv_=None):
         words = remote(rest[1:]) if rest[1] == "agy" else rest[1:]
         return os.execvpe(words[0], words, clean_env(os.getcwd(), keep_tmux=True))
     print("usage: agy_lane.py hook | trust DIR | sessions PID... | state PID:ID... | wait PID SECONDS"
-          " | tmux has|read|close TARGET | tmux wait TARGET [SECONDS] | remote-control | exec -- agy ARGS...",
+          " | tmux has|read|state|close|compact TARGET | tmux send TARGET (text on stdin) | tmux wait TARGET [SECONDS]"
+          " | tmux brief WINDOW SECONDS (text on stdin) | remote-control | exec -- agy ARGS...",
           file=sys.stderr)
     return 2
 

@@ -582,12 +582,13 @@ google-antigravity/antigravity-cli, read 2026-12-12 on agy 1.5.30:
   while an approval prompt or a question waits. `agy.remoteControl` turns on
   Remote Control in every lane (`lib/agy_lane.py`).
 - **#2337** (open): `agy --remote-control -i PROMPT` turns Remote Control on
-  and drops the prompt; on 1.5.30 in every order of the two flags. On Herdr
-  a lane starts with the flag and gets its brief as its first message
-  (`lib/herdr_sessions.py` `agy_brief`). Where no brief can be sent (tmux,
-  `--here`, a brief that starts with `/`, a prompt among the words after
-  `--`) the prompt wins, the lane starts without Remote Control and the start
-  says so (`lib/agy_lane.py` `REMOTE_FLAG`).
+  and drops the prompt; on 1.5.30 in every order of the two flags. A lane
+  starts with the flag and gets its brief as its first message (Herdr
+  `lib/herdr_sessions.py` `agy_brief`, tmux `lib/agy_lane.py` `tmux_brief`).
+  Where no brief can be sent (`--here`, a brief that starts with `/`, a
+  prompt among the words after `--`) the prompt wins, the lane starts
+  without Remote Control and the start says so (`lib/agy_lane.py`
+  `REMOTE_FLAG`).
 - **#1792** (open, reported for 1.5.15 to 1.5.20, not checked here): on the
   Remote Control page, a conversation opened from the sidebar of another
   lane's instance is loaded into that lane's process, with its folder,

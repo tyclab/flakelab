@@ -65,6 +65,8 @@ class FakeCodex:
         self.threads = {}  # id -> {"state", "model", "effort", "name", "cwd", "parent", "turns": [[id, status]]}
         self.terminals = {}  # thread id -> [command]
         self.archived = []
+        self.steered = []  # (thread id, input) of every accepted turn/steer
+        self.compacted = []
         self.counter = 0
         # Behaviour a case can set.
         self.page_size = 0  # model/list and terminal lists in pages of this many (0: one page)
@@ -381,6 +383,21 @@ class FakeCodex:
             if not self.stubborn:
                 active[1] = "interrupted"
                 t["state"] = "idle"
+            return {}
+        # Not recorded: shaped after the protocol schema of codex-cli 0.179.0
+        # (codex app-server generate-json-schema: TurnSteerResponse, ThreadCompactStartResponse).
+        if method == "turn/steer":
+            t = self._need(params["threadId"])
+            active = t["turns"][-1] if t["turns"] and t["turns"][-1][1] == "inProgress" else None
+            if active is None or active[0] != params.get("expectedTurnId"):
+                raise LookupError(f"expected active turn id {params.get('expectedTurnId')} but found {active[0] if active else 'none'}")
+            self.steered.append((params["threadId"], params["input"]))
+            return {"turnId": active[0]}
+        if method == "thread/compact/start":
+            t = self._need(params["threadId"], loaded=True)
+            if t["state"] != "idle":
+                raise LookupError("compaction needs an idle thread")
+            self.compacted.append(params["threadId"])
             return {}
         if method == "thread/archive":
             self._need(params["threadId"])

@@ -22,6 +22,7 @@ import herdr_launch_hold as admission
 import herdr_recovery as recovery
 from herdr_core import Core, Refusal, RpcError
 import session_map
+from session_common import clean_agent_env, record_delivery
 
 LIB = Path(__file__).resolve().parent
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -640,19 +641,6 @@ def native_argv(row, prompt=None, new=False):
     return args
 
 
-def clean_agent_env():
-    from claude_lane import provider_key
-    remove = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_REMOTE_SESSION_ID",
-              "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
-              "CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS",
-              "CLAUDE_CODE_RESUME_PROMPT", "CLAUDE_CODE_RESUME_REASON", "CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS",
-              "CLAUDE_CODE_RESUME_SOURCE_ALIVE", "CLAUDE_CODE_RESUME_FROM_SESSION", "CLAUDE_CODE_WORKER_EPOCH",
-              "CLAUDE_CODE_SESSION_KIND", "CLAUDE_BG_POST_CLEAR_RESPAWN", "CLAUDE_BG_CARRIED_PROMPTS_SHA256",
-              "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
-              "CODEX_TOOL_CALL_ID", "ANTIGRAVITY_CONVERSATION_ID", "TYCSWAP_START_HOLD", "TYCSWAP_START_FAMILY", "TMUX", "TMUX_PANE", "WT_SESSION", "WT_PROFILE_ID"}
-    return {key: value for key, value in os.environ.items() if key not in remove and not provider_key(key)}
-
-
 def ensure_codex():
     # Native start is idempotent. A fresh start discards stale daemon recovery
     # snapshots; restart has different semantics and is deliberately never used.
@@ -982,11 +970,7 @@ def sent(store, key, steer=False, sender=...):
         row = rows[key]
         row["wake_allowed"] = True
         if sender:
-            entry = row.setdefault("messages", {}).setdefault(session_map.caller_key(sender), {
-                field: sender.get(field) for field in ("tool", "session", "pid", "start")})
-            entry["count"] = entry.get("count", 0) + 1
-            entry["steer"] = entry.get("steer", 0) + int(steer)
-            entry["last"] = round(time.time())
+            record_delivery(row.setdefault("messages", {}), sender, steer)
 
 
 def compact(row, core):

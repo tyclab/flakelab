@@ -3,9 +3,12 @@
 # named and never re-reads the login before; after tycswap moved a login, this tells each parked
 # session to go on, when the live account of the session's own store has room for the limit
 # that session hit. A store must match the reported login. An unknown store waits for native recovery.
-# Once per pane, store, account and window; never into a pane that
-# works, shows a dialog, is in copy mode or holds typed text. The tmux transport
-# sends Enter only after its pane shows the line; Herdr uses native peer messages.
+# Once per Claude process (session id, pid and process start), store, account and window; never
+# into a pane that works, shows a dialog, is in copy mode or holds typed text, and never into a
+# session flakelab sessions restored until it had explicit input since (@flakelab_restore_input).
+# On tmux the message goes through Claude's own inbox where the process has one, else it is typed
+# and Enter follows only while the pane shows the line and the same process, conversation, store
+# and room are still there; Herdr uses native peer messages.
 emulate -L zsh
 setopt pipefail extended_glob
 
@@ -59,8 +62,9 @@ fdir="$(jq -r '.fable.storeDir // empty' <<<"$st" 2>/dev/null)"
 [[ -n "$fdir" && "$(jq -r '.fable.state // empty' <<<"$st" 2>/dev/null)" == on ]] && load fable .fable
 (( ${#ROOM} )) || exit 0
 
-# Identify the credential store from the native Claude process. Private stores,
-# custom providers and unreadable processes cannot use either account's room.
+# Identify the credential store from the native Claude process: prints the store and that
+# process's pid. Private stores, custom providers and unreadable processes cannot use either
+# account's room.
 pane_store() {
   local p f item exe store profile process_env default_store="${HOME}/.claude"
   default_store="${default_store:A}"
@@ -85,8 +89,8 @@ pane_store() {
       [[ -z "$profile" ]] || profile="${profile:A}"
       [[ -z "$store" ]] || store="${store:A}"
       [[ -z "$profile" || "$profile" == "$default_store" ]] || return 1
-      if [[ -z "$store" || "$store" == "$default_store" ]]; then print -r -- default
-      elif [[ -n "$fdir" && "$store" == "${fdir:A}" ]]; then print -r -- fable
+      if [[ -z "$store" || "$store" == "$default_store" ]]; then print -r -- "default $p"
+      elif [[ -n "$fdir" && "$store" == "${fdir:A}" ]]; then print -r -- "fable $p"
       else return 1
       fi
       return 0
@@ -103,6 +107,38 @@ claude_capture() {
   fi
 }
 
+# The live registry row of a native Claude (lib/claude_inbox.py row): its conversation, process
+# start, whether it has an inbox, its transcript's last explicit input and its status.
+claude_row() {
+  local row
+  row="$(FLAKELAB_PROC_ROOT="$PROC" python3 "${SCRIPT_DIR}/lib/claude_inbox.py" row "$1" 2>/dev/null)" || return 1
+  jq -er '[.session, .procStart, (if .inbox then "inbox" else "keys" end), (.input // "none"), (.status // "unknown")] | join(" ")' <<<"$row" 2>/dev/null
+}
+
+# One wake or control of a lane at a time (claude-sessions' lane_lock takes the same files): a
+# send, compact or close of that session running now makes this one wait for the next run.
+lane_lock() {
+  local dir="${XDG_RUNTIME_DIR:-/run/user/${UID}}"
+  [[ -d "$dir" ]] || dir="${XDG_STATE_HOME:-${HOME}/.local/state}"
+  local file="${dir}/flakelab-sessions/${1//[^A-Za-z0-9_.:-]/_}.lock"
+  # zsystem flock opens the file without creating it.
+  mkdir -p -m 700 "${file:h}" && : >>"$file" && zmodload zsh/system && zsystem flock -t 0 "$file" 2>/dev/null
+}
+
+# The room key of a pane's store and limit now, or nothing without room.
+room_key() {
+  local store="$1" hit="$2" acct p5 p7 pf w5 w7 wf
+  [[ -n "${ROOM[$store]:-}" ]] || return 1
+  read -r acct p5 p7 pf w5 w7 wf <<<"${ROOM[$store]}"
+  # Shared 5-hour and weekly usage do not establish room on a separate model limit.
+  if grep -aF "You've hit your " <<<"$hit" | grep -aviE "You've hit your (Fable|5-hour|weekly|seven-day|7-day) limit" >/dev/null; then return 1; fi
+  if grep -qa 'Fable limit' <<<"$hit"; then
+    fable_room || return 1; print -r -- "${store}|${acct}|${wf}|${w5}"
+  else
+    session_room || return 1; print -r -- "${store}|${acct}|${w5}|${w7}"
+  fi
+}
+
 mkdir -p "$STATE" 2>/dev/null || exit 0
 panes | while read -r pane mode cmd top; do
   [[ "$pane" == \%<-> || "$pane" == h[0-9a-f-](#c36) ]] || continue
@@ -110,26 +146,46 @@ panes | while read -r pane mode cmd top; do
   [[ "$mode" == 0 ]] || continue
   look "$pane" || continue
   hit="$(usage_limit)" || continue
-  store="$(pane_store "$top")" || continue
-  [[ -n "${ROOM[$store]:-}" ]] || continue
-  read -r acct p5 p7 pf w5 w7 wf <<<"${ROOM[$store]}"
-  # Shared 5-hour and weekly usage do not establish room on a separate model limit.
-  if grep -aF "You've hit your " <<<"$hit" | grep -aviE "You've hit your (Fable|5-hour|weekly|seven-day|7-day) limit" >/dev/null; then continue; fi
-  if grep -qa 'Fable limit' <<<"$hit"; then
-    fable_room || continue; key="${store}|${acct}|${wf}|${w5}"
-  else
-    session_room || continue; key="${store}|${acct}|${w5}|${w7}"
-  fi
+  found="$(pane_store "$top")" || continue
+  store="${found%% *}" cpid="${found##* }"
+  key="$(room_key "$store" "$hit")" || continue
+  acct="${${key#*|}%%|*}"
   # One line between the rules, empty or a dim placeholder.
   (( at[-1] - at[-2] == 2 )) && [[ -z "$(box)" ]] || continue
-  # A key written before the stores were named is the shared login's.
-  old="$(<"$STATE/${pane#%}" 2>/dev/null)"
-  [[ -z "$old" || "$old" == (default|fable)\|* ]] || old="default|${old}"
-  [[ "$old" == "$key" ]] && continue
   [[ "$store" == fable ]] && login="Fable login" || login="shared login"
   msg="flakelab: the ${login} is on an account with room now (account ${acct}); go on where you stopped."
   if [[ "$pane" == h* ]]; then
+    # A key written before the stores were named is the shared login's.
+    old="$(<"$STATE/${pane#%}" 2>/dev/null)"
+    [[ -z "$old" || "$old" == (default|fable)\|* ]] || old="default|${old}"
+    [[ "$old" == "$key" ]] && continue
     herdr --wake-send "${pane#h}" --prompt "$msg" >/dev/null || continue
+    print -r -- "$key" >"$STATE/${pane#%}"
+    print -r -- "woke ${pane} (account ${acct}, ${key})"
+    continue
+  fi
+  # The process the pane shows, by its registry row: a pane reused by another Claude, or the same
+  # conversation in a new process, is another wake.
+  ident="$(claude_row "$cpid")" || continue
+  read -r sid start transport input native_state <<<"$ident"
+  statefile="${STATE}/${sid}-${cpid}-${start}"
+  [[ -r "$statefile" && "$(<"$statefile")" == "$key" ]] && continue
+  restored="$(tmux show-options -w -v -t "$pane" @flakelab_restore_input 2>/dev/null)"
+  if [[ -n "$restored" ]]; then
+    if [[ "$restored" == "$input" ]]; then
+      print -r -- "held ${pane}: session ${sid} was restored and has had no input since; not woken"
+      continue
+    fi
+    tmux set-option -w -u -t "$pane" @flakelab_restore_input 2>/dev/null
+  fi
+  lane_lock "claude:${sid}" || continue
+  if [[ "$transport" == inbox ]]; then
+    if ! refused="$(print -rn -- "$msg" | python3 "${SCRIPT_DIR}/lib/claude_inbox.py" send --idle-only --expect "${cpid}:${start}" "$sid" next 2>&1 >/dev/null)"; then
+      # A message whose outcome is not known may have arrived: never sent again in this window.
+      [[ "$refused" == *"outcome unknown"* ]] && print -r -- "$key" >"$statefile"
+      print -r -- "not woken ${pane}: ${refused#Error: }"
+      continue
+    fi
   else
     tmux send-keys -t "$pane" -l "$msg" || continue
     sleep "${FLAKELAB_WAKE_SETTLE:-0.5}"
@@ -137,9 +193,20 @@ panes | while read -r pane mode cmd top; do
       print -r -- "not submitted in ${pane}: its input box does not show the line"
       continue
     fi
+    # Nearest the Enter: the same process and conversation with no newer input, the same store,
+    # and its account still with room for that limit.
+    ROOM=()
+    if st="$(tycswap status --json 2>/dev/null)"; then
+      load default .active
+      [[ -n "$fdir" && "$(jq -r '.fable.state // empty' <<<"$st" 2>/dev/null)" == on ]] && load fable .fable
+    fi
+    if [[ "$(claude_row "$cpid")" != "$ident" || "$(pane_store "$top")" != "$found" || "$(room_key "$store" "$hit")" != "$key" ]]; then
+      print -r -- "not submitted in ${pane}: its session, store or room changed while the line was typed"
+      continue
+    fi
     tmux send-keys -t "$pane" Enter || continue
   fi
-  print -r -- "$key" >"$STATE/${pane#%}"
+  print -r -- "$key" >"$statefile"
   print -r -- "woke ${pane} (account ${acct}, ${key})"
 done
 exit 0

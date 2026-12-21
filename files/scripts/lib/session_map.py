@@ -4,9 +4,10 @@
 caller() names the agent conversation a `flakelab sessions --start` or `--send` runs under:
 the nearest Claude Code, Codex or agy process among its ancestors, with the conversation id
 that tool gives its shell (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, ANTIGRAVITY_CONVERSATION_ID)
-or, for Claude Code, its session registry. build() joins the Herdr save, the Herdr core's
-terminals, a tmux host's window marks and the agent processes in /proc into nodes and edges.
-It writes nothing: no save, no core state, no tmux option.
+or, for Claude Code, its session registry. build() joins a tmux host's window marks and
+delivery counts, the agent processes in /proc and, where Herdr hosts the sessions, the Herdr
+save and the Herdr core's terminals into nodes and edges. It writes nothing: no save, no core
+state, no tmux option.
 """
 
 import json
@@ -29,7 +30,8 @@ CLAUDE_STATUS = {"busy": "working", "waiting": "blocked", "idle": "idle", "shell
 AGY_STATUS = {"working": "working", "idle": "idle", "waiting_for_approval": "blocked", "waiting_for_input": "blocked"}
 AGY_HELD = re.compile(r"/antigravity-cli/presence/(" + UUID.pattern + r")\.lock$")
 APPS = {"claude-code": "claude", "claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy"}
-TMUX_FIELDS = "#{pane_pid}\x1f#{session_name}\x1f#{window_name}\x1f#{@flakelab_session}\x1f#{@flakelab_caller}"
+TMUX_FIELDS = ("#{pane_pid}\x1f#{session_name}\x1f#{window_name}\x1f#{@flakelab_session}\x1f#{@flakelab_caller}"
+               "\x1f#{@flakelab_messages}")
 
 
 def proc_root():
@@ -155,14 +157,11 @@ def caller(environ=None, pid=None, procs=None, home=None):
         (tool, session), agent = named[0], None
     return {"tool": tool, "session": session, "pid": agent,
             "start": procs.start(agent) if agent else None,
-            "terminal": environ.get("HC_TERMINAL_ID") or None}
+            # A Herdr terminal only where Herdr hosts the sessions: a shell that outlived it keeps a stale one.
+            "terminal": (environ.get("HC_TERMINAL_ID") or None)
+            if environ.get("FLAKELAB_SESSIONS_BACKEND") == "herdr" else None}
 
 
-def caller_key(value):
-    """One sender for --send bookkeeping: its conversation, else its process instance."""
-    if value.get("session"):
-        return f"{value['tool']}:{value['session']}"
-    return f"{value.get('tool')}:pid:{value.get('pid')}:{value.get('start')}"
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +192,7 @@ def herdr_terminals(core_factory):
 
 
 def tmux_panes(run=subprocess.run):
-    """pane pid -> {session, window, mark, caller} of every tmux pane; empty without a server."""
+    """pane pid -> {session, window, mark, caller, messages} of every tmux pane; empty without a server."""
     if not shutil.which("tmux"):
         return {}
     try:
@@ -202,14 +201,19 @@ def tmux_panes(run=subprocess.run):
         return {}
     panes = {}
     for line in out.stdout.splitlines() if out.returncode == 0 else []:
-        pid, session, window, mark, called = (line.split("\x1f") + [""] * 5)[:5]
+        pid, session, window, mark, called, messages = (line.split("\x1f") + [""] * 6)[:6]
         if not pid.isdigit():
             continue
         try:
             called = json.loads(called) if called else None
         except ValueError:
             called = None
-        panes[int(pid)] = {"session": session, "window": window, "mark": mark.removeprefix("claude:"), "caller": called}
+        try:
+            messages = json.loads(messages) if messages else {}
+        except ValueError:
+            messages = {}
+        panes[int(pid)] = {"session": session, "window": window, "mark": mark.removeprefix("claude:"), "caller": called,
+                           "messages": messages if isinstance(messages, dict) else {}}
     return panes
 
 
@@ -403,7 +407,7 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
             if pid:
                 term_pids[pid] = address
     for found in agent_processes(procs, home):
-        host, tmux_caller = None, None
+        host, tmux_caller, tmux_messages = None, None, {}
         for ancestor in procs.ancestors(found["pid"]):
             if ancestor in term_pids:
                 host = {"kind": "herdr", "terminal": term_pids[ancestor],
@@ -412,7 +416,7 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
             if ancestor in panes:
                 pane = panes[ancestor]
                 host = {"kind": "tmux", "session": pane["session"], "window": pane["window"]}
-                tmux_caller = pane["caller"]
+                tmux_caller, tmux_messages = pane["caller"], pane.get("messages") or {}
                 break
             comm = (procs.read(ancestor, "comm") or "").strip()
             if comm.startswith("Relay("):
@@ -447,7 +451,7 @@ def build(store_rows, terminals, procs, home, panes=None, now=None):
                    "status": status or "unknown", "running": True,
                    "host": host or {"kind": "terminal"}, "pid": found["pid"], "start": found["start"],
                    "cwd": found["cwd"], "started": started(found["start"]), "caller": tmux_caller,
-                   "parent_terminal": spawner})
+                   "parent_terminal": spawner, "messages": tmux_messages})
     # Edges: who started which (one starter per session), then who sent to whom.
     started_by = {}
     for ident, node in list(graph.nodes.items()):
@@ -496,6 +500,20 @@ def store_file():
         return None
 
 
+def herdr_host():
+    """Herdr's save and core, only on a box whose sessions Herdr hosts (FLAKELAB_SESSIONS_BACKEND=herdr):
+    the tmux host never imports a Herdr module."""
+    if os.environ.get("FLAKELAB_SESSIONS_BACKEND") != "herdr":
+        return {}, None, [], "off"
+    try:
+        from herdr_core import Core
+    except ImportError as error:
+        return {}, f"Herdr modules unavailable: {error}", [], "absent"
+    rows, note = read_store(store_file())
+    terminals, herdr = herdr_terminals(Core)
+    return rows, note, terminals, herdr
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["caller"]:
@@ -504,9 +522,7 @@ def main(argv=None):
     if any(word not in ("--json",) for word in argv):
         print("usage: flakelab sessions --map [--json]", file=sys.stderr)
         return 2
-    from herdr_core import Core
-    rows, note = read_store(store_file())
-    terminals, herdr = herdr_terminals(Core)
+    rows, note, terminals, herdr = herdr_host()
     result = build(rows, terminals, Procs(), home_dir(), tmux_panes())
     result["herdr"] = herdr
     if note:

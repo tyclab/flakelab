@@ -91,6 +91,30 @@ IDENTITY_KEYS = PROVIDER_KEYS | {
 }
 
 
+def tycswap_root():
+    return Path(os.environ.get("FLAKELAB_TYCSWAP_ROOT")
+                or Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "tycswap")
+
+
+def inherited(key, value):
+    """A setting tycswap start gave the calling session, not one its caller chose: its
+    per-session link or Fable store (both under tycswap's root) in
+    CLAUDE_SECURESTORAGE_CONFIG_DIR, or that variable set empty for a nested start. Passed on,
+    it would pin the child to the parent's login link; dropped, tycswap places the child."""
+    if key != "CLAUDE_SECURESTORAGE_CONFIG_DIR":
+        return False
+    if not value:
+        return True
+    root = os.path.abspath(tycswap_root())
+    path = os.path.abspath(value)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def chosen(environ):
+    """The caller's provider settings without what tycswap start handed down."""
+    return {k: v for k, v in environ.items() if provider_key(k) and not inherited(k, v)}
+
+
 def explicit_identity(keys):
     return any(
         k in IDENTITY_KEYS or (k.startswith("ANTHROPIC_") and k.endswith("_BASE_URL"))
@@ -99,7 +123,11 @@ def explicit_identity(keys):
 
 
 def launch(keys, args):
-    env = {k: v for k, v in os.environ.items() if not provider_key(k) or k in keys}
+    # The window runs with the tmux server's environment, which keeps whatever the client
+    # that started the server had: no calling agent's identity or tycswap start mark, and
+    # only the provider settings this start's caller chose (keys).
+    from session_common import clean_agent_env
+    env = clean_agent_env(keep=keys, keep_tmux=True)
     # An explicit profile or authentication mode belongs to the caller. The
     # managed PATH launcher handles ordinary starts; a custom identity runs
     # against the installer's native executable exactly as configured.
@@ -116,6 +144,8 @@ def resume(environ, cwd, sid):
     env = dict(entry.split("=", 1) for entry in entries if "=" in entry)
     if not env:
         sys.exit("Cannot identify the credential context of the session")
+    # A session tycswap placed resumes through tycswap again, not on its old session link.
+    env = {k: v for k, v in env.items() if not inherited(k, v)}
     if not cwd or not Path(cwd).is_dir():
         sys.exit("Cannot locate the session's working directory")
     command = ["cd " + shlex.quote(cwd)]
@@ -144,11 +174,14 @@ def new_window(keys, args):
 
     env_args = [arg for key in keys for arg in ("-e", f"{key}={os.environ[key]}")]
     command = " ".join(quoted(arg) for arg in [args[0], *env_args, *args[1:]])
+    from session_common import clean_agent_env
     proc = subprocess.run(
         ["tmux", "start-server", ";", "source-file", "-"],
         input=(command + "\n").encode(),
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        # The server this may start keeps its environment for every window: not the caller's identity.
+        env=clean_agent_env(keep_tmux=True, providers=True),
     )
     if proc.returncode:
         sys.exit("tmux could not create the Claude window")
@@ -161,9 +194,8 @@ if __name__ == "__main__":
     elif sys.argv[1] == "resume":
         resume(Path(sys.argv[2]), *sys.argv[3:])
     elif sys.argv[1] == "keys":
-        for key in sorted(os.environ):
-            if provider_key(key):
-                print(key)
+        for key in sorted(chosen(os.environ)):
+            print(key)
     else:
         boundary = sys.argv.index("--")
         keys, args = sys.argv[2:boundary], sys.argv[boundary + 1 :]

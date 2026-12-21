@@ -134,7 +134,10 @@ case "$1" in
   -V)          print -r -- "tmux 3.4"; exit 0 ;;
   list-panes)  [[ -r "${TMUX_PANES:-}" ]] && cat "${TMUX_PANES}"; exit 0 ;;
   list-sessions) [[ -r "${TMUX_SESSIONS:-}" ]] && cat "${TMUX_SESSIONS}"; exit 0 ;;
-  display-message) [[ "${@[-1]}" == '#{pid}' ]] && { print 20; exit 0 }; exit 1 ;;
+  display-message)
+    [[ "${@[-1]}" == '#{pid}' ]] && { print 20; exit 0 }
+    [[ "${@[-1]}" == '#{socket_path}' ]] && { print -r -- "${TMUX_SOCKET_FIXTURE}"; exit 0 }
+    exit 1 ;;
   has-session) [[ -n "${FAKE_TMUX_HAS:-}" ]] ;;
   new-session|new-window)
     # Window ids count up from @10 per -P call, this one included.
@@ -146,6 +149,7 @@ case "$1" in
     exit 0 ;;
   set-option)
     [[ "$2 $3 $5" == "-w -t @flakelab_caller" && $# == 6 ]] && { print -r -- "$4${US}$6" >> "${TMUX_CALLERS:-/dev/null}"; exit 0 }
+    [[ "$2 $3 $5" == "-w -t @flakelab_restore_input" && $# == 6 ]] && { print -r -- "$4${US}$6" >> "${TMUX_HOLDS}"; exit 0 }
     [[ "$2 $3 $5" == "-w -t @flakelab_session" && $# == 6 ]] || exit 1
     awk -F"$US" -v w="$4" '$1 == w {found=1} END {exit !found}' "${TMUX_CREATED}" || exit 1
     print -r -- "$4${US}$6" >> "${TMUX_OPEN_MARKS}" ;;
@@ -159,7 +163,8 @@ STUB
 chmod +x "${TMUXBIN}/tmux"
 export US
 export TMUX_CREATED="${BASE}/created" TMUX_OPEN_MARKS="${BASE}/open-marks" TMUX_EARLY_UNKNOWN="${BASE}/early-unknown"
-: > "${TMUX_CREATED}"; : > "${TMUX_OPEN_MARKS}"; : > "${TMUX_EARLY_UNKNOWN}"
+export TMUX_HOLDS="${BASE}/holds" TMUX_SOCKET_FIXTURE="${BASE}/tmux sock"
+: > "${TMUX_CREATED}"; : > "${TMUX_OPEN_MARKS}"; : > "${TMUX_EARLY_UNKNOWN}"; : > "${TMUX_HOLDS}"
 export TMUX_LOG="${BASE}/tmux.log"
 export TMUX_PANES="${BASE}/panes"
 {
@@ -289,7 +294,7 @@ contains "--open reports the count" "${ERR}" "opened 3 tab(s)"
 excludes "--open does not report a failure for the first tab" "${ERR}" "wt.exe failed"
 
 # With tmux: a window per session in the agents server, a view per tab.
-: > "${WT_LOG}"; : > "${TMUX_LOG}"
+: > "${WT_LOG}"; : > "${TMUX_LOG}"; : > "${TMUX_HOLDS}"
 export FAKE_TMUX_HAS=1
 FAKE_PGREP_NONE=1 run_tmux --open
 check "--open with tmux exits 0" "${RC}" "0"
@@ -306,6 +311,9 @@ check "the view is set to go away with its client, by a hook" "$(grep -c -E '^se
 excludes "not by destroy-unattached, which tmux 3.4 applies before anything attaches" "$(<"${TMUX_LOG}")" "destroy-unattached"
 contains "the view's current window is the session's window" "$(<"${TMUX_LOG}")" "select-window -t agents-10-"
 contains "the tab attaches the view instead of running the tool" "$(wt_rows)" "agents-10-"
+contains "on this server's socket, the view by its exact name" "$(wt_rows)" "-- tmux -S ${TMUX_SOCKET_FIXTURE} attach-session -t =agents-10-"
+check "the restored Claude is held from automatic wake until it has input (none so far)" "$(cut -d"$US" -f2 "${TMUX_HOLDS}" | sort -u)" "none"
+check "only the Claude windows are held" "$(grep -c . "${TMUX_HOLDS}")" "$(grep -c "@flakelab_session claude:" "${TMUX_LOG}")"
 excludes "the tab does not resume the session itself" "$(<"${WT_LOG}")" "claude --resume"
 contains "--open with tmux reports the count" "${ERR}" "opened 3 tab(s)"
 unset FAKE_TMUX_HAS
@@ -394,10 +402,13 @@ check "--start with a missing directory exits 2" "${RC}" "2"
 export FAKE_TMUX_HAS=1
 run_tmux --start claude "${WORK}" --detach -- --model opus
 check "--start --detach exits 0" "${RC}" "0"
-contains "the window is named after the tool and the directory" "$(<"${TMUX_LOG}")" "new-window -d -P -F #{window_id} -t agents -n claude-work_dir -e PATH=${TMUXBIN}:${PATH} -c ${WORK} claude --model opus"
-contains "--start reports the window" "${ERR}" "started claude in ${WORK} as agents:claude-work_dir (@10)"
+contains "the window is named after the tool and the directory, and runs the managed launcher with a session id" "$(<"${TMUX_LOG}")" "new-window -d -P -F #{window_id} -t agents -n claude-work_dir -e PATH=${TMUXBIN}:${PATH} -c ${WORK} exec python3 ${(q)SCRIPT_DIR}/lib/claude_lane.py launch -- --session-id "
+PLAIN_SID="$(jq -r .session <<<"$OUT")"
+contains "the caller's words follow the session id" "$(<"${TMUX_LOG}")" "launch -- --session-id ${PLAIN_SID} --model opus"
+contains "the window is marked with that session, as a prompted start is" "$(<"${TMUX_LOG}")" "set-option -w -t @10 @flakelab_session claude:${PLAIN_SID}"
+contains "--start reports the window" "${ERR}" "started claude in ${WORK} as agents:claude-work_dir (@10), session ${PLAIN_SID}"
 TYCSWAP_PLACEMENT_BROKER=/fixture/questions run_tmux --start claude "${WORK}" --detach -- --model mythos
-contains "a detached Claude start forwards its broker to the unattended pane" "$(<"${TMUX_LOG}")" "-e TYCSWAP_PLACEMENT_BROKER=/fixture/questions -e TYCSWAP_NO_PROMPT=1 -c ${WORK} claude --model mythos"
+contains "a detached Claude start forwards its broker to the unattended pane" "$(<"${TMUX_LOG}")" "-e TYCSWAP_PLACEMENT_BROKER=/fixture/questions -e TYCSWAP_NO_PROMPT=1 -c ${WORK} exec python3 ${(q)SCRIPT_DIR}/lib/claude_lane.py launch -- --session-id "
 contains "--start --detach says how to attach" "${ERR}" "attach with: flakelab sessions --attach claude-work_dir"
 excludes "--start --detach opens no view" "$(<"${TMUX_LOG}")" "attach-session"
 # Not at a terminal (the suite's stdin is not a tty): started, not attached.
@@ -405,10 +416,19 @@ excludes "--start --detach opens no view" "$(<"${TMUX_LOG}")" "attach-session"
 run_tmux --start codex "${WORK}"
 check "--start with no terminal exits 0" "${RC}" "0"
 contains "--start with no terminal still says how to attach" "${ERR}" "attach with: flakelab sessions --attach codex-work_dir"
+contains "a plain Codex window is marked as Codex whose conversation is not known yet" "$(<"${TMUX_LOG}")" "@flakelab_session codex:"
+: > "${TMUX_LOG}"
+run_tmux --start claude "${WORK}" --detach -- --resume "${SID_A}" --model opus
+contains "a plain start that resumes a session runs and marks that session" "$(<"${TMUX_LOG}")" "launch -- --resume ${SID_A} --model opus"
+contains "with its own id as the mark" "$(<"${TMUX_LOG}")" "@flakelab_session claude:${SID_A}"
+: > "${TMUX_LOG}"
+run_tmux --start claude "${WORK}" --detach -- --continue
+contains "a start that names no conversation runs as typed" "$(<"${TMUX_LOG}")" "-c ${WORK} claude --continue"
+excludes "and gets no mark" "$(<"${TMUX_LOG}")" "@flakelab_session"
 unset FAKE_TMUX_HAS
 : > "${TMUX_LOG}"
 run_tmux --start claude "${WORK}" --detach
-contains "the first --start creates the agents session itself" "$(<"${TMUX_LOG}")" "new-session -d -P -F #{window_id} -s agents -n claude-work_dir -e PATH=${TMUXBIN}:${PATH} -c ${WORK} claude"
+contains "the first --start creates the agents session itself" "$(<"${TMUX_LOG}")" "new-session -d -P -F #{window_id} -s agents -n claude-work_dir -e PATH=${TMUXBIN}:${PATH} -c ${WORK} exec python3 ${(q)SCRIPT_DIR}/lib/claude_lane.py launch -- --session-id "
 
 # ---------------------------------------------------------------------------
 print -r -- ""
@@ -1106,6 +1126,7 @@ import runpy
 import sys
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
 lane = runpy.run_path(sys.argv[1])
 with patch.dict(os.environ, {
     "HOME": "/fixture", "PATH": "/bin", "CLAUDE_CODE_USE_VERTEX": "1",
@@ -1591,6 +1612,9 @@ unset FAKE_TMUX_HAS FLAKELAB_SESSIONS_SETTLE
 rm -rf "${PROC}/8060" "${PROC}/8600" "${PROC}/8700"
 
 if python3 "${SCRIPT_DIR}/lib/test-sessions-open.py"; then ok "Native session opening and grouped close"; else bad "Session opening fixtures"; fi
+# The real script end to end on a tmux server of its own, with stand-ins for the three agents and
+# none of this suite's other stubs.
+if PATH="${PATH#${STUBS}:}" python3 "${SCRIPT_DIR}/lib/test-sessions-tmux.py"; then ok "every control on a private tmux server"; else bad "every control on a private tmux server"; fi
 
 # ---------------------------------------------------------------------------
 # agy: a lane runs agy through lib/agy_lane.py, for real here against the fake /proc. Pid 8800 is
@@ -1630,7 +1654,14 @@ case "$1 $2" in
   "capture-pane -p") cat "${AGY_CAPTURE}" ;;
   "send-keys -t")
     [[ "$*" == *" -l /exit" && -n "${AGY_CAPTURE_TYPED:-}" ]] && { cp "${AGY_CAPTURE_TYPED}" "${AGY_CAPTURE}"; print -r -- "1 7 2" > "${AGY_CURSOR}" }
-    [[ "$*" == *" Enter" ]] && rm -f "${FLAKELAB_PROC_ROOT}/8800/stat" ;;
+    [[ "$*" == *" -l /compact" && -n "${AGY_CAPTURE_TYPED:-}" ]] && { sed 's|/exit|/compact|g; s|Exit the CLI|Compact the conversation|' "${AGY_CAPTURE_TYPED}" > "${AGY_CAPTURE}"; print -r -- "1 10 2" > "${AGY_CURSOR}" }
+    [[ "$*" == *" Enter" && "$(<"${AGY_CAPTURE}")" == *"> /exit"* ]] && rm -f "${FLAKELAB_PROC_ROOT}/8800/stat" ;;
+  "load-buffer -b") cat > "${AGY_BUFFER}" ;;
+  "paste-buffer -p")
+    # agy shows a paste in its input box, wrapped at the box's width, the cursor after it.
+    [[ -n "${AGY_PASTE_SWALLOW:-}" ]] && exit 0
+    print -rl -- reply "$(printf '─%.0s' {1..40})" "> $(<"${AGY_BUFFER}")" "$(printf '─%.0s' {1..40})" "? for shortcuts" > "${AGY_CAPTURE}"
+    print -r -- "1 $(( 2 + $(wc -m < "${AGY_BUFFER}") )) 2" > "${AGY_CURSOR}" ;;
   "select-window "*|"switch-client "*|"set-hook "*) ;;
   *) print -r -- "$*" >> "${AGY_UNKNOWN}"; exit 1 ;;
 esac
@@ -1641,7 +1672,7 @@ chmod +x "${AGYBIN}/tmux" "${AGYBIN}/agy"
 export AGY_TMUX_LOG="${BASE}/agy-tmux.log" AGY_CREATED="${BASE}/agy-created" AGY_MARKS="${BASE}/agy-marks" \
   AGY_WINDOWS="${BASE}/agy-windows" AGY_PANES="${BASE}/agy-panes" AGY_PANES_A="${BASE}/agy-panes-a" \
   AGY_CAPTURE="${BASE}/agy-capture" AGY_UNKNOWN="${BASE}/agy-unknown" XDG_RUNTIME_DIR="${BASE}/run" \
-  AGY_CURSOR="${BASE}/agy-cursor"
+  AGY_CURSOR="${BASE}/agy-cursor" AGY_BUFFER="${BASE}/agy-buffer"
 : > "${AGY_TMUX_LOG}"; : > "${AGY_CREATED}"; : > "${AGY_MARKS}"; : > "${AGY_UNKNOWN}"
 : > "${AGY_WINDOWS}"
 print -r -- "@20${US}1${US}%40${US}8800${US}0${US}0${US}agy:${SID_G}${US}exec python3 ${SCRIPT_DIR}/lib/agy_lane.py exec -- agy -i go" > "${AGY_PANES}"
@@ -1668,16 +1699,29 @@ contains "the window runs agy through the lane helper, the prompt one word" "$(<
 check "the window is marked at once, then with the conversation agy holds" "$(grep '@flakelab_session' "${AGY_MARKS}" | cut -d"$US" -f3 | paste -sd' ')" "agy: agy:${SID_G}"
 check "stdout names window and conversation" "${OUT}" "{\"window\":\"@20\",\"session\":\"${SID_G}\"}"
 check "with agy.remoteControl off the start has no note" "${ERR}" ""
-# agy.remoteControl: agy 1.5.30 drops -i's prompt beside --remote-control, and tmux has no send into an
-# agy lane: a lane with a first prompt keeps it and starts without Remote Control, said in a note.
+# agy.remoteControl: agy 1.5.30 drops -i's prompt beside --remote-control. The lane starts with Remote
+# Control (the lane helper adds the flag) and no -i; once agy holds its conversation and waits in its
+# empty box, the prompt is pasted once and Enter follows after a second look.
 mkdir -p "${HOME}/.config/flakelab"; print -r -- '{"remoteControl":true}' > "${HOME}/.config/flakelab/agy-lane.json"
-: > "${AGY_CREATED}"; : > "${AGY_TMUX_LOG}"
-run_agy --start agy "${WORK}" --prompt "go on" --name agy-lane --detach
-check "--start agy with Remote Control and a prompt exits 0" "${RC}" "0"
-contains "its window command keeps the prompt and carries no flag" "$(<"${AGY_CREATED}")" "lib/agy_lane.py exec -- agy -i go\\ on"
-check "nothing is typed into the lane" "$(grep -c 'send-keys' "${AGY_TMUX_LOG}")" "0"
-check "the start says the lane has no Remote Control" "${ERR}" \
-  "note: window agy-lane (@20) started with a first prompt, so without Remote Control; type /remote-control in it"
+: > "${AGY_CREATED}"; : > "${AGY_TMUX_LOG}"; : > "${AGY_MARKS}"
+run_agy --start agy "${WORK}" --prompt "go on ✓" --name agy-lane --detach
+check "--start agy with Remote Control and a prompt exits 0" "${RC}${ERR:+ ${ERR}}" "0"
+contains "its window command runs agy through the lane helper" "$(<"${AGY_CREATED}")" "lib/agy_lane.py exec -- agy"
+excludes "without the prompt on its command line" "$(<"${AGY_CREATED}")" " -i "
+check "the prompt is pasted once, as typed" "$(grep -c 'paste-buffer -p -d' "${AGY_TMUX_LOG}") $(<"${AGY_BUFFER}")" "1 go on ✓"
+check "then Enter, once" "$(grep -c 'send-keys -t %40 Enter' "${AGY_TMUX_LOG}")" "1"
+check "after the conversation was recorded on the window" "$(grep '@flakelab_session' "${AGY_MARKS}" | cut -d"$US" -f3 | paste -sd' ')" "agy: agy:${SID_G}"
+check "with no note" "${ERR}" ""
+print -r -- "${AGY_EMPTY}" > "${AGY_CAPTURE}"; print -r -- "1 2 2" > "${AGY_CURSOR}"
+: > "${AGY_TMUX_LOG}"; : > "${AGY_MARKS}"
+AGY_PASTE_SWALLOW=1 run_agy --start agy "${WORK}" --prompt "go on" --name agy-lane --detach
+check "a paste the box does not show fails the start" "${RC}" "1"
+excludes "and gets no Enter" "$(<"${AGY_TMUX_LOG}")" "Enter"
+contains "and says the prompt is not confirmed sent" "${ERR}" "its first prompt is not confirmed sent"
+: > "${AGY_TMUX_LOG}"
+run_agy --start agy "${WORK}" --detach -- --remote-control -i "go on"
+check "a raw --remote-control beside -i is refused" "${RC}" "2"
+check "before any window" "$(grep -c new-window "${AGY_TMUX_LOG}")" "0"
 : > "${AGY_CREATED}"
 run_agy --start agy "${WORK}" --detach -- --add-dir /x -i "go on"
 contains "a first prompt among the words after -- gets the note too" "${ERR}" \
@@ -1746,6 +1790,30 @@ excludes "and gets no keys" "$(<"${AGY_TMUX_LOG}")" "send-keys"
 print -r -- "${AGY_EMPTY}" > "${AGY_CAPTURE}"
 run_agy --read "${SID_G}"
 contains "--read prints the agy pane" "${OUT}" "? for shortcuts"
+run_agy --state "${SID_G}"
+check "--state names the idle agy" "$(jq -r .state <<<"$OUT")" "idle"
+run_agy --steer "${SID_G}" --prompt "now"
+check "agy takes no steer" "${RC}" "1"
+contains "and says to send" "${ERR}" "--steer is not supported, use --send"
+run_agy --send "${SID_G}" --prompt "/compact"
+check "a slash command is no message" "${RC}" "1"
+: > "${AGY_TMUX_LOG}"
+run_agy --send "${SID_G}" --prompt "one more thing"
+check "--send into an idle agy exits 0" "${RC}${ERR:+ ${ERR}}" "0"
+check "pasted, then Enter" "$(grep -E 'paste-buffer|send-keys' "${AGY_TMUX_LOG}" | sed 's/flakelab-agy-[0-9]*/B/' | paste -sd'|')" "paste-buffer -p -d -b B -t %40|send-keys -t %40 Enter"
+hook_state working
+: > "${AGY_TMUX_LOG}"
+run_agy --send "${SID_G}" --prompt "later"
+check "a working agy takes no message" "${RC}" "1"
+excludes "and gets no keys" "$(<"${AGY_TMUX_LOG}")" "paste-buffer"
+hook_state idle
+print -r -- "${AGY_EMPTY}" > "${AGY_CAPTURE}"; print -r -- "1 2 2" > "${AGY_CURSOR}"
+: > "${AGY_TMUX_LOG}"
+AGY_CAPTURE_TYPED="${BASE}/agy-typed" run_agy --compact "${SID_G}"
+check "an idle agy compacts" "${RC}${ERR:+ ${ERR}}" "0"
+check "by /compact, then Enter" "$(grep send-keys "${AGY_TMUX_LOG}" | paste -sd'|')" "send-keys -t %40 -l /compact|send-keys -t %40 Enter"
+hook_state idle
+print -r -- "${AGY_EMPTY}" > "${AGY_CAPTURE}"; print -r -- "1 2 2" > "${AGY_CURSOR}"
 run_agy --save "${BASE}/agy-save.txt"
 contains "--save writes the agy line" "$(<"${BASE}/agy-save.txt")" "agy  ${WORK}  ${SID_G}"
 run_agy --resume "${BASE}/agy-save.txt"
@@ -1779,6 +1847,32 @@ contains "one that just ended, not yet in that cache, by its folder's last conve
 check "the agy tmux stand-in was asked nothing it does not know" "$(<"${AGY_UNKNOWN}")" ""
 rm -rf "${PROC}/8801"
 unset XDG_RUNTIME_DIR
+
+# ---------------------------------------------------------------------------
+print -r -- ""
+print -r -- "the input box as tmux captures it (lib/claude_input.zsh)"
+# The screens Herdr's suite recorded from Claude (lib/testdata/herdr/claude-input-paints.json), as
+# `tmux capture-pane -e -p` prints them: SGR faint marks a placeholder, typed text is not faint.
+input_box() { # capture lines...: what box reads between the last two rules, or "no box"
+  zsh -c 'setopt extendedglob; source "$1"; shift; CAPTURE="$(print -rl -- "$@")"
+    claude_capture() { print -r -- "$CAPTURE" }; look pane || { print -r -- "no box"; exit }; print -r -- "[$(box)]"' \
+    input-box "${SCRIPT_DIR}/lib/claude_input.zsh" "$@"
+}
+IRULE="$(printf '─%.0s' {1..80})"
+paint() { input_box "serializer fixture" "$IRULE" "❯ $1" "$IRULE" "status" }
+check "a faint suggestion is an empty box" "$(paint $'\e[2msuggested next input\e[22m')" "[]"
+check "Claude's own alternate screen with an empty prompt is an empty box" \
+  "$(input_box "❯" "$(printf '─%.0s' {1..171})                            ─" "❯" "$(printf '─%.0s' {1..200})")" "[]"
+for prefix in $'\e[22m' $'\e[0m' $'\e[0;38;2;2;2;2m' $'\e[0;38;5;2m'; do
+  check "typed text after ${(q)prefix} is text (a colour component 2 is no faint)" "$(paint $'\e[2m'"${prefix}/exit")" "[/exit]"
+done
+check "faint ends at its reset" "$(paint $'\e[2mhint\e[0m/exit')" "[/exit]"
+for attr in $'\e[8m' $'\e[38;2;1m'; do
+  [[ "$(paint "${attr}suggested next input")" != "[]" ]] && ok "an attribute that is not faint (${(q)attr}) never reads as an empty box" ||
+    bad "an attribute that is not faint (${(q)attr}) never reads as an empty box"
+done
+check "without its rules there is no box to type into" "$(input_box "serializer fixture" "❯ " "status")" "no box"
+check "Claude's no-break space after the prompt is no text" "$(paint $'\xc2\xa0')" "[]"
 
 run --help
 check "--help exits 0" "${RC}" "0"
