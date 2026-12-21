@@ -33,8 +33,15 @@ to `tycswap` across systemd user services and login/non-login user shells.
 
 - **WHEN** `stateTranscripts = false`, `stateRoot` is null or not an absolute path, or
   `installTycswap = false`
-- **THEN** `TYCSWAP_SPEND_ARCHIVE_DIR` is omitted from `flakelab-tycswap-app.service`,
-  `home.sessionVariables`, and `programs.zsh.envExtra`
+- **THEN** `TYCSWAP_SPEND_ARCHIVE_DIR` is omitted from `flakelab-tycswap-app.service` and
+  `home.sessionVariables`, and `programs.zsh.envExtra` unsets it instead of exporting it
+
+#### Scenario: A new shell inherits the archive where the policy is off
+
+- **WHEN** the policy is off and a zsh starts with `TYCSWAP_SPEND_ARCHIVE_DIR` inherited from an old
+  `tmux` server or parent shell
+- **THEN** its `.zshenv` unsets the variable, so neither the shell nor a `tycswap` it runs sees
+  the old archive
 
 ### Requirement: The app unit carries the path unchanged and drops an inherited one
 

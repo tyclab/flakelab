@@ -22,9 +22,10 @@ variable.
   2. `home.sessionVariables` (independent of `tycswapAppPort` / `tycswapAutoSwitchInterval`) and
      `programs.zsh.envExtra`, so login shells and non-login subshells, tmux panes and manual
      `tycswap` runs see it.
-- Omit it everywhere otherwise, and give the app unit `UnsetEnvironment=TYCSWAP_SPEND_ARCHIVE_DIR`
+- Omit it everywhere otherwise, give the app unit `UnsetEnvironment=TYCSWAP_SPEND_ARCHIVE_DIR`
   so a value the systemd user manager still carries never reaches a restarted
-  `flakelab-tycswap-app.service`.
+  `flakelab-tycswap-app.service`, and unset it in `programs.zsh.envExtra` so a new shell drops an
+  inherited value.
 - Refuse `flakelab.sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR` with an assertion: the variable is
   flakelab's own, set by the policy above.
 - Add the flake check `tycswap-spend-archive` in `nix/checks.nix` covering `installTycswap`,

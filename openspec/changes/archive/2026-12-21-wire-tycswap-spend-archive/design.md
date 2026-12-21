@@ -47,16 +47,20 @@
      at whitespace; `%%` because systemd expands specifiers before it unquotes.
    - Without the gate the app unit carries `UnsetEnvironment = [ "TYCSWAP_SPEND_ARCHIVE_DIR" ]`, so a
      value the user manager carries (an `import-environment` from an old shell) never reaches it.
-   - `home.sessionVariables` and `programs.zsh.envExtra` (`lib.escapeShellArg`) are set in the same
-     module under `lib.mkIf spendArchiveEnabled`: `envExtra` is `types.lines` and merges with
-     `nix/home/zsh.nix`'s, so the gate is written once instead of in two modules.
+   - `home.sessionVariables` (under `lib.mkIf spendArchiveEnabled`) and `programs.zsh.envExtra`
+     are set in the same module: `envExtra` is `types.lines` and merges with `nix/home/zsh.nix`'s,
+     so the gate is written once instead of in two modules. `envExtra` exports the root
+     (`lib.escapeShellArg`) under the gate and unsets the variable without it, so a zsh started
+     from an old `tmux` server or shell drops an inherited value; `tycswap` takes any absolute
+     path it is handed and knows nothing of the transcript policy.
    - An overlay's `flakelab.sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR` fails an assertion naming it:
      merged into `home.sessionVariables` it would either conflict with flakelab's value or export
      the archive where the policy is off.
 
 2. **Old shells and the running app.**
    Existing interactive shells opened before activation retain their prior environment until a
-   fresh login (`docs/agents/provisioning.md`). `flakelab-tycswap-app.service` does not use
+   fresh login (`docs/agents/provisioning.md`); a shell started after activation reads the new
+   `.zshenv`, which exports or unsets the variable whatever it inherited. `flakelab-tycswap-app.service` does not use
    `neverRestartedByActivation`, so Home Manager activation restarts it when its unit changes.
 
 ## Risks / Trade-offs
