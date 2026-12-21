@@ -875,7 +875,7 @@ if [[ "$TARGET" == wsl ]]; then
       log_ok "${_t3code_out}"
     else
       print -r -- "${_t3code_out}"
-      log_warn "the T3 Code Windows app needs sync: flakelab t3code-windows"
+      log_warn "the T3 Code Windows app or its policy needs sync: flakelab t3code-windows"
     fi
   fi
 fi

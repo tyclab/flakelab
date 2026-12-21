@@ -739,7 +739,7 @@ out="$(section 'Windows T3 Code' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TA
 contains "the T3 Code Windows app's status is shown" "${out}" "[ OK ] t3code-windows: current"
 out="$(section 'Windows T3 Code' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_T3CODE_RC=1 FAKE_T3CODE_OUT='t3code-windows: would write C:/x/T3 Code (Beta).exe')"
 contains "its drift is listed" "${out}" "t3code-windows: would write C:/x/T3 Code (Beta).exe"
-contains "and warns with the command that syncs it" "${out}" "the T3 Code Windows app needs sync: flakelab t3code-windows"
+contains "and warns with the command that syncs it" "${out}" "the T3 Code Windows app or its policy needs sync: flakelab t3code-windows"
 out="$(doctor_run PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_T3CODE_SILENT=1)"
 lacks "a box without the T3 Code Windows app shows no section" "${out}" "==> Windows T3 Code"
 out="$(doctor_run PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=proxmox-vm FAKE_T3CODE_RC=1)"
