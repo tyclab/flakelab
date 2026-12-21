@@ -38,9 +38,18 @@ rules and the measured behaviour the code does not show.
   overlay share the hostname.
 - A Codex lane (`--start codex … --prompt`) is created through Codex's own
   protocol (`lib/codex_threads.py`): first the conversation with model and
-  effort, then the first turn, and only then the window, which runs
-  `codex resume <id>`. Keep that order: a window opened before the first turn
-  applies its own defaults.
+  effort, then the first turn, and only then the window, which resumes it.
+  Keep that order: a window opened before the first turn applies its own
+  defaults.
+- Every tmux Codex window, lane or plain, runs through the clean agent
+  environment (`lib/session_common.py exec`) with `CODEX_HOME` set, as a
+  client of the shared server (`codex --remote`) that titles its terminal
+  with the conversation it shows (`tui.terminal_title=["thread-id"]`: the id,
+  or its first 29 characters and `...`). Which conversation a window shows is
+  its title resolved against the server's loaded conversations
+  (`lib/codex_threads.py shown`); the mark follows it, so a thread switched in
+  the client moves the window with it. Until a title names one, a lane counts
+  as the conversation it resumes and a plain start stays `codex:`.
 - A lane is refused in a folder Codex holds no trust decision for unless
   `--trust` is given, because a protocol start would save one by itself.
 - Measured on codex-cli 0.169.0: the server accepts an unknown model name
@@ -50,7 +59,8 @@ rules and the measured behaviour the code does not show.
 - `--start` saves who ran it (`lib/session_map.py` `caller()`: the nearest
   Claude Code, Codex or agy ancestor and the id its shell variable names) in the
   Herdr record's `caller` or the tmux window option `@flakelab_caller`;
-  `--send`/`--steer` count per sender in the record's `messages`. `--map`
+  `--send`/`--steer` count per sender in the record's `messages` or the
+  window option `@flakelab_messages` (`lib/session_common.py`). `--map`
   reads the save without its lock and never calls `snapshot()`, which closes
   exited records. The Session Map mod (`files/herdr-app/mods/session-map`)
   polls it.
@@ -94,13 +104,14 @@ rules and the measured behaviour the code does not show.
   agy 1.5.30: in every order, 7 of 7 runs; agy runs the flag as its first
   input). `remote()` decides on the whole command line, the words after `--`
   included. With the flag agy holds a conversation and is idle within about
-  3 s, so on Herdr `--start` waits for it and sends the brief as the lane's
-  first message (`agy_brief`), inside `--timeout`; a brief not confirmed
-  sent is a refusal that names `--read` and `--send`. Where no brief can be
-  sent the prompt wins and the start notes that the lane has no Remote
-  Control: tmux (no send into an agy lane), `--here` (it becomes agy), a
+  3 s, so `--start` waits for it and sends the brief as the lane's first
+  message (Herdr `agy_brief`, tmux `agy_lane.py tmux brief`), inside
+  `--timeout`; a brief not confirmed sent is a refusal that names `--read`
+  and `--send`. Where no brief can be sent the prompt wins and the start
+  notes that the lane has no Remote Control: `--here` (it becomes agy), a
   brief that starts with `/` (agy takes it as a command), a prompt among
-  the words after `--`. Typing `/remote-control on` after the start is not
+  the words after `--`. A raw `--remote-control` beside a raw `-i` is
+  refused before a window opens. Typing `/remote-control on` after the start is not
   used: Herdr's send waited 2.6 s at a lane's start and then refused a lane
   whose first step was a dialog, and a blind tmux `Enter` would answer one.
 - An agy lane's conversation is the `presence/<id>.lock` its process holds
@@ -132,12 +143,41 @@ rules and the measured behaviour the code does not show.
   read the last turn's idle; a refused send restores the mark. `/exit` runs
   no turn and gets no mark, and `--send` refuses a slash command. A close
   whose agy changed under the lock types nothing; one whose agy still runs
-  after 15 s reopens the record and fails. tmux has `--close` only: `/exit`
-  goes into the empty input box, and Enter follows a second later only while
-  the same agy is idle, out of copy mode, its box holds just `/exit` with the
-  cursor after it, `> /exit` under it and `esc to cancel` below; otherwise
-  the typed text is erased in that same agy while the cursor stands right
-  after it on a last row of one-cell characters, and nothing is entered.
+  after 15 s reopens the record and fails. On tmux `/exit` and `/compact`
+  go into the empty input box, and Enter follows a second later only while
+  the same agy is idle, out of copy mode, its box holds just the command with
+  the cursor after it, its completion under it and `esc to cancel` below;
+  otherwise the typed text is erased in that same agy while the cursor stands
+  right after it on a last row of one-cell characters, and nothing is
+  entered. A tmux `--send` pastes the text without its trailing whitespace
+  (`tmux paste-buffer -p`), and Enter follows only while the same agy holds
+  the same conversation and shows the text in its box, only agy's wrapping
+  aside, with the cursor right after it; otherwise it stays a draft and the
+  send fails.
+- tmux controls (`--state`, `--read`, `--wait`, `--send`, `--steer`,
+  `--compact`, `--close`) take a window id or a conversation id; it names
+  one window by id or by the one `@flakelab_session` mark (`claude:<id>`,
+  `agy:<id>`, a Codex id; `codex:` for a Codex window whose conversation is
+  not known yet); a control then acts on that window. Two such windows, an
+  unmarked one or none refuse, `--close` and `--attach` included: a
+  conversation two windows show is closed by naming each window. A Codex
+  window must have one pane running the Codex window command. Each control of
+  a lane, and the wake, holds that lane's lock (`zsystem flock` on
+  `$XDG_RUNTIME_DIR/flakelab-sessions/<tool>:<id>.lock`, agy by window), one
+  at a time, and a lane whose lock another control holds is refused at once.
+  Claude messages go only through its inbox (`lib/claude_inbox.py`, as on
+  Herdr), never typed; an answer cut off after the request is an unknown
+  outcome, not retried. Codex `--send`/`--steer` go through
+  `lib/codex_threads.py send`, the thread's state choosing `turn/start` or
+  `turn/steer`. A Claude `--open` brings back is held from the wake by
+  `<wake state>/holds/<id>` (its last explicit input: an id, `none`, or
+  `unknown` without one transcript to read), written before its window
+  starts; the wake leaves it until a known input differs. `--save` keeps a
+  session's profile, model, effort (Claude: the statusline's selection,
+  `lib/claude_selection.py`; Codex: the rollout's last `turn_context`; agy:
+  its arguments) and the window's caller, and a restore gives them back; the
+  tab attaches by the server's socket (`tmux -S`). A tmux server that `--start` brings up gets the clean child
+  environment, so its windows inherit no caller identity or tycswap login.
 - Measured on agy 1.5.28: plugin hooks run with the plugin root as cwd and
   agy as parent; SessionStart fires at a conversation's first message, not at
   TUI start; `/compact` fires PreInvocation and Stop (`fullyIdle`), also
@@ -147,8 +187,9 @@ rules and the measured behaviour the code does not show.
   behind runs on; `agy --conversation <unknown id>` warns and starts a new
   conversation, so a resume first checks `conversations/<id>.db`; a resume
   takes the default model unless `--model` is given.
-- Suites: `test-claude-sessions`, `test-agy-lane`, and `test-codex-threads`
-  against recorded answers (`FLAKELAB_CODEX_LIVE=1` runs the live checks
+- Suites: `test-claude-sessions` (with `lib/test-sessions-tmux.py`, the
+  script on a private tmux socket with stand-in agents), `test-session-map`,
+  `test-agy-lane`, and `test-codex-threads` against recorded answers (`FLAKELAB_CODEX_LIVE=1` runs the live checks
   after a Codex update).
 
 ## tycswap glue
