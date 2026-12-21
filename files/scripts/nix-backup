@@ -67,48 +67,8 @@ source "${0:A:h}/lib/transcript-fetch.zsh" || exit 1
 source "${0:A:h}/lib/state-gate.zsh" || exit 1
 # The y/N questions, asked the one way every flakelab command asks them.
 source "${0:A:h}/lib/prompt.zsh" || exit 1
-
-# Sync-client conflict copies and metadata litter, plus place_atomically's own
-# temps: excluded from mirrors, verification and restore. The merged history,
-# MEMORY.md and the decisions file read their conflict copies before removing them.
-SYNC_ARTIFACT_GLOBS=(
-  '*_Conflict'
-  '*_Conflict.*'
-  '*.sync-conflict-*'
-  '*conflicted copy*'
-  '.*.flakelab-tmp.*'
-  # Syncthing: its in-flight temps (Unix and Windows spelling) and its folder
-  # metadata — marker, version store, ignore file — none of which is state.
-  '.syncthing.*.tmp'
-  '~syncthing~*.tmp'
-  '.stfolder'
-  '.stversions'
-  '.stignore'
-  '@eaDir'
-  '.DS_Store'
-  'Thumbs.db'
-  'desktop.ini'
-)
-
-is_sync_artifact() {
-  local name="$1" g
-  for g in "${SYNC_ARTIFACT_GLOBS[@]}"; do
-    [[ "${name}" == ${~g} ]] && return 0
-  done
-  return 1
-}
-
-# find(1) arguments that prune every artifact name: `-name a -o -name b ...`
-# wrapped so the caller can `\( "${reply[@]}" \) -prune -o <real test>`.
-sync_artifact_find_args() {
-  reply=()
-  local g first=true
-  for g in "${SYNC_ARTIFACT_GLOBS[@]}"; do
-    ${first} || reply+=(-o)
-    reply+=(-name "${g}")
-    first=false
-  done
-}
+# SYNC_ARTIFACT_GLOBS and is_sync_artifact live in lib/state-sync.zsh: the
+# transcript repair helper reads conflict copies the same way.
 
 SHARED_CATEGORIES=(ssh gitconfig secrets)
 # Everything else is per-instance: .gitignore names the shared/ categories one by
@@ -292,6 +252,7 @@ fi
 # lock cannot serialise two distros writing one SHARED_ROOT. After the --from
 # override, so a --from restore locks the payload it reads.
 SNAPSHOT_ROOT="${BACKUP_ROOT}/snapshots/${DISTRO_NAME}"
+# transcript-model-repair takes this same lock, and fails where acquire_lock warns.
 LOCK_FILE="${BACKUP_ROOT}/.backup.lock"
 LOCK_WAIT=300
 
@@ -498,6 +459,13 @@ check_state_root() {
 
   if [[ ! -d "${STATE_ROOT:h}" ]]; then
     record_failure "State root parent not present (sync folder not mounted?): ${STATE_ROOT:h} — shared-state categories skipped this run"
+    return 0
+  fi
+  # Everything that reaches the root passes the secret gate or rides with what
+  # does (memory, the slug manifest): without its config the gate cannot scan,
+  # and the root is left alone as a whole, its creation included.
+  if ! gate_config > /dev/null; then
+    record_failure "Secret gate config $(gate_config_path) is missing or unreadable — shared-state categories skipped this run, nothing written to ${STATE_ROOT}"
     return 0
   fi
   if ${DRY_RUN}; then
