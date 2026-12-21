@@ -17,7 +17,8 @@ either the WSL (`default`) or headless VM (`proxmox-vm`) target when `flakelab.w
 
 - **WHEN** `default` and `proxmox-vm` outputs are evaluated with `flakelab.web.enable = true`
 - **THEN** `flakelab-web.service` is generated without `--terminal-socket`, `flakelab-ttyd.service`
-  is absent, and the derivation graph each closure comes from holds no `ttyd` derivation
+  is absent, and the derivation graph each closure comes from holds no `ttyd` derivation; a `.drv`
+  of that graph that cannot be read fails the check
 
 #### Scenario: Legacy terminal options fail Nix evaluation
 
@@ -29,14 +30,16 @@ either the WSL (`default`) or headless VM (`proxmox-vm`) target when `flakelab.w
 
 `flakelab web` SHALL NOT accept `--terminal-socket`, SHALL ignore legacy
 `FLAKELAB_WEB_TERMINAL_SOCKET`, SHALL NOT issue `flakelab_terminal` cookies, and SHALL enforce
-Host -> bearer-auth -> routing rejection on removed terminal paths without auth regressions.
+Host -> bearer-auth -> JSON body -> routing rejection on removed terminal paths without auth
+regressions.
 
 #### Scenario: Negative route matrix matches Host, auth, and routing order
 
 - **WHEN** requests arrive for invalid `Host` (`421`), `/terminal` or `/terminal/*` including WS
   upgrade, query params, and stale cookies (`404`, no `101`, no `Set-Cookie`), unauthenticated
-  `POST /api/terminal` or old cookie alone (`401`), or authenticated `POST /api/terminal` with valid
-  JSON (`404`) vs malformed body (`400`)
+  `POST /api/terminal` or old cookie alone (`401`), or authenticated `POST /api/terminal` with a
+  JSON object body (`404`) vs a malformed body or valid JSON that is no object, such as an array, a
+  number, a string or `null` (`400`), because the body is parsed before the route
 - **THEN** every request returns its exact status code with zero proxying or cookie issuance
 
 #### Scenario: Launching flakelab web with removed CLI flag or legacy env

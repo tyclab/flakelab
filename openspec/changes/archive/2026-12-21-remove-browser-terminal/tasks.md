@@ -15,6 +15,18 @@
 ## 3. Negative Route Matrix and Suite Verification
 
 - [x] 3.1 Stop running relay-only `files/scripts/lib/test_web.py`, keep `test_agent_explorer.py` wired in `files/scripts/test-web`, and remove the ttyd stand-in, its trap and env, and the `${SID}` assertions.
-- [x] 3.2 Add the negative route matrix in `files/scripts/test-web` covering: invalid Host (`421`), GET/POST/WS-upgrade/query/stale-cookie `/terminal*` (`404`, no `101`, no `Set-Cookie`), unauthenticated `POST /api/terminal` and stale-cookie-only (`401`), authenticated `POST /api/terminal` valid JSON (`404`) vs malformed (`400`), CLI rejection of `--terminal-socket`, inert legacy `FLAKELAB_WEB_TERMINAL_SOCKET` (a listener there is never dialled), and retained `/`, `/agents`, `/logo`, `/api/health`, `/api/state`, `/api/agents`, switch, launch, and `--rotate-token` secrecy tests.
+- [x] 3.2 Add the negative route matrix in `files/scripts/test-web` covering: invalid Host (`421`), GET/POST/WS-upgrade/query/stale-cookie `/terminal*` (`404`, no `101`, no `Set-Cookie`), unauthenticated `POST /api/terminal` and stale-cookie-only (`401`), authenticated `POST /api/terminal` with a JSON object (`404`) vs a malformed body or non-object JSON (`400`), CLI rejection of `--terminal-socket`, inert legacy `FLAKELAB_WEB_TERMINAL_SOCKET` (a listener there is never dialled), and retained `/`, `/agents`, `/logo`, `/api/health`, `/api/state`, `/api/agents`, switch, launch, and `--rotate-token` secrecy tests.
 - [x] 3.3 Run `test-web`, `test-flakelab-cli`, `test-nix-doctor`, `make lint`, `nix fmt`, the flake check `web-no-terminal`, `gitleaks dir openspec/`, and `openspec validate remove-browser-terminal --strict`; CI runs `nix flake check`.
 - [x] 3.4 Delete `files/scripts/lib/test_web.py`, which no suite runs any more.
+
+## Review round 2
+
+- R2.1 Not a code defect, a rollout step: before the switch that removes ttyd and before a
+  dashboard restart, check `systemd-cgls --user-unit flakelab-ttyd.service` and
+  `--user-unit flakelab-web.service` for a `tmux` server; either service can hold one.
+- [x] R2.2 The `web-no-terminal` graph walk passed on a `.drv` it could not read (reproduced on a
+      synthetic graph with a missing input): `cat` reads the frontier, a read error fails the
+      check, and only grep's no-match status is accepted.
+- [x] R2.3 The spec said authenticated valid JSON gets `404` on `POST /api/terminal`; the body is
+      parsed before the route, so JSON that is no object gets `400` (reproduced with `[]`, `[{}]`,
+      `1`, a string, `null` and `true`). The spec was wrong and now says so; `test-web` holds it.

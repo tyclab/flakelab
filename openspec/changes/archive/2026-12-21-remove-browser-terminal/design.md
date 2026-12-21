@@ -66,7 +66,9 @@ In `files/scripts/lib/web.py`:
    neither system, and `exportReferencesGraph` adds every derivation's outputs. The flake check
    walks the `.drv` files from each system's top derivation (present in the sandbox as the closure
    of that one input), a superset of the realized closure, and requires `flakelab-web.service` in
-   it and no `ttyd` derivation.
+   it and no `ttyd` derivation. The walk fails closed: a `.drv` it cannot read fails the check
+   instead of leaving it green on part of the graph, and a synthetic graph in the same check holds
+   that.
 
 ## Risks / Trade-offs
 
