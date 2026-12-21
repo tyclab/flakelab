@@ -1962,15 +1962,44 @@ in
     assert !(evals { terminal = false; });
     assert !(evals { tmuxSession = "agents"; });
     pkgs.runCommandLocal "flakelab-check-web-no-terminal" { } ''
-      for g in wsl:${drvOf self.nixosConfigurations.default} vm:${drvOf self.nixosConfigurations.proxmox-vm}; do
-        name=''${g%%:*}
-        echo "''${g#*:}" > frontier
+      # cat fails the pipeline on a .drv it cannot read; grep's 1 is only a frontier of leaves.
+      walk() { # <store dir> <top .drv>: every .drv reachable from the top one, into ./seen
+        echo "$2" > frontier
         : > seen
         while [ -s frontier ]; do
           sort -u -o seen seen frontier
-          xargs grep -ohE '/nix/store/[0-9a-z]{32}-[^"]+\.drv' < frontier | sort -u | comm -23 - seen > next || true
+          xargs -r cat -- < frontier | { grep -ohE "$1/[0-9a-z]{32}-[^\"]+\.drv" || [ $? = 1 ]; } |
+            sort -u | comm -23 - seen > next || return 1
           mv next frontier
         done
+      }
+      # A synthetic graph: the walk follows every edge, ends on a frontier of leaves, and fails
+      # on a .drv it cannot read instead of passing with the part of the graph it got.
+      s="$TMPDIR/store"
+      mkdir "$s"
+      p() { echo "$s/$(printf '%032d' 0 | tr 0 "$1")-$1.drv"; }
+      drv() { # <file> <input .drv>...
+        local f="$1" d inputs=""
+        shift
+        for d; do inputs="$inputs(\"$d\",[\"out\"]),"; done
+        printf 'Derive([("out","/out","","")],[%s],[],"x","/bin/sh",[],[])' "$inputs" > "$f"
+      }
+      drv "$(p c)"
+      drv "$(p b)" "$(p c)"
+      drv "$(p a)" "$(p b)" "$(p c)"
+      drv "$(p d)" "$(p e)"
+      walk "$s" "$(p a)"
+      printf '%s\n' "$(p a)" "$(p b)" "$(p c)" | cmp - seen
+      if (walk "$s" "$(p d)"); then
+        echo "a .drv the walk cannot read left it a success" >&2
+        exit 1
+      fi
+      for g in wsl:${drvOf self.nixosConfigurations.default} vm:${drvOf self.nixosConfigurations.proxmox-vm}; do
+        name=''${g%%:*}
+        walk /nix/store "''${g#*:}" || {
+          echo "$name: the graph could not be read whole" >&2
+          exit 1
+        }
         grep -qE '^/nix/store/[0-9a-z]{32}-flakelab-web\.service\.drv$' seen || {
           echo "$name: the dashboard's unit is not in the graph" >&2
           exit 1
