@@ -13,6 +13,13 @@ let
   # App: tycswap's dashboard on loopback for the Windows tray (`tycswap app --remote`, installed by `flakelab tray`); no update check, the binary is this pin.
   on = cfg.installTycswap && cfg.tycswapAutoSwitchInterval != null;
   app = cfg.installTycswap && cfg.tycswapAppPort != null;
+  # tycswap's spend view also reads the transcript archive (<stateRoot>/claude, codex/, agy/) only
+  # where this box keeps transcripts there; tycswap ignores a path that is not absolute.
+  spendArchiveEnabled =
+    cfg.installTycswap
+    && cfg.stateRoot != null
+    && lib.hasPrefix "/" cfg.stateRoot
+    && cfg.stateTranscripts;
   inherit (flakelab) neverRestartedByActivation;
   scripts = import ../scripts.nix { inherit pkgs cfg; };
   # A Claude session that hit a limit parks until its reset and never re-reads the login, so a
@@ -46,7 +53,25 @@ in
       assertion = cfg.tycswapAppPort == null || cfg.installTycswap;
       message = "flakelab.tycswapAppPort needs flakelab.installTycswap = true: the service runs tycswap.";
     }
+    {
+      assertion = !(cfg.sessionVariables ? TYCSWAP_SPEND_ARCHIVE_DIR);
+      message = "flakelab.sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR is flakelab's own: stateRoot where installTycswap, an absolute stateRoot and stateTranscripts are set, unset everywhere else. Remove it from sessionVariables.";
+    }
   ];
+
+  home.sessionVariables = lib.mkIf spendArchiveEnabled { TYCSWAP_SPEND_ARCHIVE_DIR = cfg.stateRoot; };
+  # .zshenv on every start: a shell whose parent sourced the session variables before this
+  # activation skips them, and one started from an old tmux server or shell inherits a value, so
+  # where the archive is off it is dropped.
+  programs.zsh.envExtra =
+    if spendArchiveEnabled then
+      ''
+        export TYCSWAP_SPEND_ARCHIVE_DIR=${lib.escapeShellArg cfg.stateRoot}
+      ''
+    else
+      ''
+        unset TYCSWAP_SPEND_ARCHIVE_DIR
+      '';
 
   systemd.user.services =
     lib.optionalAttrs cfg.installTycswap {
@@ -83,7 +108,15 @@ in
         Service = {
           ExecStart = "${lib.getExe pkgs.tycswap} app --headless --port ${toString cfg.tycswapAppPort} --no-update-check";
           # The timer ticks, so the app hosts no second engine; its toggle writes autoswitch.enabled.
-          Environment = lib.optional on "TYCSWAP_AUTO_MANAGED_BY=flakelab-tycswap-autoswitch.timer";
+          # The archive entry is quoted and C-escaped as NixOS writes Environment=, % doubled
+          # for systemd's specifiers.
+          Environment =
+            lib.optional on "TYCSWAP_AUTO_MANAGED_BY=flakelab-tycswap-autoswitch.timer"
+            ++ lib.optional spendArchiveEnabled (
+              lib.replaceStrings [ "%" ] [ "%%" ] (builtins.toJSON "TYCSWAP_SPEND_ARCHIVE_DIR=${cfg.stateRoot}")
+            );
+          # Without the archive, a value the user manager still carries never reaches the app.
+          UnsetEnvironment = lib.optional (!spendArchiveEnabled) "TYCSWAP_SPEND_ARCHIVE_DIR";
           Restart = "on-failure";
           RestartSec = "5s";
         };
