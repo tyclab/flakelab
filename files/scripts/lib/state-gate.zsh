@@ -109,22 +109,42 @@ gate_scan() {
   if ! gitleaks "${args[@]}" > /dev/null 2>&1; then
     return 1
   fi
-  [[ -s "${out}" ]] || print -n -- "[]" > "${out}" || return 1
-  jq -e 'type == "array"' "${out}" > /dev/null 2>&1 || return 1
+  # Every finding is read before any file is passed as clean, so the report
+  # must be one: an array of findings that each name a line span, a rule, the
+  # match and its secret, and decoding tags only as strings. An empty or
+  # missing report is no report (gitleaks writes [] when it finds nothing).
+  if ! jq -e 'type == "array" and all(.[];
+      type == "object"
+      and (.File | type == "string" and length > 0)
+      and (.StartLine | type == "number" and . >= 1 and . == floor)
+      and (.EndLine | type == "number" and . >= 1 and . == floor)
+      and .EndLine >= .StartLine
+      and (.RuleID | type == "string" and length > 0)
+      and (.Match | type == "string" and length > 0)
+      and (.Secret | type == "string" and length > 0)
+      and ((.Description // "") | type == "string")
+      and ((.Tags // []) | type == "array" and all(.[]; type == "string")))' \
+      "${out}" > /dev/null 2>&1; then
+    log_warn "Secret gate: the scanner's report is missing or not a list of complete findings"
+    return 1
+  fi
 
-  # gate_findings_for_file matches `.File` exactly, so a finding outside the
-  # staged directory would be read by nobody and its file published as clean.
-  # One such finding fails the scan, like any other scanner failure.
-  local total matched
-  total="$(jq -r 'length' "${out}" 2> /dev/null)" || return 1
-  [[ "${total}" == <-> ]] || return 1
-  if (( total > 0 )); then
-    matched="$(jq -r --arg d "${dir}/" '[.[] | select(((.File // "") | type) == "string" and ((.File // "") | startswith($d)))] | length' "${out}" 2> /dev/null)" || return 1
-    [[ "${matched}" == <-> ]] || return 1
-    if (( matched != total )); then
-      log_warn "Secret gate: the scanner reported ${total} finding(s), $(( total - matched )) of them outside ${dir} — its report cannot be mapped onto the staged files"
-      return 1
+  # gate_findings_for_file matches `.File` exactly, so a finding in any file
+  # but a staged one would be read by nobody and its file published as clean:
+  # every file the report names must be a regular file staged under <dir>, by
+  # the exact name (a name the scanner re-encoded names nothing on disk).
+  local listing f
+  local -i bad=0
+  listing="$(jq -j '[.[].File] | unique[] | ., "\u0000"' "${out}" 2> /dev/null)" || return 1
+  for f in "${(@0)listing}"; do
+    [[ -n "${f}" ]] || continue
+    if [[ "${f}" != "${dir}/"* || "${f:a}" != "${f}" || ! -f "${f}" || -L "${f}" ]]; then
+      bad=$(( bad + 1 ))
     fi
+  done
+  if (( bad > 0 )); then
+    log_warn "Secret gate: the scanner's report names ${bad} file(s) that are not staged in ${dir} — its report cannot be mapped onto the staged files"
+    return 1
   fi
   return 0
 }
@@ -212,7 +232,9 @@ gate_entry_date() {
 # empty description would shift the fields. Newlines are flattened to spaces, so
 # a multi-line secret cannot be found literally by the redactor and fails closed.
 # decoded is 1 when the scanner found the secret inside a base64, percent or hex
-# run (its `decoded:` tag) and reports the decoded text, which the line never holds.
+# run (its `decoded:` tag) and reports the decoded text, which the line never
+# holds; u when it decoded only JSON \u escapes (`decoded:unicode`), whose text
+# the parsed record holds; 0 otherwise.
 gate_findings_for_file() {
   local json="$1" file_path="$2"
   jq -r --arg f "${file_path}" '
@@ -221,8 +243,22 @@ gate_findings_for_file() {
     | [ (.StartLine | tostring), (.EndLine | tostring),
         (.RuleID // "unknown"), (.Description // ""),
         (.Match // "" | flat), (.Secret // "" | flat),
-        (if any((.Tags // [])[]; tostring | startswith("decoded:")) then "1" else "0" end) ]
+        ([(.Tags // [])[] | select(startswith("decoded:"))] as $d
+          | if ($d | length) == 0 then "0"
+            elif all($d[]; . == "decoded:unicode") then "u" else "1" end) ]
     | join("\u0001")' "${json}"
+}
+
+# GATE_RECS: gate_findings_for_file's records for <json> <path>, read whole
+# before any is used. Non-zero when they cannot be read: the caller writes
+# nothing, as for a scanner that failed.
+typeset -ga GATE_RECS=()
+gate_findings_load() {
+  local out
+  GATE_RECS=()
+  out="$(gate_findings_for_file "$1" "$2")" || return 1
+  GATE_RECS=(${(f)out})
+  return 0
 }
 
 # Union of the shared file, its conflict copies and the local log, all
@@ -393,10 +429,12 @@ gate_history_drop() {
 
 # <candidate> to <out> without the records a finding lands in, each recorded in
 # <held-file> for review. `allow` keeps a record; `keep`, `delete` and undecided
-# drop it — undecided means nobody has looked yet. Sets GATE_FILTER_HELD.
+# drop it — undecided means nobody has looked yet. Sets GATE_FILTER_HELD and
+# GATE_FILTER_COUNTABLE (both zero first).
 gate_filter_history() {
   local candidate="$1" findings="$2" out="$3" held_file="$4"
   GATE_FILTER_HELD=0
+  GATE_FILTER_COUNTABLE=0
 
   local index ranges
   if ! index="$(mktemp)" || ! ranges="$(mktemp)"; then
@@ -410,21 +448,37 @@ gate_filter_history() {
     return 1
   fi
 
-  local start end rule desc match secret decoded fp decision
+  local start end rule desc match secret decoded fp decision rec carrier
   local rs re key text sha red pv id entry now
   local -a secrets=()
   local -i held=0 countable=0
   now="$(gate_now)"
   gate_decisions_load
-  # Every secret the scanner found in this file, before anything is written
-  # down: a record carrying two of them must show neither.
-  while IFS=$'\x01' read -r start end rule desc match secret decoded; do
+  if ! gate_findings_load "${findings}" "${candidate}"; then
+    rm -f "${index}" "${ranges}"
+    record_failure "Secret gate: could not read the scanner's findings for the merged history"
+    return 1
+  fi
+  local -a recs=("${GATE_RECS[@]}")
+  # Every secret the scanner found in this file, its encoded forms and the
+  # encoded runs that carry it, before anything is written down: a record
+  # carrying two of them must show neither.
+  for rec in "${recs[@]}"; do
+    IFS=$'\x01' read -r start end rule desc match secret decoded <<< "${rec}"
     [[ -n "${start}" ]] || continue
     [[ -n "${secret}" ]] || secret="${match}"
     [[ -n "${secret}" ]] || continue
-    (( ${secrets[(Ie)${secret}]} )) || secrets+=("${secret}")
-  done < <(gate_findings_for_file "${findings}" "${candidate}")
-  while IFS=$'\x01' read -r start end rule desc match secret decoded; do
+    if (( ! ${secrets[(Ie)${secret}]} )); then
+      secrets+=("${secret}" ${(f)"$(gate_encoded_forms "${secret}")"})
+    fi
+    if [[ "${decoded}" == 1 ]]; then
+      for carrier in ${(f)"$(gate_encoded_carriers "${candidate}" "${start}" "${end}" "${secret}")"}; do
+        secrets+=("${carrier#*$'\x01'}")
+      done
+    fi
+  done
+  for rec in "${recs[@]}"; do
+    IFS=$'\x01' read -r start end rule desc match secret decoded <<< "${rec}"
     [[ -n "${start}" ]] || continue
     [[ -n "${secret}" ]] || secret="${match}"
     [[ -n "${secret}" ]] || continue
@@ -480,7 +534,7 @@ gate_filter_history() {
           && gate_hold "${held_file}" "${entry}" "${id}"
       fi
     done < "${index}"
-  done < <(gate_findings_for_file "${findings}" "${candidate}")
+  done
 
   GATE_FILTER_HELD=${held}
   GATE_FILTER_COUNTABLE=${countable}
@@ -573,31 +627,29 @@ gate_numbered_lines() {
 # (`token=<id>`), and the literal pass would then clear it from every line —
 # the `.message.model` of every assistant turn included. Kept is ONLY the
 # exact ID, reported under generic-api-key, as the `.message.model` of an
-# assistant record; every other occurrence is redacted as before. The scanner
-# config stays as it is: an allowlist there would also pass the assignment
-# itself and shell history.
+# assistant record in a Claude transcript (GATE_KEEP_MODELS, which only the
+# callers that handle those set); every other occurrence is redacted as
+# before. The scanner config stays as it is: an allowlist there would also
+# pass the assignment itself and shell history.
 GATE_KEPT_MODEL_IDS=(claude-mythos-5-2)
 GATE_KEPT_MODEL_RULE=generic-api-key
+GATE_KEEP_MODELS=false
 
 # <rule> <secret> is a finding the kept-model rule applies to.
 gate_kept_model_finding() {
-  [[ "$1" == "${GATE_KEPT_MODEL_RULE}" ]] && (( ${GATE_KEPT_MODEL_IDS[(Ie)$2]} ))
+  ${GATE_KEEP_MODELS} && [[ "$1" == "${GATE_KEPT_MODEL_RULE}" ]] && (( ${GATE_KEPT_MODEL_IDS[(Ie)$2]} ))
 }
 
-# jq definitions for the kept-model rule. occ: occurrences of $s in a string.
-# all_occ: in every string value and key of a parsed record. kept: an assistant
-# record whose .message.model is exactly $s. red: $s replaced in every string
-# value and key, the record's shape and order otherwise unchanged.
+# jq definitions for the kept-model rule. occ: occurrences of $s in a string;
+# an empty one holds none (jq splits it into no pieces at all, which counted
+# minus one). all_occ: in every string value and key of a parsed record.
+# kept: an assistant record whose .message.model is exactly $s.
 GATE_MODEL_JQ='
-  def occ($s): if type == "string" then (split($s) | length - 1) else 0 end;
+  def occ($s): if type == "string" and length > 0 and ($s | length) > 0
+    then (split($s) | length - 1) else 0 end;
   def all_occ($s): ([.. | strings | occ($s)] + [.. | objects | keys_unsorted[] | occ($s)]) | add // 0;
   def kept($s): type == "object" and .type == "assistant"
     and (.message | type) == "object" and .message.model == $s;
-  def red($s; $r):
-    if type == "string" then (split($s) | join($r))
-    elif type == "object" then with_entries(.key |= red($s; $r) | .value |= red($s; $r))
-    elif type == "array" then map(red($s; $r))
-    else . end;
 '
 
 # "<n>\x01<class>" for each "<n>\x01<line>" on stdin, <id> one kept model ID:
@@ -621,25 +673,171 @@ gate_model_spare() {
   [[ "${cls}" == "1"$'\x01'spare ]]
 }
 
-# <line> with every occurrence of <id> replaced by [REDACTED:<rule>] except the
-# verified .message.model, on stdout; unchanged when that is already the only
-# one. A .message.model another secret's redaction already changed is no
-# longer verified and loses <id> like any other field. Non-zero when the line
-# does not parse or <id> survives where it must not.
-gate_model_line() {
-  local line="$1" id="$2" res
-  if gate_model_spare "${line}" "${id}"; then
-    print -r -- "${line}"
-    return 0
-  fi
-  res="$(print -r -- "${line}" | jq -c --arg id "${id}" \
-    --arg r "[REDACTED:${GATE_KEPT_MODEL_RULE}]" "${GATE_MODEL_JQ}"'
-    kept($id) as $keep
-    | red($id; $r) | if $keep then .message.model = $id else . end
-    | if all_occ($id) == (if $keep then 1 else 0 end) then . else error("survives") end
-    ' 2> /dev/null)" || return 1
+# The structured pass, for what the literal pass cannot see or must leave: an
+# occurrence written with JSON escapes (`\u002d`), which the scanner decodes
+# and the raw text never holds, and a kept model ID beside its verified field.
+# The needles come as positional pairs, <needle> <rule>...; $kept are the
+# needles kept as a verified .message.model (GATE_STRUCT_KEPT, set by the
+# caller for one file). redall replaces every occurrence in every string
+# value and key, overlapping ones as one span named by the first rule, and
+# fails when two keys become one. keeps: the needle the record keeps, a kept
+# one that is its .message.model and that no other needle overlaps.
+typeset -ga GATE_STRUCT_KEPT=()
+GATE_STRUCT_JQ='
+  def pairs: [range(0; $ARGS.positional | length; 2) as $i
+    | {s: $ARGS.positional[$i], r: $ARGS.positional[$i + 1]}];
+  def redstr($p):
+    . as $t
+    | [$p[] as $x | ($t | indices($x.s))[] | {a: ., b: (. + ($x.s | length)), r: $x.r}]
+    | sort_by(.a)
+    | reduce .[] as $v ([]; if length > 0 and $v.a <= .[-1].b
+        then .[-1].b = ([.[-1].b, $v.b] | max) else . + [$v] end)
+    | . as $m
+    | reduce range(($m | length) - 1; -1; -1) as $k ($t;
+        .[:$m[$k].a] + "[REDACTED:" + $m[$k].r + "]" + .[$m[$k].b:]);
+  def redall($p):
+    if type == "string" then redstr($p)
+    elif type == "object" then
+      (keys_unsorted | length) as $n
+      | with_entries(.key |= redstr($p) | .value |= redall($p))
+      | if (keys_unsorted | length) != $n then error("two keys collide") else . end
+    elif type == "array" then map(redall($p))
+    else . end;
+  def keeps($p): . as $o
+    | [$kept[] as $s | select($o | kept($s))
+       | select(all($p[]; .s as $t | $t == $s or ($s | occ($t)) == 0)) | $s] | .[0];
+  def allowed($k; $s): if $s == $k then 1 else 0 end;
+'
+gate_struct_args() {
+  local kept
+  kept="$(jq -n -c '$ARGS.positional' --args -- "${GATE_STRUCT_KEPT[@]}")" || return 1
+  reply=(--argjson kept "${kept}")
+}
+
+# <line> with every needle of the pairs cleared field by field and a kept
+# needle restored as its verified .message.model, on stdout. Non-zero when the
+# line does not parse, two keys collide, or a needle survives.
+gate_struct_line() {
+  local line="$1" res
+  shift
+  gate_struct_args || return 1
+  res="$(print -r -- "${line}" | jq -c "${reply[@]}" "${GATE_MODEL_JQ}${GATE_STRUCT_JQ}"'
+    pairs as $p | keeps($p) as $k
+    | redall($p)
+    | if $k != null then .message.model = $k else . end
+    | . as $o
+    | if all($p[]; . as $x | ($o | all_occ($x.s)) == allowed($k; $x.s)) then . else error("survives") end
+    ' --args -- "$@" 2> /dev/null)" || return 1
   [[ -n "${res}" ]] || return 1
   print -r -- "${res}"
+  return 0
+}
+
+# The numbers of the lines of <file> whose parsed strings or keys hold a
+# needle of the pairs beyond a kept needle's verified .message.model, one per
+# line; a line that is not JSON is the literal pass's. Non-zero when <file>
+# cannot be read.
+gate_struct_residue() {
+  local file="$1"
+  shift
+  gate_struct_args || return 1
+  jq -n -R -r "${reply[@]}" "${GATE_MODEL_JQ}${GATE_STRUCT_JQ}"'
+    pairs as $p
+    | foreach inputs as $l (0; . + 1;
+        . as $n
+        | ($l | try fromjson catch null) as $o
+        | select($o != null)
+        | ($o | keeps($p)) as $k
+        | select(any($p[]; . as $x | ($o | all_occ($x.s)) > allowed($k; $x.s)))
+        | $n)' --args -- "$@" < "${file}" 2> /dev/null
+}
+
+# Whether <file>, read as JSON (each line, or the whole file), holds one of
+# <secret>... in a string value or key: an escaped copy, once every literal
+# one is gone. A file jq cannot read counts as holding one.
+gate_json_holds() {
+  local file="$1" hit
+  shift
+  hit="$(jq -n -R -r '
+    def holds: [(.. | strings), (.. | objects | keys_unsorted[])] as $v
+      | any($ARGS.positional[]; . as $s | ($s | length) > 0 and any($v[]; contains($s)));
+    [inputs] | (map(try fromjson catch null | select(. != null) | holds) | any)
+      or (join("\n") | try (fromjson | holds) catch false)' --args -- "$@" < "${file}" 2> /dev/null)" || return 0
+  [[ "${hit}" != false ]]
+}
+
+# Each line of <file> replaced by the text <spec> gives for its number, one
+# "<n>\x01<text>" per line of <spec>; the result replaces <file>.
+gate_put_lines() {
+  local file="$1" spec="$2"
+  if ! LC_ALL=C awk -v spec="${spec}" '
+    BEGIN { while ((getline line < spec) > 0) { i = index(line, "\001"); fix[substr(line, 1, i - 1) + 0] = substr(line, i + 1) } close(spec) }
+    (NR in fix) { print fix[NR]; next }
+    { print }
+  ' "${file}" > "${file}.lines" || ! mv -f "${file}.lines" "${file}"; then
+    rm -f "${file}.lines"
+    return 1
+  fi
+  return 0
+}
+
+# One "<n>\x01<identity>" per line of <file>: its record's type, uuid,
+# requestId and message.id, or what the line is when it is not an object.
+# Two files holding the same records give the same list, line for line.
+gate_record_ids() {
+  jq -n -R -r 'foreach inputs as $l (0; . + 1;
+      "\(.)\u0001" + ($l | try (fromjson
+        | if type == "object"
+          then [.type, .uuid, .requestId, (.message | if type == "object" then .id else null end)]
+          else type end) catch "unparsed" | tojson))' < "$1" 2> /dev/null
+}
+
+# <out> holds the records of <src>, line for line: a redactor that failed or
+# was cut short leaves fewer or other ones and must never replace anything.
+gate_same_records() {
+  local a b
+  a="$(gate_record_ids "$1")" || return 1
+  b="$(gate_record_ids "$2")" || return 1
+  [[ "${a}" == "${b}" ]]
+}
+
+# Deterministic encodings of <secret> that the scanner may leave unreported
+# while it reports the secret literally elsewhere: base64 at the three byte
+# alignments (only the characters the secret alone decides), hex in both
+# cases, and percent-encoding (reserved characters only, and every byte) with
+# upper and lower hex digits. One per line; a form shorter than GATE_FORM_MIN
+# or identical to the secret is left out.
+GATE_FORM_MIN=12
+gate_encoded_forms() {
+  local s="$1" b hex form
+  local -i n k full lead
+  local -a forms=() pads=("" "A" "AA")
+  n="$(print -rn -- "${s}" | wc -c)" || return 0
+  for (( k = 0; k <= 2; k++ )); do
+    b="$(print -rn -- "${pads[k+1]}${s}" | base64 -w0)" || continue
+    full=$(( (k + n) / 3 * 4 ))
+    lead=$(( k == 0 ? 0 : k + 1 ))
+    (( full > lead )) && forms+=("${b[lead+1,full]}")
+  done
+  if hex="$(print -rn -- "${s}" | od -An -tx1 -v | tr -d ' \n')"; then
+    forms+=("${hex}" "${(U)hex}")
+    forms+=("$(print -rn -- "${hex}" | sed 's/../%&/g')" "$(print -rn -- "${(U)hex}" | sed 's/../%&/g')")
+  fi
+  forms+=(${(f)"$(jq -rn --arg s "${s}" '$s | @uri | ., gsub("%(?<h>[0-9A-F]{2})"; "%" + (.h | ascii_downcase))' 2> /dev/null)"})
+  for form in "${(@u)forms}"; do
+    [[ -n "${form}" && "${form}" != "${s}" ]] && (( ${#form} >= GATE_FORM_MIN )) && print -r -- "${form}"
+  done
+  return 0
+}
+
+# "<n>\x01<form>" for each line <n> of <file> that holds an encoding of <secret>.
+gate_encoded_form_lines() {
+  local file="$1" secret="$2" form ln
+  for form in ${(f)"$(gate_encoded_forms "${secret}")"}; do
+    for ln in ${(f)"$(LC_ALL=C grep -n -a -F -- "${form}" "${file}" 2> /dev/null | cut -d: -f1)"}; do
+      print -r -- "${ln}"$'\x01'"${form}"
+    done
+  done
   return 0
 }
 
@@ -679,47 +877,60 @@ gate_encoded_carriers() {
 }
 
 # <src> to <out> with every flagged secret replaced by [REDACTED:<rule>]. Sets
-# GATE_REDACT_HELD. Non-zero means the result cannot be trusted (a secret not
-# found literally, a redacted line no longer valid JSON) and the caller holds
-# the whole file. <held-file> empty records nothing (dry run). <only-fp> redacts
-# that one finding and ignores decisions — the review's `delete`, which
-# re-scans rather than keeping the secret around. <live-path> is what the held
-# entry names: <src> is a staging copy that is gone by the review. <name>, its
-# file name by default, is what the entry calls it (agy's are all alike).
+# GATE_REDACT_HELD and GATE_REDACT_COUNTABLE (both zero first). Non-zero
+# means the result cannot be trusted (the findings unreadable, a secret not
+# found, a redacted line no longer valid JSON, a record lost) and the caller
+# holds the whole file. <held-file> empty records nothing (dry run). <only-fp>
+# redacts that one finding and ignores decisions — the review's `delete`,
+# which re-scans rather than keeping the secret around. <live-path> is what
+# the held entry names: <src> is a staging copy that is gone by the review.
+# <name>, its file name by default, is what the entry calls it (agy's are all
+# alike).
 gate_redact_transcript() {
   local src="$1" findings="$2" out="$3" held_file="${4:-}" only_fp="${5:-}"
   local live_src="${6:-${src}}"
   local live_name="${7:-${live_src:t}}"
   GATE_REDACT_HELD=0
+  GATE_REDACT_COUNTABLE=0
 
   local spec
   if ! spec="$(mktemp)"; then
     record_failure "Secret gate: could not create work file for the transcript redactor"
     return 1
   fi
+  if ! gate_findings_load "${findings}" "${src}"; then
+    rm -f "${spec}"
+    record_failure "Secret gate: could not read the scanner's findings for ${live_name}"
+    return 1
+  fi
+  local -a recs=("${GATE_RECS[@]}")
 
-  local start end rule desc match secret decoded fp decision red pv ptext id entry now needle trail carrier rec
-  local -i held=0 countable=0 ln exempt classified
-  local -a checked=() secrets=() carriers=()
+  local start end rule desc match secret decoded fp decision red pv ptext id entry now needle trail carrier rec form hold
+  local -i held=0 countable=0 ln exempt classified ni i
+  local -a checked=() masks=() carriers=() holds=() pairs=() n_needles=() n_rules=() n_plain=()
+  local -a GATE_STRUCT_KEPT=()
   # The scanner reports a secret once per line that holds it, and the literal
   # pass already clears every such line: grepping and recording them again per
   # finding grew the spec with the square of the count (403 findings of one
   # secret: 162,812 spec lines and a run past the timer).
   local -A literal_done=() literal_any=() hold_done=()
-  # Kept-model lines (gate_kept_model_finding): model_class["<id>\x01<n>"] is
-  # line n's class for that ID; model_at[n] the IDs gate_model_line applies to it.
-  local -A model_class=() model_at=()
+  # model_class["<fp>\x01<n>"]: line n's class for a kept-model finding.
+  local -A model_class=()
   now="$(gate_now)"
   gate_decisions_load
+  # What a preview must not show: every secret of the file and its encoded
+  # forms, and below every encoded run found to carry one.
   if [[ -n "${held_file}" ]]; then
-    while IFS=$'\x01' read -r start end rule desc match secret decoded; do
-      [[ -n "${start}" ]] || continue
+    for rec in "${recs[@]}"; do
+      IFS=$'\x01' read -r start end rule desc match secret decoded <<< "${rec}"
       [[ -n "${secret}" ]] || secret="${match}"
       [[ -n "${secret}" ]] || continue
-      (( ${secrets[(Ie)${secret}]} )) || secrets+=("${secret}")
-    done < <(gate_findings_for_file "${findings}" "${src}")
+      (( ${masks[(Ie)${secret}]} )) && continue
+      masks+=("${secret}" ${(f)"$(gate_encoded_forms "${secret}")"})
+    done
   fi
-  while IFS=$'\x01' read -r start end rule desc match secret decoded; do
+  for rec in "${recs[@]}"; do
+    IFS=$'\x01' read -r start end rule desc match secret decoded <<< "${rec}"
     [[ -n "${start}" ]] || continue
     [[ -n "${secret}" ]] || secret="${match}"
     [[ -n "${secret}" ]] || continue
@@ -744,9 +955,26 @@ gate_redact_transcript() {
     needle="${secret}"
     trail="${secret##*[^\\]}"
     (( ${#trail} % 2 )) && needle="${secret[1,-2]}"
+    if [[ -z "${needle}" ]]; then
+      rm -f "${spec}"
+      record_failure "Secret gate: a finding in ${live_name} names nothing to redact"
+      return 1
+    fi
+    # Every needle goes to the structured pass too; it is kept as a verified
+    # .message.model only while every finding naming it is a kept-model one.
+    ni=${n_needles[(Ie)${needle}]}
+    if (( ni == 0 )); then
+      n_needles+=("${needle}")
+      n_rules+=("${rule}")
+      n_plain+=(0)
+      ni=${#n_needles}
+    fi
+    gate_kept_model_finding "${rule}" "${needle}" || n_plain[ni]=1
     # The lines to clear: every line that holds the needle literally — the
     # scanner reports a match ending at a line break one line early, and one
-    # finding where a line holds the token twice. Once per fingerprint.
+    # finding where a line holds the token twice — and every line that holds
+    # one of its deterministic encodings, which the scanner may leave
+    # unreported once it has the literal. Once per fingerprint.
     if [[ -z "${literal_done[${fp}]:-}" ]]; then
       literal_done[${fp}]=1
       carriers=(${(f)"$(gate_literal_lines "${src}" "${needle}")"})
@@ -754,20 +982,17 @@ gate_redact_transcript() {
         literal_any[${fp}]=1
         if gate_kept_model_finding "${rule}" "${needle}"; then
           # A kept model ID: the line whose only occurrence is the verified
-          # .message.model is left alone, one that holds more goes through
-          # gate_model_line below, every other line is cleared as usual. A
-          # carrier the classifier did not answer for holds the whole file.
+          # .message.model is left alone, one that holds more goes to the
+          # structured pass, every other line is cleared as usual. A carrier
+          # the classifier did not answer for holds the whole file.
           classified=0
           while IFS=$'\x01' read -r ln rec; do
             [[ -n "${ln}" ]] || continue
             classified=$(( classified + 1 ))
-            model_class["${needle}"$'\x01'"${ln}"]="${rec}"
+            model_class["${fp}"$'\x01'"${ln}"]="${rec}"
             case "${rec}" in
               spare) ;;
-              struct)
-                model_at[${ln}]+="${needle}"$'\x01'
-                checked+=("${ln}")
-                ;;
+              struct) checked+=("${ln}") ;;
               *)
                 print -r -- "${ln}"$'\x01'"${ln}"$'\x01'"${rule}"$'\x01'"${needle}" >> "${spec}"
                 checked+=("${ln}")
@@ -786,33 +1011,57 @@ gate_redact_transcript() {
           done
         fi
       fi
+      # The form itself is replaced, and the whole run it sits in when one
+      # decodes to the needle; the form inside a replaced run counts as cleared.
+      for carrier in ${(f)"$(gate_encoded_form_lines "${src}" "${needle}")"}; do
+        ln="${carrier%%$'\x01'*}"
+        form="${carrier#*$'\x01'}"
+        masks+=("${form}")
+        print -r -- "${ln}"$'\x01'"${ln}"$'\x01'"${rule}"$'\x01'"${form}" >> "${spec}"
+        checked+=("${ln}")
+        for rec in ${(f)"$(gate_encoded_carriers "${src}" "${ln}" "${ln}" "${needle}")"}; do
+          masks+=("${rec#*$'\x01'}")
+          print -r -- "${ln}"$'\x01'"${ln}"$'\x01'"${rule}"$'\x01'"${rec#*$'\x01'}" >> "${spec}"
+        done
+      done
     fi
-    # A decoded finding names an encoded run on its own lines, which the
-    # literal pass never touches, even when the secret is literal elsewhere in
-    # the file: the encoded runs on the reported lines that decode to it. So
-    # does a finding literal nowhere. Neither found: the reported span itself,
-    # which the literal pass then fails and the string pass holds the file for.
-    if [[ "${decoded}" == 1 || -z "${literal_any[${fp}]:-}" ]]; then
+    if [[ "${decoded}" == u ]]; then
+      # Decoded from JSON \u escapes: the record holds it escaped, never
+      # literally, and the structured pass below finds and clears it by
+      # parsing — a literal or span pass would clear the wrong field.
+      :
+    elif [[ "${decoded}" == 1 || -z "${literal_any[${fp}]:-}" ]]; then
+      # A decoded finding names an encoded run on its own lines, which the
+      # literal pass never touches, even when the secret is literal elsewhere
+      # in the file: the encoded runs on the reported lines that decode to it.
+      # So does a finding literal nowhere. Neither found: the reported span
+      # itself, which the literal pass cannot clear and the re-scan then holds
+      # the file for. A reported line whose occurrence is the verified
+      # .message.model was settled by the literal pass and is left alone.
       carriers=(${(f)"$(gate_encoded_carriers "${src}" "${start}" "${end}" "${needle}")"})
       if (( ${#carriers} )); then
         for carrier in "${carriers[@]}"; do
           ln="${carrier%%$'\x01'*}"
+          masks+=("${carrier#*$'\x01'}")
           print -r -- "${ln}"$'\x01'"${ln}"$'\x01'"${rule}"$'\x01'"${carrier#*$'\x01'}" >> "${spec}"
           checked+=("${ln}")
         done
       else
-        print -r -- "${start}"$'\x01'"${end}"$'\x01'"${rule}"$'\x01'"${needle}" >> "${spec}"
         for (( ln = start; ln <= end; ln++ )); do
+          case "${model_class["${fp}"$'\x01'"${ln}"]:-}" in
+            spare | struct) continue ;;
+          esac
+          print -r -- "${ln}"$'\x01'"${ln}"$'\x01'"${rule}"$'\x01'"${needle}" >> "${spec}"
           checked+=("${ln}")
         done
       fi
     elif gate_kept_model_finding "${rule}" "${needle}"; then
       # Reported on lines that each hold the ID only as their verified
       # .message.model: the scanner flagged the metadata itself, and nothing
-      # is redacted or held for it.
+      # is held for it. What the literal pass queued elsewhere still applies.
       exempt=1
       for (( ln = start; ln <= end; ln++ )); do
-        [[ "${model_class["${needle}"$'\x01'"${ln}"]:-}" == spare ]] || exempt=0
+        [[ "${model_class["${fp}"$'\x01'"${ln}"]:-}" == spare ]] || exempt=0
       done
       (( exempt )) && continue
     fi
@@ -831,31 +1080,47 @@ gate_redact_transcript() {
     # offered: this box owns the file it names.
     [[ "${TRANSCRIPT_SECRETS}" == redact && -z "${decision}" ]] && continue
     countable=$(( countable + 1 ))
-    # gate_hold keeps one entry per fingerprint and file: the first with a preview stands.
-    if [[ -n "${held_file}" && -z "${hold_done[${fp}]:-}" ]]; then
-      if [[ -z "${decision}" || "${decision}" == delete ]] \
-        || { [[ "${decision}" == keep ]] && ${REVISIT_KEEPS} }; then
-        red="$(gate_mask "${match}" "${secrets[@]}")"
-        (( ${#red} > 200 )) && red="${red[1,200]}…"
-        id="$(gate_id transcript "${fp}" "${live_name}")"
-        ptext="$(sed -n "${start},${end}p;${end}q" "${src}")" || ptext=""
-        pv="$(gate_preview "${ptext}" "${secrets[@]}")"
-        entry="$(jq -c -n --arg id "${id}" --arg fingerprint "${fp}" \
-          --arg rule "${rule}" --arg desc "${desc}" --arg redacted "${red}" \
-          --arg preview "${pv}" \
-          --arg file "${live_name}" --arg path "${live_src}" --argjson first_seen "${now}" \
-          '{id:$id,kind:"transcript",fingerprint:$fingerprint,rule:$rule,desc:$desc,
-            redacted:$redacted,preview:$preview,file:$file,path:$path,
-            first_seen:$first_seen}')" \
-          && gate_hold "${held_file}" "${entry}" "${id}"
-        [[ -n "${pv}" ]] && hold_done[${fp}]=1
-      fi
-    fi
-  done < <(gate_findings_for_file "${findings}" "${src}")
+    [[ -n "${held_file}" ]] \
+      && holds+=("${start}"$'\x01'"${end}"$'\x01'"${rule}"$'\x01'"${desc}"$'\x01'"${match}"$'\x01'"${fp}")
+  done
+
+  # The review entries, once every carrier is known: a preview masks them all.
+  # gate_hold keeps one entry per fingerprint and file: the first with a preview stands.
+  for hold in "${holds[@]}"; do
+    IFS=$'\x01' read -r start end rule desc match fp <<< "${hold}"
+    [[ -z "${hold_done[${fp}]:-}" ]] || continue
+    red="$(gate_mask "${match}" "${masks[@]}")"
+    (( ${#red} > 200 )) && red="${red[1,200]}…"
+    id="$(gate_id transcript "${fp}" "${live_name}")"
+    ptext="$(sed -n "${start},${end}p;${end}q" "${src}")" || ptext=""
+    pv="$(gate_preview "${ptext}" "${masks[@]}")"
+    entry="$(jq -c -n --arg id "${id}" --arg fingerprint "${fp}" \
+      --arg rule "${rule}" --arg desc "${desc}" --arg redacted "${red}" \
+      --arg preview "${pv}" \
+      --arg file "${live_name}" --arg path "${live_src}" --argjson first_seen "${now}" \
+      '{id:$id,kind:"transcript",fingerprint:$fingerprint,rule:$rule,desc:$desc,
+        redacted:$redacted,preview:$preview,file:$file,path:$path,
+        first_seen:$first_seen}')" \
+      && gate_hold "${held_file}" "${entry}" "${id}"
+    [[ -n "${pv}" ]] && hold_done[${fp}]=1
+  done
 
   GATE_REDACT_HELD=${held}
   GATE_REDACT_COUNTABLE=${countable}
-  if (( held == 0 )); then
+  for (( i = 1; i <= ${#n_needles}; i++ )); do
+    pairs+=("${n_needles[i]}" "${n_rules[i]}")
+    (( n_plain[i] )) || GATE_STRUCT_KEPT+=("${n_needles[i]}")
+  done
+  local residue=""
+  if (( ${#pairs} )) && ! residue="$(gate_struct_residue "${src}" "${pairs[@]}")"; then
+    rm -f "${spec}"
+    record_failure "Secret gate: could not read ${live_name} for the structured pass"
+    return 1
+  fi
+  # Whether anything changes is decided by what is queued, not by what is
+  # held: a finding exempt as the verified field can still have queued the
+  # lines that hold the same ID elsewhere.
+  if (( held == 0 )) && [[ ! -s "${spec}" && -z "${residue}" ]]; then
     rm -f "${spec}"
     if ! cp "${src}" "${out}"; then
       record_failure "Secret gate: could not stage transcript ${src:t}"
@@ -871,8 +1136,9 @@ gate_redact_transcript() {
   # a line that is in fact fully redacted (issue #36). So: duplicates are
   # dropped, needles apply longest-first, and a needle that is missing counts
   # as redacted ONLY when it sits inside a longer needle already replaced on
-  # that line — every other miss still exits 3 and must not pass for redacted.
-  if ! LC_ALL=C awk -v spec="${spec}" '
+  # that line — every other miss exits 3 and must not pass for redacted.
+  local -i rc=0
+  LC_ALL=C awk -v spec="${spec}" '
     BEGIN {
       n = 0
       while ((getline line < spec) > 0) {
@@ -923,27 +1189,30 @@ gate_redact_transcript() {
       print line
     }
     END { exit (bad ? 3 : 0) }
-  ' "${src}" > "${out}"; then
-    # A needle missing from its line: the literal pass could not clear that
-    # line, and the string-level pass below gets its turn on every checked one.
-    :
+  ' "${src}" > "${out}" || rc=$?
+  # 3 is a needle missing from its line, which the passes below take up; any
+  # other status is a pass that did not run to its end.
+  if (( rc != 0 && rc != 3 )); then
+    rm -f "${spec}"
+    record_failure "Secret gate: the literal redaction of ${live_name} failed (status ${rc})"
+    return 1
   fi
 
   # Only the changed lines are validated: one jq per finding, not per line. A
   # line the literal pass tore, or still holds a needle, is redone string by
   # string from the ORIGINAL line; one that cannot be cleared that way either
-  # holds the whole file. A line holding a kept model ID beyond its verified
-  # .message.model then goes through gate_model_line.
-  # One read of the spec and of each file, not one per checked line.
+  # holds the whole file. One read of the spec and of each file, not one per
+  # checked line.
   local -A redo=() needles_at=() rule_at=() out_at=() src_at=()
   local -a line_needles
-  local orig fixed kept_line model changed
+  local orig fixed put
   while IFS=$'\x01' read -r start end rule needle; do
     for (( ln = start; ln <= end; ln++ )); do
       [[ -n "${rule_at[${ln}]:-}" ]] || rule_at[${ln}]="${rule}"
       needles_at[${ln}]+="${needle}"$'\x01'
     done
   done < "${spec}"
+  rm -f "${spec}"
   while IFS= read -r rec; do
     out_at[${rec%%$'\x01'*}]="${rec#*$'\x01'}"
   done < <(gate_numbered_lines "${out}" "${(@u)checked}")
@@ -953,7 +1222,6 @@ gate_redact_transcript() {
   for ln in "${(@u)checked}"; do
     line_needles=(${(ps:\x01:)needles_at[${ln}]:-})
     fixed="${out_at[${ln}]:-}"
-    changed=false
     if print -r -- "${fixed}" | jq -e . > /dev/null 2>&1; then
       for needle in "${line_needles[@]}"; do
         [[ "${fixed}" == *"${needle}"* ]] && { fixed=""; break }
@@ -968,40 +1236,59 @@ gate_redact_transcript() {
     if [[ -z "${fixed}" ]]; then
       orig="${src_at[${ln}]:-}"
       rule="${rule_at[${ln}]:-}"
-      if ! fixed="$(gate_redact_line_strings "${orig}" "${rule}" "${line_needles[@]}")"; then
-        rm -f "${spec}"
-        return 1
-      fi
-      changed=true
+      fixed="$(gate_redact_line_strings "${orig}" "${rule}" "${line_needles[@]}")" || return 1
+      redo[${ln}]="${fixed}"
     fi
-    for model in ${(ps:\x01:)model_at[${ln}]:-}; do
-      if ! kept_line="$(gate_model_line "${fixed}" "${model}")"; then
-        rm -f "${spec}"
-        return 1
-      fi
-      [[ "${kept_line}" == "${fixed}" ]] || { fixed="${kept_line}"; changed=true }
-    done
-    ${changed} && redo[${ln}]="${fixed}"
   done
-  rm -f "${spec}"
   if (( ${#redo} )); then
-    local redo_spec
-    if ! redo_spec="$(mktemp)"; then
+    if ! put="$(mktemp)"; then
       record_failure "Secret gate: could not create work file for the transcript redactor"
       return 1
     fi
     for ln in "${(@k)redo}"; do
       print -r -- "${ln}"$'\x01'"${redo[${ln}]}"
-    done > "${redo_spec}"
-    if ! LC_ALL=C awk -v spec="${redo_spec}" '
-      BEGIN { while ((getline line < spec) > 0) { i = index(line, "\001"); fix[substr(line, 1, i - 1) + 0] = substr(line, i + 1) } close(spec) }
-      (NR in fix) { print fix[NR]; next }
-      { print }
-    ' "${out}" > "${out}.strings" || ! mv -f "${out}.strings" "${out}"; then
-      rm -f "${redo_spec}" "${out}.strings"
+    done > "${put}"
+    gate_put_lines "${out}" "${put}" || { rm -f "${put}"; return 1 }
+    rm -f "${put}"
+  fi
+
+  # The structured pass: every line of the result whose parsed strings or keys
+  # still hold a needle — escaped, or a kept model ID beside its verified
+  # field — is cleared field by field, the verified .message.model kept. A
+  # line that cannot be, or a needle that is still there after, holds the
+  # whole file.
+  if (( ${#pairs} )); then
+    if ! residue="$(gate_struct_residue "${out}" "${pairs[@]}")"; then
+      record_failure "Secret gate: could not read the redacted copy of ${live_name}"
       return 1
     fi
-    rm -f "${redo_spec}"
+    if [[ -n "${residue}" ]]; then
+      out_at=()
+      while IFS= read -r rec; do
+        out_at[${rec%%$'\x01'*}]="${rec#*$'\x01'}"
+      done < <(gate_numbered_lines "${out}" ${(f)residue})
+      redo=()
+      for ln in ${(f)residue}; do
+        fixed="$(gate_struct_line "${out_at[${ln}]:-}" "${pairs[@]}")" || return 1
+        redo[${ln}]="${fixed}"
+      done
+      if ! put="$(mktemp)"; then
+        record_failure "Secret gate: could not create work file for the transcript redactor"
+        return 1
+      fi
+      for ln in "${(@k)redo}"; do
+        print -r -- "${ln}"$'\x01'"${redo[${ln}]}"
+      done > "${put}"
+      gate_put_lines "${out}" "${put}" || { rm -f "${put}"; return 1 }
+      rm -f "${put}"
+      residue="$(gate_struct_residue "${out}" "${pairs[@]}")" || return 1
+      [[ -z "${residue}" ]] || return 1
+    fi
+  fi
+  # Every record of <src> is still there, line for line, under its own ids.
+  if ! gate_same_records "${src}" "${out}"; then
+    record_failure "Secret gate: the redacted copy of ${live_name} does not hold the records of the original; it is held whole"
+    return 1
   fi
   # The scanner has the last word: the redacted copy is scanned again, and
   # what it still reports that the redaction had to remove holds the file.
@@ -1014,19 +1301,21 @@ gate_redact_transcript() {
 # lines where it is only the verified .message.model is no residue.
 gate_verify_redacted() {
   local out="$1" name="$2" only_fp="${3:-}"
-  local stage findings start end rule desc match secret decoded fp
+  local stage findings start end rule desc match secret decoded fp rec
   local -i ln residue=0 exempt
   if ! stage="$(mktemp -d)" || ! findings="$(mktemp)"; then
     rm -rf "${stage}" "${findings}"
     record_failure "Secret gate: could not create work files to verify the redaction of ${name}"
     return 1
   fi
-  if ! cp "${out}" "${stage}/${name}" || ! gate_scan "${stage}" "${findings}"; then
+  if ! cp "${out}" "${stage}/${name}" || ! gate_scan "${stage}" "${findings}" \
+    || ! gate_findings_load "${findings}" "${stage}/${name}"; then
     rm -rf "${stage}" "${findings}"
     record_failure "Secret gate: could not re-scan the redacted copy of ${name}"
     return 1
   fi
-  while IFS=$'\x01' read -r start end rule desc match secret decoded; do
+  for rec in "${GATE_RECS[@]}"; do
+    IFS=$'\x01' read -r start end rule desc match secret decoded <<< "${rec}"
     [[ -n "${start}" ]] || continue
     [[ -n "${secret}" ]] || secret="${match}"
     if [[ -z "${secret}" ]] || ! fp="$(gate_fingerprint "${rule}" "${secret}")"; then
@@ -1038,7 +1327,7 @@ gate_verify_redacted() {
     else
       [[ "$(gate_decision "${fp}")" == allow ]] && continue
     fi
-    if [[ "${decoded}" != 1 ]] && gate_kept_model_finding "${rule}" "${secret}"; then
+    if [[ "${decoded}" == 0 ]] && gate_kept_model_finding "${rule}" "${secret}"; then
       exempt=1
       for (( ln = start; ln <= end; ln++ )); do
         gate_model_spare "$(sed -n "${ln}p;${ln}q" "${stage}/${name}")" "${secret}" || exempt=0
@@ -1046,7 +1335,7 @@ gate_verify_redacted() {
       (( exempt )) && continue
     fi
     residue=$(( residue + 1 ))
-  done < <(gate_findings_for_file "${findings}" "${stage}/${name}")
+  done
   rm -rf "${stage}" "${findings}"
   if (( residue > 0 )); then
     log_warn "Secret gate: ${residue} finding(s) survive the redaction of ${name}"
@@ -1064,6 +1353,7 @@ gate_history_candidate() {
   local raw="$1"
   GATE_CANDIDATE=""
   GATE_FILTER_HELD=0
+  GATE_FILTER_COUNTABLE=0
 
   local stage findings out
   if ! stage="$(mktemp -d)"; then
@@ -1383,6 +1673,9 @@ gate_delete_history_record() {
 # and its pre-scrub copy: two agy transcripts scrubbed in one second share a name.
 gate_scrub_transcript() {
   local live_path="$1" fp="$2" name="${${3:-$1}:t}"
+  # The verified .message.model is Claude's: kept only in its transcripts.
+  local GATE_KEEP_MODELS=false
+  [[ "${live_path}" == "${HOME_DIR}/.claude/projects/"* ]] && GATE_KEEP_MODELS=true
   GATE_SCRUB_OK=false
   GATE_SCRUB_MISSING=false
   if [[ ! -f "${live_path}" ]]; then

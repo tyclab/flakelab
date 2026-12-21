@@ -1306,6 +1306,9 @@ backup_transcript_copies() {
 
   local held_file="${GATE_HELD_FILE}" candidate
   ${DRY_RUN} && held_file=""
+  # The verified .message.model is Claude Code's: kept in its transcripts only.
+  local GATE_KEEP_MODELS=false
+  [[ "${TX_KIND}" == claude ]] && GATE_KEEP_MODELS=true
   for (( i = 1; i <= ${#srcs}; i++ )); do
     # Named as its copy is: agy's transcripts share one file name.
     name="${dsts[i]:t}"
@@ -1406,7 +1409,8 @@ write_agy_meta() {
   fi
   local -A meta=()
   local line rel id json old dst tmp
-  local -i written=0
+  local -a w_dsts=() w_jsons=()
+  local -i written=0 i
   for line in "${(@f)lines}"; do
     [[ -n "${line}" ]] && meta[${line%% *}]="${line#* }"
   done
@@ -1444,16 +1448,66 @@ write_agy_meta() {
       written=$(( written + 1 ))
       continue
     fi
-    if ! tmp="$(mktemp)" || ! print -r -- "${json}" > "${tmp}" || ! place_atomically "${tmp}" "${dst}"; then
-      [[ -n "${tmp}" ]] && rm -f -- "${tmp}"
-      record_failure "Could not write agy conversation metadata: ${dst}"
-      continue
-    fi
-    rm -f -- "${tmp}"
-    chmod 600 "${dst}" 2> /dev/null || record_failure "Cannot set mode 600 on ${dst}"
-    written=$(( written + 1 ))
-    STATE_WROTE=true
+    w_dsts+=("${dst}")
+    w_jsons+=("${json}")
   done
+  # The workspace paths are the operator's folder names, and they reach the
+  # state root like a transcript: through the gate, in one scan. A file with a
+  # finding not ruled `allow` is not written (the one already there stays);
+  # its paths cannot be redacted without breaking them.
+  if (( ${#w_dsts} )); then
+    gate_guard || return 0
+    local stage findings fp start end rule desc match secret decoded rec staged
+    local -i hits
+    if ! stage="$(mktemp -d)" || ! findings="$(mktemp)"; then
+      rm -rf "${stage}" "${findings}"
+      record_failure "Secret gate: could not create work files for the agy metadata scan; none written this run"
+      return 0
+    fi
+    for (( i = 1; i <= ${#w_dsts}; i++ )); do
+      if ! mkdir -p "${stage}/in/${i}" || ! print -r -- "${w_jsons[i]}" > "${stage}/in/${i}/${w_dsts[i]:t}"; then
+        rm -rf "${stage}" "${findings}"
+        record_failure "Secret gate: could not stage agy metadata for scanning; none written this run"
+        return 0
+      fi
+    done
+    if ! gate_scan "${stage}/in" "${findings}"; then
+      rm -rf "${stage}" "${findings}"
+      record_failure "Secret gate scan failed (gitleaks); agy conversation metadata NOT written to ${STATE_ROOT} this run"
+      return 0
+    fi
+    gate_decisions_load
+    for (( i = 1; i <= ${#w_dsts}; i++ )); do
+      dst="${w_dsts[i]}"
+      staged="${stage}/in/${i}/${dst:t}"
+      if ! gate_findings_load "${findings}" "${staged}"; then
+        record_failure "Secret gate: could not read the scanner's findings for ${dst:t}; not written"
+        continue
+      fi
+      hits=0
+      for rec in "${GATE_RECS[@]}"; do
+        IFS=$'\x01' read -r start end rule desc match secret decoded <<< "${rec}"
+        if ! fp="$(gate_fingerprint "${rule}" "${secret}")" || [[ "$(gate_decision "${fp}")" != allow ]]; then
+          hits=$(( hits + 1 ))
+        fi
+      done
+      if (( hits > 0 )); then
+        log_warn "Secret gate: agy conversation metadata ${dst:t} holds ${hits} finding(s); not written to the state root"
+        continue
+      fi
+      tmp=""
+      if ! tmp="$(mktemp)" || ! cp -- "${staged}" "${tmp}" || ! place_atomically "${tmp}" "${dst}"; then
+        [[ -n "${tmp}" ]] && rm -f -- "${tmp}"
+        record_failure "Could not write agy conversation metadata: ${dst}"
+        continue
+      fi
+      rm -f -- "${tmp}"
+      chmod 600 "${dst}" 2> /dev/null || record_failure "Cannot set mode 600 on ${dst}"
+      written=$(( written + 1 ))
+      STATE_WROTE=true
+    done
+    rm -rf "${stage}" "${findings}"
+  fi
   (( written > 0 )) && log_info "agy conversation metadata: ${written} written"
   return 0
 }
@@ -1538,7 +1592,7 @@ backup_side_files() {
     return 0
   fi
 
-  local staged candidate content dst start end rule desc match secret decoded k clear
+  local staged candidate content dst start end rule desc match secret decoded k clear rec form
   local -a secrets=() rules=() by_len=()
   for (( i = 1; i <= ${#srcs}; i++ )); do
     staged="${stage}/in/${i}/${srcs[i]:t}"
@@ -1546,19 +1600,29 @@ backup_side_files() {
     secrets=()
     rules=()
     clear=true
-    while IFS=$'\x01' read -r start end rule desc match secret decoded; do
+    if ! gate_findings_load "${findings}" "${staged}"; then
+      rm -rf "${stage}" "${findings}"
+      record_failure "Secret gate: could not read the scanner's findings; session side files NOT written to ${STATE_ROOT} this run"
+      return 0
+    fi
+    for rec in "${GATE_RECS[@]}"; do
+      IFS=$'\x01' read -r start end rule desc match secret decoded <<< "${rec}"
       [[ -n "${start}" ]] || continue
       [[ -n "${secret}" ]] || secret="${match}"
       secrets+=("${secret}")
       rules+=("${rule}")
-      [[ "${decoded}" == 1 ]] && clear=false
-    done < <(gate_findings_for_file "${findings}" "${staged}")
+      [[ "${decoded}" == 0 ]] || clear=false
+    done
     if (( ${#secrets} > 0 )); then
       # $(cat; print x): a command substitution strips trailing newlines, the x keeps them.
       content="$(cat "${staged}"; print -n x)"
       content="${content%x}"
       for secret in "${secrets[@]}"; do
         [[ -n "${secret}" && "${content}" == *"${secret}"* ]] || clear=false
+        # An encoded copy the scanner left unreported beside the literal one.
+        for form in ${(f)"$(gate_encoded_forms "${secret}")"}; do
+          [[ "${content}" == *"${form}"* ]] && clear=false
+        done
       done
       if ${clear}; then
         by_len=()
@@ -1585,6 +1649,16 @@ backup_side_files() {
       candidate="${stage}/out.${i}"
       if ! print -rn -- "${content}" > "${candidate}"; then
         record_failure "Secret gate: could not write the redacted copy of ${rels[i]}"
+        continue
+      fi
+      # An escaped copy (JSON \u escapes) that no literal replacement reaches.
+      if gate_json_holds "${candidate}" "${secrets[@]}"; then
+        if ensure_dir "${held_file:h}" && print -r -- "${rels[i]}" >> "${held_file}"; then
+          log_warn "Secret gate: session side file ${rels[i]} held back — its secret cannot be matched literally, so it stays on this box"
+        else
+          record_failure "Could not record the held side file ${rels[i]}"
+        fi
+        kept=$(( kept + 1 ))
         continue
       fi
       redacted=$(( redacted + 1 ))
