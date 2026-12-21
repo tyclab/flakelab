@@ -548,6 +548,8 @@
           jq
           sqlite
           gnumake
+          # test-state-gate fails without the real scanner.
+          gitleaks
         ];
         # To stderr, or the banner prefixes what `nix develop -c <cmd>` prints.
         shellHook = ''
