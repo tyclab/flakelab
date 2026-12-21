@@ -1,0 +1,10 @@
+schema: spec-driven
+
+context: |
+  This repository is public. No artifact names a real private host, account, email, private
+  network address, private organization, or private Windows user path: write "a WSL workstation",
+  "a headless VM", "an account", "configured loopback listener", or example.com. Public upstream
+  project names and release references are allowed.
+  openspec/specs/ says what flakelab does today. A change says what one pull request will make it
+  do, and that pull request archives the change, so the specs never run ahead of the code.
+  Check with `openspec validate --all --strict` and `gitleaks dir`.
