@@ -15,9 +15,11 @@ import unittest
 
 SCRIPT = sys.argv.pop()
 EXE = 'T3 Code (Beta).exe'
+POLICY = r'C:\Program Files\T3Code\policy.json'
+DOC = b'{"limits":{"telemetry":false,"updates":{"mode":"off"}},"organization":"flakelab","schemaVersion":1}'
 
 
-class SyncTests(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -33,27 +35,59 @@ class SyncTests(unittest.TestCase):
                                           'locales/en-US.pak': 'locale', 'ffmpeg.dll': 'ffmpeg'})
         stub = self.root / 'powershell'
         stub.write_text('#!' + sys.executable + '''
-import json, os, sys, time
+import json, os, shutil, sys, time
 from pathlib import Path
 a = sys.argv
+f = a[a.index("-File")+1]
+calls = Path(__file__).with_suffix(".calls")
+def note(*extra):
+    staged = calls.with_name("powershell.calls.new")
+    staged.write_text((calls.read_text() if calls.exists() else "") + json.dumps([f, Path(f).read_text(), a[1:], *extra]) + "\\n")
+    os.replace(staged, calls)  # whole: a test that sees the file reads the complete record
+if "-Target" in a:
+    # The policy script, as its elevated run acts once the prompt is answered.
+    target = Path(a[a.index("-Target")+1])
+    source = a[a.index("-Source")+1] if "-Source" in a else None
+    note(source and Path(source).read_text())
+    if os.environ.get("FAKE_UAC") == "decline":
+        sys.exit("This command cannot be run due to the error: The operation was canceled by the user.")
+    if source:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    else:
+        target.unlink(missing_ok=True)
+        if target.parent.is_dir() and not any(target.parent.iterdir()):
+            target.parent.rmdir()
+    sys.exit(0)
 p = Path(a[a.index("-Shortcut")+1])
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text("shortcut:" + a[a.index("-Launcher")+1] + "|" + a[a.index("-Exe")+1])
-f = a[a.index("-File")+1]
-calls = Path(__file__).with_suffix(".calls")
-staged = calls.with_name("powershell.calls.new")
-staged.write_text((calls.read_text() if calls.exists() else "") + json.dumps([f, Path(f).read_text(), a[1:]]) + "\\n")
-os.replace(staged, calls)  # whole: a test that sees the file reads the complete record
+note()
 os.environ.get("FAKE_PS_HANG") and time.sleep(30)
 ''')
         stub.chmod(0o755)
+        # Windows paths of the C: drive land under <root>/c, as /mnt/c would hold them.
         convert = self.root / 'wslpath'
-        convert.write_text('#!' + sys.executable + '\nimport sys\nprint(sys.argv[2])\n')
+        convert.write_text('#!' + sys.executable + f'''
+import sys
+flag, path = sys.argv[1:3]
+print({str(self.root)!r} + "/c/" + path[3:].replace("\\\\", "/") if flag == "-u" and path.startswith("C:\\\\") else path)
+''')
         convert.chmod(0o755)
+        self.policy = self.root / 'c/Program Files/T3Code/policy.json'
+        self.policy.parent.mkdir(parents=True)
+        # An administrator's copy of the very document: current, so a run never prompts,
+        # and not flakelab's (the policy cases below start without it).
+        self.policy.write_bytes(DOC)
+        self.doc = self.root / 'store/t3code-policy.json'
+        self.doc.parent.mkdir(parents=True, exist_ok=True)
+        self.doc.write_bytes(DOC)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.root), FLAKELAB_T3CODE_WINDOWS_CONFIGURED='1',
                         FLAKELAB_T3CODE_WINDOWS_PROFILE=str(self.profile), FLAKELAB_T3CODE_WINDOWS_PACKAGE=str(self.pin),
-                        FLAKELAB_POWERSHELL_EXE=str(stub), FLAKELAB_WSLPATH=str(convert))
-        self.env.pop('FLAKELAB_T3CODE_TELEMETRY', None)
+                        FLAKELAB_T3CODE_POLICY=str(self.doc), FLAKELAB_POWERSHELL_EXE=str(stub), FLAKELAB_WSLPATH=str(convert))
+        for name in ['FLAKELAB_T3CODE_TELEMETRY', 'FLAKELAB_NO_PROMPT', 'CLAUDECODE', 'CODEX_THREAD_ID',
+                     'ANTIGRAVITY_CONVERSATION_ID', 'FAKE_UAC']:
+            self.env.pop(name, None)
 
     def package(self, name, files):
         root = self.root / 'store' / name
@@ -67,13 +101,49 @@ os.environ.get("FAKE_PS_HANG") and time.sleep(30)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
 
+    def run_tty(self, *args, code=0, **env):
+        """As a person runs it: stdin and stderr on a terminal, stdout captured."""
+        master, slave = os.openpty()
+        try:
+            proc = subprocess.Popen([sys.executable, SCRIPT, *args], env=dict(self.env, TERM='xterm', **env),
+                                    stdin=slave, stdout=subprocess.PIPE, stderr=slave)
+        finally:
+            os.close(slave)
+        err = b''
+        while True:
+            try:
+                chunk = os.read(master, 1 << 16)
+            except OSError:  # EIO: every writer closed its end
+                break
+            if not chunk:
+                break
+            err += chunk
+        os.close(master)
+        out = proc.stdout.read().decode()
+        proc.stdout.close()
+        proc.wait()
+        result = subprocess.CompletedProcess(proc.args, proc.returncode, out, err.decode().replace('\r\n', '\n'))
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result
+
     def tree(self):
         return {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob('*') if p.is_file() and p.name != 'powershell.calls'}
 
-    def calls(self):
+    def all_calls(self):
         calls = self.root / 'powershell.calls'
         return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
 
+    def calls(self):
+        return [call for call in self.all_calls() if '-Shortcut' in call[2]]
+
+    def policy_calls(self):
+        return [call for call in self.all_calls() if '-Target' in call[2]]
+
+    def recorded_policy(self):
+        return json.loads(self.state.read_text()).get('policy') if self.state.exists() else None
+
+
+class SyncTests(Fixture):
     def test_not_configured_is_silent(self):
         self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
         for args in [(), ('--dry-run',)]:
@@ -510,5 +580,192 @@ os.environ.get("FAKE_PS_HANG") and time.sleep(30)
         self.assertFalse(self.shortcut.exists())
 
 
+class PolicyTests(Fixture):
+    """T3 Code's managed policy at C:\\Program Files\\T3Code\\policy.json."""
+
+    def setUp(self):
+        super().setUp()
+        self.policy.unlink()
+        self.policy.parent.rmdir()
+
+    def install(self):
+        result = self.run_tty()
+        self.assertEqual(self.policy.read_bytes(), DOC)
+        return result
+
+    def test_the_first_install_asks_once_then_never_again(self):
+        self.assertIn(f'would write {POLICY} (Windows asks for administrator rights)', self.run_sync('--dry-run', code=1).stdout)
+        result = self.install()
+        self.assertIn(f'write {POLICY}: Windows asks for administrator rights', result.stdout)
+        [(script, text, argv, staged)] = self.policy_calls()
+        self.assertEqual(text, Path(SCRIPT).with_name('t3code-windows-policy.ps1').read_text())
+        self.assertEqual(argv[argv.index('-Target') + 1], str(self.policy))
+        # The document went by a file under %LOCALAPPDATA%\Temp, gone again, never by an argument.
+        source = Path(argv[argv.index('-Source') + 1])
+        self.assertTrue(source.is_relative_to(self.profile / 'AppData/Local/Temp'), source)
+        self.assertFalse(source.exists())
+        self.assertFalse(Path(script).exists())
+        self.assertEqual(staged.encode(), DOC)
+        self.assertFalse(any('schemaVersion' in arg for arg in argv))
+        self.assertEqual(self.recorded_policy(), {'sha256': hashlib.sha256(DOC).hexdigest()})
+        # flakelab update after the first: at a terminal, without one, from an agent's shell.
+        self.assertEqual(self.run_tty().stdout, 't3code-windows: current\n')
+        self.assertEqual(self.run_sync().stdout, 't3code-windows: current\n')
+        for marker in ['FLAKELAB_NO_PROMPT', 'CLAUDECODE']:
+            self.assertEqual(self.run_tty(**{marker: '1'}).stdout, 't3code-windows: current\n')
+        self.assertEqual(self.run_sync('--dry-run').stdout, 't3code-windows: current\n')
+        self.assertEqual(len(self.policy_calls()), 1)
+
+    def test_a_changed_document_replaces_the_one_flakelab_wrote(self):
+        self.install()
+        opted_in = b'{"limits":{"updates":{"mode":"off"}},"organization":"flakelab","schemaVersion":1}'
+        self.doc.write_bytes(opted_in)
+        self.assertIn(f'would write {POLICY}', self.run_sync('--dry-run', code=1).stdout)
+        # Declined: the earlier file and its record stay.
+        self.assertIn('was not written: the administrator prompt was declined or failed', self.run_tty(code=1, FAKE_UAC='decline').stderr)
+        self.assertEqual(self.policy.read_bytes(), DOC)
+        self.assertEqual(self.recorded_policy(), {'sha256': hashlib.sha256(DOC).hexdigest()})
+        self.run_tty()
+        self.assertEqual(self.policy.read_bytes(), opted_in)
+        self.assertEqual(self.recorded_policy(), {'sha256': hashlib.sha256(opted_in).hexdigest()})
+        self.assertEqual(len(self.policy_calls()), 3)
+        self.assertEqual(self.run_sync('--dry-run').stdout, 't3code-windows: current\n')
+
+    def test_without_a_person_at_a_terminal_the_policy_is_drift(self):
+        # No terminal, as flakelab update from a timer; FLAKELAB_NO_PROMPT; an agent's shell.
+        for result in [self.run_sync(code=1), self.run_tty(code=1, FLAKELAB_NO_PROMPT='1'), self.run_tty(code=1, CLAUDECODE='1')]:
+            self.assertIn(f'{POLICY} is not written: that takes administrator rights', result.stderr)
+            self.assertIn('Run flakelab t3code-windows at a terminal.', result.stderr)
+        # The app is synced all the same, and nothing asked for rights.
+        self.assertEqual((self.program / EXE).read_text(), 'exe 1')
+        self.assertTrue(self.shortcut.exists())
+        self.assertEqual(self.policy_calls(), [])
+        self.assertFalse(self.policy.exists())
+        self.assertIsNone(self.recorded_policy())
+        self.assertEqual(self.run_sync('--dry-run', code=1).stdout,
+                         f't3code-windows: current\nt3code-windows: would write {POLICY} (Windows asks for administrator rights)\n')
+
+    def test_a_declined_prompt_leaves_the_app_synced(self):
+        result = self.run_tty(code=1, FAKE_UAC='decline')
+        self.assertIn(f'{POLICY} was not written: the administrator prompt was declined or failed. The app is synced', result.stderr)
+        self.assertEqual((self.program / EXE).read_text(), 'exe 1')
+        self.assertTrue(self.shortcut.exists())
+        self.assertFalse(self.policy.exists())
+        self.assertIsNone(self.recorded_policy())
+        self.assertIn(f'would write {POLICY}', self.run_sync('--dry-run', code=1).stdout)
+        self.install()
+
+    def test_a_policy_flakelab_did_not_write_is_refused_and_left_alone(self):
+        self.policy.parent.mkdir()
+        self.policy.write_text('{"schemaVersion":1,"organization":"example.com"}')
+        for args in [(), ('--dry-run',)]:
+            self.assertIn(f'{POLICY} exists and flakelab did not write it', self.run_tty(*args, code=1).stderr)
+        self.assertEqual(self.policy_calls(), [])
+        self.assertEqual((self.program / EXE).read_text(), 'exe 1')
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.run_tty()
+        self.assertEqual(self.policy.read_text(), '{"schemaVersion":1,"organization":"example.com"}')
+        self.assertFalse(self.state.exists())
+
+    def test_a_matching_policy_flakelab_did_not_write_stays_theirs(self):
+        self.policy.parent.mkdir()
+        self.policy.write_bytes(DOC)
+        self.assertNotIn(POLICY, self.run_tty().stdout)
+        self.assertIsNone(self.recorded_policy())
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.run_tty()
+        self.assertEqual(self.policy.read_bytes(), DOC)
+        self.assertEqual(self.policy_calls(), [])
+        self.assertFalse(self.state.exists())
+
+    def test_turning_the_app_off_removes_the_policy_flakelab_wrote(self):
+        self.install()
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.assertIn(f'would remove {POLICY} (Windows asks for administrator rights)', self.run_sync('--dry-run', code=1).stdout)
+        # flakelab update from an agent: the app goes, the policy waits for a person.
+        self.assertIn(f'{POLICY} is not removed', self.run_sync(code=1).stderr)
+        self.assertFalse(self.program.exists())
+        self.assertEqual(json.loads(self.state.read_text()), {'policy': {'sha256': hashlib.sha256(DOC).hexdigest()}})
+        self.assertIn(f'remove {POLICY}', self.run_tty().stdout)
+        self.assertFalse(self.policy.parent.exists())
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.run_sync().stdout + self.run_sync('--dry-run').stdout, '')
+
+    def test_an_edited_policy_is_kept_when_the_app_is_turned_off(self):
+        self.install()
+        self.policy.write_text('{"schemaVersion":1,"organization":"edited"}')
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.assertIn(f'keep {POLICY}: changed since flakelab wrote it', self.run_sync().stdout)
+        self.assertEqual(self.policy.read_text(), '{"schemaVersion":1,"organization":"edited"}')
+        self.assertEqual(len(self.policy_calls()), 1)
+        self.assertFalse(self.state.exists())
+
+    def test_an_unreachable_profile_leaves_the_policy_for_the_retry(self):
+        self.install()
+        record = self.state.read_text()
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        # The profile the app went to is gone, while Windows answers with another one.
+        other = self.root / 'Other User'
+        for path in [other / 'AppData/Local', other / 'AppData/Roaming']:
+            path.mkdir(parents=True)
+        self.env['FLAKELAB_T3CODE_WINDOWS_PROFILE'] = str(other)
+        hidden = self.root / 'hidden-profile'
+        self.profile.rename(hidden)
+        try:
+            self.assertIn('is unreachable', self.run_tty(code=1).stderr)
+        finally:
+            hidden.rename(self.profile)
+        self.assertEqual(self.state.read_text(), record)
+        self.assertEqual(self.policy.read_bytes(), DOC)
+        self.assertEqual(len(self.policy_calls()), 1)
+
+    def test_a_moved_profile_keeps_the_policy_flakelab_wrote(self):
+        self.install()
+        moved = self.root / 'Moved User'
+        for path in [moved / 'AppData/Local', moved / 'AppData/Roaming']:
+            path.mkdir(parents=True)
+        self.env['FLAKELAB_T3CODE_WINDOWS_PROFILE'] = str(moved)
+        self.run_sync()
+        self.assertEqual((moved / 'AppData/Local/Programs/t3code-flakelab' / EXE).read_text(), 'exe 1')
+        self.assertEqual(self.recorded_policy(), {'sha256': hashlib.sha256(DOC).hexdigest()})
+        self.assertEqual(len(self.policy_calls()), 1)
+
+    def test_a_run_stopped_after_its_elevated_write_owns_it(self):
+        self.run_sync(code=1)
+        self.policy.parent.mkdir()
+        self.policy.write_bytes(DOC)
+        record = json.loads(self.state.read_text())
+        record['policy'] = {'pending': hashlib.sha256(DOC).hexdigest()}
+        self.state.write_text(json.dumps(record))
+        self.assertIn(f'would update the ownership record of {POLICY}', self.run_sync('--dry-run', code=1).stdout)
+        self.run_sync()
+        self.assertEqual(self.recorded_policy(), {'sha256': hashlib.sha256(DOC).hexdigest()})
+        self.env['FLAKELAB_T3CODE_WINDOWS_PACKAGE'] = ''
+        self.run_tty()
+        self.assertFalse(self.policy.exists())
+
+
 unittest.main()
 PY
+
+# The policy script's elevated part, which only an administrator runs on Windows, under pwsh.
+if command -v pwsh > /dev/null; then
+  _dir="$(mktemp -d)"
+  _ps=(pwsh -NoLogo -NoProfile -NonInteractive -File "${0:A:h}/t3code-windows-policy.ps1" -Elevated
+    -Target "${_dir}/T3Code/policy.json")
+  print -rn -- '{"schemaVersion":1}' > "${_dir}/staged.json"
+  "${_ps[@]}" -Source "${_dir}/staged.json"
+  cmp -s "${_dir}/staged.json" "${_dir}/T3Code/policy.json" ||
+    { print -u2 -r -- "FAIL: the policy script did not copy the document byte for byte"; exit 1 }
+  print -rn -- theirs > "${_dir}/T3Code/other"
+  "${_ps[@]}"
+  [[ ! -e "${_dir}/T3Code/policy.json" && -f "${_dir}/T3Code/other" ]] ||
+    { print -u2 -r -- "FAIL: the policy script did not remove only the policy"; exit 1 }
+  rm -- "${_dir}/T3Code/other"
+  "${_ps[@]}"
+  [[ ! -e "${_dir}/T3Code" ]] || { print -u2 -r -- "FAIL: the policy script left its empty folder"; exit 1 }
+  rm -r -- "${_dir}"
+  print -r -- "  ok: the policy script's elevated part copies, removes, and keeps a folder that is not empty"
+else
+  print -r -- "  skip (pwsh unavailable): the policy script's elevated part"
+fi
