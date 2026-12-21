@@ -297,6 +297,10 @@ refused "with an old cookie alone, 401" 401 POST /api/terminal -b "${STALE}" "${
 refused "with a wrong token, 401" 401 POST /api/terminal -H 'Authorization: Bearer wrong-token' "${JSON[@]}" --data '{}'
 refused "with the token and a JSON body, 404" 404 POST /api/terminal "${BEARER[@]}" -b "${STALE}" "${JSON[@]}" --data '{}'
 refused "with the token and a malformed body, 400" 400 POST /api/terminal "${BEARER[@]}" "${JSON[@]}" --data 'not json'
+# The body is read before the route: valid JSON that is no object is refused like a malformed one.
+for b in '[]' '[{}]' '1' '"terminal"' 'null' 'true'; do
+  refused "with the token and the JSON ${b}, 400" 400 POST /api/terminal "${BEARER[@]}" "${JSON[@]}" --data "${b}"
+done
 refused "GET /api/terminal without the token is 401" 401 GET /api/terminal
 refused "and with it 404" 404 GET /api/terminal "${BEARER[@]}"
 refused "GET /terminal/ for another name is 421" 421 GET /terminal/ -H 'Host: evil.example' -b "${STALE}"
