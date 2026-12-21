@@ -20,11 +20,12 @@ set -euo pipefail
 #     difference (requestedModel, params.model, ...) refuses the file
 #   - patches only those fields, in the copy's own bytes, then re-checks the
 #     agreement, every other placeholder and the scanner
-#   - without --dry-run: keeps the copy as read (its preimage) and writes the
-#     rollback record, both synced to disk, then swaps the repaired copy in by
-#     an atomic exchange in the copy's own folder; when what it swapped out is
-#     not the copy it read (a sync client wrote in between), it swaps back,
-#     keeps both and refuses
+#   - without --dry-run: keeps the copy as read (its preimage), puts the
+#     repaired copy beside it and writes the rollback record naming both, all
+#     synced to disk; checks again what it refuses, then swaps the repaired copy
+#     in by an atomic exchange in the copy's own folder; when what it swapped
+#     out is not the copy it read (a sync client wrote in between), it swaps
+#     back, keeps both and refuses
 # Under nix-backup's lock, failing when it cannot take it. Staging, reports and
 # preimages go to a 0700 run folder outside the state root.
 
@@ -62,24 +63,30 @@ MODE=repair
 ROLLBACK=""
 typeset -a ONLY=()
 
-# An option's value must be there and not empty: an empty --rollback must
-# never fall through to a live repair.
-_need() { (( $# > 1 )) && [[ -n "$2" ]] || { print -r -u2 -- "$1 needs a value"; exit 2 } }
+# An option's value must be there, not empty and not an option: an empty
+# --rollback must never fall through to a live repair, and `--work --dry-run`
+# never makes a folder named --dry-run and repairs for real.
+_need() {
+  (( $# > 1 )) && [[ -n "$2" && "$2" != -* ]] && return 0
+  print -r -u2 -- "$1 needs a value (one that starts with - is read as an option; write ./<name> for such a folder)"
+  exit 2
+}
+OTHERS=false
 while (( $# > 0 )); do
   case "$1" in
-    --dry-run) REPAIR_DRY=true ;;
-    --original) _need "$@"; ORIG_ROOT="$2"; shift ;;
-    --archive) _need "$@"; ARCH_ROOT="$2"; shift ;;
-    --work) _need "$@"; WORK_PARENT="$2"; shift ;;
+    --dry-run) REPAIR_DRY=true; OTHERS=true ;;
+    --original) _need "$@"; ORIG_ROOT="$2"; OTHERS=true; shift ;;
+    --archive) _need "$@"; ARCH_ROOT="$2"; OTHERS=true; shift ;;
+    --work) _need "$@"; WORK_PARENT="$2"; OTHERS=true; shift ;;
     --rollback) _need "$@"; MODE=rollback; ROLLBACK="$2"; shift ;;
     --help|-h) usage; exit 0 ;;
-    --) shift; ONLY+=("$@"); break ;;
+    --) shift; ONLY+=("$@"); (( $# )) && OTHERS=true; break ;;
     -*) print -r -u2 -- "Unknown option: $1"; exit 2 ;;
-    *) ONLY+=("$1") ;;
+    *) ONLY+=("$1"); OTHERS=true ;;
   esac
   shift
 done
-if [[ "${MODE}" == rollback ]] && { ${REPAIR_DRY} || (( ${#ONLY} )) }; then
+if [[ "${MODE}" == rollback ]] && ${OTHERS}; then
   print -r -u2 -- "--rollback takes its run folder and nothing else"
   exit 2
 fi
@@ -114,7 +121,7 @@ PH="[REDACTED:${GATE_KEPT_MODEL_RULE}]"
 # A model field holding the placeholder, JSON whitespace allowed around the
 # colon: one regex for jq (Oniguruma) and awk alike.
 FIELD_RE="\"model\"[[:space:]]*:[[:space:]]*\"\\[REDACTED:${GATE_KEPT_MODEL_RULE}\\]\""
-MANIFEST_HEAD="transcript-model-repair manifest 1"
+MANIFEST_HEAD="transcript-model-repair manifest 2"
 HEX64='^[0-9a-f]{64}$'
 
 digest() {
@@ -160,45 +167,6 @@ snapshot() {
   REPLY="${copy}"
 }
 
-# <src> in place of <dest>, which must still be the regular file with digest
-# <expect>: one atomic exchange in <dest>'s folder (renameat2 RENAME_EXCHANGE,
-# GNU mv --exchange), then what came out must be <expect>. When it is not — a
-# sync client wrote between the check and the exchange — it is swapped back
-# and both are kept: its version in place, ours as <keep>. 2: left alone,
-# 1: failed (REPLY names what is where).
-place_exchange() {
-  local src="$1" dest="$2" expect="$3" keep="$4" tmp got
-  REPLY=""
-  link_free "${dest}" || return 2
-  tmp="$(mktemp "${dest:h}/.${dest:t}.flakelab-tmp.XXXXXX")" || return 1
-  if ! cp "${src}" "${tmp}" || ! cmp -s "${src}" "${tmp}"; then
-    rm -f "${tmp}"
-    return 1
-  fi
-  if [[ -L "${dest}" || ! -f "${dest}" || "$(digest "${dest}")" != "${expect}" ]]; then
-    rm -f "${tmp}"
-    return 2
-  fi
-  if ! mv --exchange -T -- "${tmp}" "${dest}"; then
-    rm -f "${tmp}"
-    return 1
-  fi
-  got="$(digest "${tmp}")" || got=""
-  if [[ "${got}" == "${expect}" ]]; then
-    rm -f "${tmp}"
-    return 0
-  fi
-  if ! mv --exchange -T -- "${tmp}" "${dest}"; then
-    REPLY="${dest} holds the new copy and ${tmp} what was swapped out"
-    return 1
-  fi
-  if ! mkdir -p "${keep:h}" || ! mv -T -- "${tmp}" "${keep}"; then
-    REPLY="the copy that was not placed is ${tmp}"
-    return 1
-  fi
-  return 2
-}
-
 # Occurrences of the placeholder in <file>.
 placeholders() { { LC_ALL=C grep -o -F -- "${PH}" "$1" || true } | wc -l }
 
@@ -226,9 +194,10 @@ duplicate_keys() {
 }
 
 # The manifest of a run: its head line, then per file `replace <dest> <before>
-# <after> <preimage>` written and synced BEFORE the exchange, and `kept <dest>`
-# once that exchange left the copy as it was. Anything else, or a last line
-# without its newline, is not a manifest to act on.
+# <after> <preimage> <swap>` written and synced BEFORE the exchange, <swap>
+# the repaired copy prepared beside <dest> (.<name>.flakelab-tmp.*), and
+# `kept <dest>` once the copy was left as it was. Anything else, or a last
+# line without its newline, is not a manifest to act on.
 manifest_ok() {
   local m="$1" line
   local -a f
@@ -243,8 +212,9 @@ manifest_ok() {
     f=("${(@ps:\t:)line}")
     case "${f[1]:-}" in
       replace)
-        (( ${#f} == 5 )) && [[ "${f[2]}" == /* && "${f[5]}" == /* ]] \
-          && [[ "${f[3]}" =~ ${HEX64} && "${f[4]}" =~ ${HEX64} ]] || return 1
+        (( ${#f} == 6 )) && [[ "${f[2]}" == /* && "${f[5]}" == /* ]] \
+          && [[ "${f[3]}" =~ ${HEX64} && "${f[4]}" =~ ${HEX64} ]] \
+          && [[ "${f[6]:h}" == "${f[2]:h}" && "${f[6]:t}" == ".${f[2]:t}.flakelab-tmp."* ]] || return 1
         ;;
       kept) (( ${#f} == 2 )) && [[ "${f[2]}" == /* ]] || return 1 ;;
       *) return 1 ;;
@@ -271,25 +241,62 @@ if [[ "${MODE}" == rollback ]]; then
     [[ "${kind}" == kept ]] && skip[${dest}]=1
   done < <(tail -n +2 "${manifest}")
   typeset -i back=0 kept=0 already=0
-  while IFS=$'\t' read -r kind dest before after pre; do
-    [[ "${kind}" == replace && -z "${skip[${dest}]:-}" ]] || continue
+  while IFS=$'\t' read -r kind dest before after pre swap; do
+    [[ "${kind}" == replace ]] || continue
     if ! link_free "${dest}"; then
       record_failure "A link is on the path of ${dest} now; left as it is"
       continue
     fi
-    if [[ -f "${dest}" && ! -L "${dest}" && "$(digest "${dest}")" == "${before}" ]]; then
+    sd="" dd=""
+    [[ -f "${swap}" && ! -L "${swap}" ]] && { sd="$(digest "${swap}")" || sd="?" }
+    [[ -f "${dest}" && ! -L "${dest}" ]] && { dd="$(digest "${dest}")" || dd="?" }
+    # The swap file holds neither copy: a write that came in before the
+    # exchange, which took it out, and the run stopped before swapping it
+    # back. Over the repaired copy it goes back in; anything else keeps both.
+    if [[ -n "${sd}" && "${sd}" != "${before}" && "${sd}" != "${after}" ]]; then
+      if [[ "${dd}" != "${after}" ]]; then
+        record_failure "${swap} holds a write the repair took out of ${dest}, which is not the repaired copy now; both left as they are"
+        continue
+      fi
+      rc=0
+      exchange_swap "${swap}" "${dest}" "${after}" "${sd}" || rc=$?
+      case "${rc}" in
+        0) rm -f -- "${swap}"; back=$(( back + 1 )); log_ok "Put back the copy a writer had left in ${dest}" ;;
+        2) kept=$(( kept + 1 )); record_failure "${dest} changed since the repair; it and ${swap} are left as they are" ;;
+        *) record_failure "Could not put back ${dest}${REPLY:+: ${REPLY}}" ;;
+      esac
+      continue
+    fi
+    if [[ "${dd}" == "${before}" ]]; then
       already=$(( already + 1 ))
+      [[ -n "${sd}" ]] && rm -f -- "${swap}"
+      continue
+    fi
+    if [[ "${dd}" != "${after}" ]]; then
+      [[ -n "${skip[${dest}]:-}" ]] && continue
+      kept=$(( kept + 1 ))
+      record_failure "${dest} changed since the repair; left as it is"
       continue
     fi
     if [[ ! -f "${pre}" || -L "${pre}" || "$(digest "${pre}")" != "${before}" ]]; then
       record_failure "The preimage of ${dest} is missing or changed; ${dest} left as it is"
       continue
     fi
+    if ! exchange_prepare "${pre}" "${dest}"; then
+      record_failure "Could not put the preimage beside ${dest}; it is left as it is"
+      continue
+    fi
+    tmp="${REPLY}"
     rc=0
-    place_exchange "${pre}" "${dest}" "${after}" "${ROLLBACK}/rejected/${dest:t}.$$" || rc=$?
+    exchange_swap "${tmp}" "${dest}" "${after}" "${before}" || rc=$?
     case "${rc}" in
-      0) back=$(( back + 1 )); log_ok "Put back ${dest}" ;;
-      2) kept=$(( kept + 1 )); record_failure "${dest} changed since the repair; left as it is" ;;
+      0)
+        rm -f -- "${tmp}"
+        [[ -n "${sd}" ]] && rm -f -- "${swap}"
+        back=$(( back + 1 ))
+        log_ok "Put back ${dest}"
+        ;;
+      2) rm -f -- "${tmp}"; kept=$(( kept + 1 )); record_failure "${dest} changed since the repair; left as it is" ;;
       *) record_failure "Could not put back ${dest}${REPLY:+: ${REPLY}}" ;;
     esac
   done < <(tail -n +2 "${manifest}")
@@ -346,12 +353,16 @@ gate_decisions_load
 
 # Candidates: every archived copy that holds the placeholder at all; which of
 # them hold it as an assistant's model field is decided by parsing, below. A
-# file grep cannot read stops the run: a skipped one would pass for clean.
+# folder the glob cannot list or a file grep cannot read stops the run: a
+# skipped one would pass for clean.
 typeset -a RELS=()
 if (( ${#ONLY} )); then
   RELS=("${(@u)ONLY}")
 else
   typeset -a files=() hits=()
+  for d in "${ARCH_ROOT}" "${ARCH_ROOT}"/**/*(N/); do
+    [[ -r "${d}" && -x "${d}" ]] || die "Could not read the archive folder ${d}; nothing was written"
+  done
   for f in "${ARCH_ROOT}"/**/*.jsonl(N.); do
     rel_path_is_sync_artifact "${f#${ARCH_ROOT}/}" || files+=("${f}")
   done
@@ -381,19 +392,29 @@ for (( n = 1; n <= ${#RELS}; n++ )); do
     refuse "not a transcript path relative to the roots"; continue
   fi
   if rel_path_is_sync_artifact "${rel}"; then refuse "a sync conflict copy or artifact"; continue; fi
-  if path_linked "${ARCH_ROOT}" "${rel}" || path_linked "${ORIG_ROOT}" "${rel}"; then
-    refuse "a link on its path"; continue
-  fi
+  path_linked "${ARCH_ROOT}" "${rel}" && { refuse "a link on its path"; continue }
   [[ -f "${a}" ]] || { refuse "no archived copy"; continue }
-  [[ -f "${o}" ]] || { refuse "no local original, and a model is never inferred"; continue }
   sync_conflict_copies "${a}"
   (( ${#reply} == 0 )) || { refuse "conflict copies beside the archived copy"; continue }
-  sync_conflict_copies "${o}"
-  (( ${#reply} == 0 )) || { refuse "conflict copies beside the original"; continue }
   snapshot "${a}" "${sa}" || { refuse "the archived copy changed while it was read"; continue }
   F_DIGEST[n]="${REPLY}"
-  snapshot "${o}" "${so}" || { refuse "the original changed while it was read"; continue }
   whole_lines "${sa}" || { refuse "the archived copy ends in a partial line"; continue }
+  # A copy whose placeholders are all outside an assistant's .message.model
+  # has nothing to repair, original or not (one from another box, or whose
+  # original is gone): only one that has needs the original.
+  rc=0
+  jq -e -n --arg ph "${PH}" 'any(inputs; type == "object" and .type == "assistant"
+      and (.message | type) == "object" and .message.model == $ph)' "${sa}" > /dev/null 2>&1 || rc=$?
+  case "${rc}" in
+    0) ;;
+    1) F_STATUS[n]=nothing; continue ;;
+    *) refuse "a line jq cannot read as JSON"; continue ;;
+  esac
+  path_linked "${ORIG_ROOT}" "${rel}" && { refuse "a link on its path"; continue }
+  [[ -f "${o}" ]] || { refuse "no local original, and a model is never inferred"; continue }
+  sync_conflict_copies "${o}"
+  (( ${#reply} == 0 )) || { refuse "conflict copies beside the original"; continue }
+  snapshot "${o}" "${so}" || { refuse "the original changed while it was read"; continue }
   whole_lines "${so}" || { refuse "the original ends in a partial line (a session still writing it)"; continue }
   F_LINES[n]="$(wc -l < "${sa}")"
   (( $(wc -l < "${so}") >= F_LINES[n] )) \
@@ -403,14 +424,6 @@ for (( n = 1; n <= ${#RELS}; n++ )); do
   F_PREFIX[n]="$(digest "${si}")" || { refuse "could not stage the original"; continue }
   if ! utf8_clean "${sa}" || ! utf8_clean "${si}"; then refuse "invalid UTF-8"; continue; fi
   if duplicate_keys "${sa}" || duplicate_keys "${si}"; then refuse "duplicate JSON keys, or a line that is not JSON"; continue; fi
-  rc=0
-  jq -e -n --arg ph "${PH}" 'any(inputs; type == "object" and .type == "assistant"
-      and (.message | type) == "object" and .message.model == $ph)' "${sa}" > /dev/null 2>&1 || rc=$?
-  case "${rc}" in
-    0) ;;
-    1) F_STATUS[n]=nothing ;;
-    *) refuse "a line jq cannot read as JSON" ;;
-  esac
 done
 
 # One scan of every staged original, then the current gate per file.
@@ -511,24 +524,58 @@ for (( n = 1; n <= ${#RELS}; n++ )); do
   gate_verify_redacted "${sr}" "${rel:t}" "" || { refuse "the scanner still reports a finding in the repaired copy"; continue }
 done
 
-# Without --dry-run, the replacements: per file the preimage and the rollback
-# record first, both synced to disk, then the exchange, then its outcome.
+# recheck <n>: REPLY names why file n can no longer be replaced, empty when
+# nothing it refused has come up since the scan: a link, conflict copies, an
+# original that lost its last newline, shrank or changed in the lines gated.
+recheck() {
+  local rel="${RELS[$1]}" o
+  o="${ORIG_ROOT}/${rel}"
+  REPLY=""
+  if path_linked "${ORIG_ROOT}" "${rel}" || path_linked "${ARCH_ROOT}" "${rel}"; then
+    REPLY="a link on its path"
+  elif [[ ! -f "${o}" ]]; then
+    REPLY="the original is gone"
+  elif sync_conflict_copies "${ARCH_ROOT}/${rel}"; (( ${#reply} )); then
+    REPLY="conflict copies beside the archived copy"
+  elif sync_conflict_copies "${o}"; (( ${#reply} )); then
+    REPLY="conflict copies beside the original"
+  elif ! whole_lines "${o}"; then
+    REPLY="the original ends in a partial line (a session still writing it)"
+  elif (( $(wc -l < "${o}") < F_LINES[$1] )); then
+    REPLY="the original has fewer complete lines than the archived copy"
+  elif [[ "$(head -n "${F_LINES[$1]}" "${o}" | sha256sum | cut -d' ' -f1)" != "${F_PREFIX[$1]}" ]]; then
+    REPLY="the original changed since it was gated"
+  fi
+}
+
+# keep_rejected <swap> <rel> <after>: the repaired copy, when <swap> holds it,
+# kept in the run folder's rejected/.
+keep_rejected() {
+  [[ -f "$1" && "$(digest "$1")" == "$3" ]] || return 0
+  mkdir -p "${RUN_DIR}/rejected/${2:h}" && mv -T -- "$1" "${RUN_DIR}/rejected/$2" \
+    || record_failure "Could not move the repaired copy ${1} to ${RUN_DIR}/rejected"
+}
+
+# Without --dry-run, the replacements: per file the preimage, the repaired
+# copy beside the archived one and the rollback record naming both, all
+# synced to disk; then what was refused is checked again, then the exchange,
+# then its outcome. A file the exchange took out is never deleted unless it
+# is one of the two copies kept elsewhere.
 typeset -i placed=0
 if ! ${REPAIR_DRY}; then
   for (( n = 1; n <= ${#RELS}; n++ )); do
     [[ "${F_STATUS[n]}" == ok ]] || continue
     rel="${RELS[n]}"
-    dest="${ARCH_ROOT}/${rel}" pre="${RUN_DIR}/preimage/${rel}" o="${ORIG_ROOT}/${rel}"
+    dest="${ARCH_ROOT}/${rel}" pre="${RUN_DIR}/preimage/${rel}"
     sa="${STAGE}/arch/${n}/${rel:t}" sr="${STAGE}/repaired/${n}/${rel:t}"
     if ! after="$(digest "${sr}")"; then
       F_STATUS[n]=failed; record_failure "Could not take the digest of the repaired ${rel}; it was not replaced"
       continue
     fi
-    # The original as it was gated: its first lines unchanged, still no link.
-    if path_linked "${ORIG_ROOT}" "${rel}" || [[ ! -f "${o}" ]] \
-      || [[ "$(head -n "${F_LINES[n]}" "${o}" | sha256sum | cut -d' ' -f1)" != "${F_PREFIX[n]}" ]]; then
-      F_STATUS[n]=refused; F_REASON[n]="the original changed since it was gated"
-      record_failure "${rel}: the original changed since it was gated; it was not replaced"
+    recheck "${n}"
+    if [[ -n "${REPLY}" ]]; then
+      F_STATUS[n]=refused; F_REASON[n]="${REPLY}"
+      record_failure "${rel}: ${REPLY}; it was not replaced"
       continue
     fi
     if ! mkdir -p "${pre:h}" || ! cp "${sa}" "${pre}" || [[ "$(digest "${pre}")" != "${F_DIGEST[n]}" ]] \
@@ -536,32 +583,56 @@ if ! ${REPAIR_DRY}; then
       F_STATUS[n]=failed; record_failure "Could not keep the preimage of ${rel}; it was not replaced"
       continue
     fi
+    if ! exchange_prepare "${sr}" "${dest}"; then
+      F_STATUS[n]=failed; record_failure "Could not put the repaired copy beside ${rel}; it was not replaced"
+      continue
+    fi
+    swap="${REPLY}"
     if { [[ -f "${MANIFEST}" ]] || print -r -- "${MANIFEST_HEAD}" > "${MANIFEST}" } \
-      && print -r -- "replace"$'\t'"${dest}"$'\t'"${F_DIGEST[n]}"$'\t'"${after}"$'\t'"${pre}" >> "${MANIFEST}" \
+      && print -r -- "replace"$'\t'"${dest}"$'\t'"${F_DIGEST[n]}"$'\t'"${after}"$'\t'"${pre}"$'\t'"${swap}" >> "${MANIFEST}" \
       && sync -- "${MANIFEST}" "${RUN_DIR}"; then
       :
     else
+      rm -f -- "${swap}"
       F_STATUS[n]=failed; record_failure "Could not write the rollback record of ${rel}; it was not replaced"
       continue
     fi
     rc=0
-    place_exchange "${sr}" "${dest}" "${F_DIGEST[n]}" "${RUN_DIR}/rejected/${rel}" || rc=$?
-    if (( rc != 0 )); then
+    recheck "${n}"
+    if [[ -n "${REPLY}" ]]; then
+      F_STATUS[n]=refused; F_REASON[n]="${REPLY}"
+      record_failure "${rel}: ${REPLY}; it was not replaced"
+      rc=4
+    else
+      exchange_swap "${swap}" "${dest}" "${F_DIGEST[n]}" "${after}" || rc=$?
+    fi
+    # The copy stays as it was unless ours is in place: say so, or the
+    # rollback would read it as changed since.
+    if (( rc != 0 )) && [[ "$(digest "${dest}" 2> /dev/null)" != "${after}" ]]; then
       print -r -- "kept"$'\t'"${dest}" >> "${MANIFEST}" && sync -- "${MANIFEST}" \
         || record_failure "Could not record that ${rel} was not replaced"
     fi
     case "${rc}" in
       0)
+        rm -f -- "${swap}"
         placed=$(( placed + 1 ))
         F_STATUS[n]=replaced
         log_ok "Restored ${F_PATCHED[n]} .message.model field(s) in ${rel}"
         ;;
-      2)
-        F_STATUS[n]=changed; F_REASON[n]="changed since it was read"
-        record_failure "${rel} changed since it was read; it was not replaced (preimage kept)"
+      2 | 4)
+        keep_rejected "${swap}" "${rel}" "${after}"
+        if (( rc == 2 )); then
+          F_STATUS[n]=changed; F_REASON[n]="changed since it was read"
+          record_failure "${rel} changed since it was read; it was not replaced (preimage kept)"
+        fi
+        ;;
+      3)
+        F_STATUS[n]=failed; F_REASON[n]="${REPLY}"
+        record_failure "${rel} was not replaced: ${REPLY}; both are kept, and the manifest names ${swap}"
         ;;
       *)
         F_STATUS[n]=failed; F_REASON[n]="${REPLY:-the exchange failed}"
+        [[ "$(digest "${dest}" 2> /dev/null)" == "${after}" ]] || keep_rejected "${swap}" "${rel}" "${after}"
         record_failure "Could not replace ${rel}${REPLY:+: ${REPLY}}"
         ;;
     esac

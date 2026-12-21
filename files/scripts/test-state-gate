@@ -81,12 +81,18 @@ fixture() {
 
 typeset -i RC=0
 OUT=""
+# BACKUP_PATH: directories put before PATH for this run; ANSWERS feeds
+# FLAKELAB_GATE_ANSWERS for --review-secrets.
+BACKUP_PATH=""
+ANSWERS=""
 run_backup() {
   OUT="$(FLAKELAB_BACKUP_ROOT="${FIX_ROOT}" FLAKELAB_HOME_DIR="${FIX_HOME}" \
     FLAKELAB_STATE_ROOT="${FIX_STATE}" FLAKELAB_STATE_TRANSCRIPTS=1 \
     FLAKELAB_STATE_TRANSCRIPT_SECRETS="${TX_SECRETS:-}" \
     FLAKELAB_STATE_GATE_CONFIG="${GATE_CONFIG}" FLAKELAB_BOX_NAME=test-box \
+    FLAKELAB_GATE_ANSWERS="${ANSWERS}" \
     WSL_DISTRO_NAME=TestDistro XDG_STATE_HOME="${BASE}/xdg-state" \
+    PATH="${BACKUP_PATH:+${BACKUP_PATH}:}${PATH}" \
     "${BACKUP}" "$@" < /dev/null 2>&1)"
   RC=$?
 }
@@ -439,6 +445,7 @@ contains "and says the copy changed"               "${OUT}" "changed since it wa
 check    "the copy keeps the late line"            "$(tail -n 1 "${PUSHED}")" '{"type":"user","uuid":"late"}'
 check    "and nothing else of it changed"          "$(head -n 6 "${PUSHED}" | cmp -s - "${ARCHIVED}" && print same)" "same"
 same     "the preimage is kept"                    "${ARCHIVED}" "$(print -rl -- "${WORK}"/run-*/preimage/some-slug/abc.jsonl(N) | tail -1)"
+same     "and the repaired copy"                   "${GOOD}" "$(print -rl -- "${WORK}"/run-*/rejected/some-slug/abc.jsonl(N) | tail -1)"
 check    "no temp is left beside the copy"         "$(find "${SLUG_STATE}" -name '*.flakelab-tmp.*' | grep -c .)" "0"
 
 print -r -- "repair: what it refuses"
@@ -515,7 +522,8 @@ same     "the copy is still untouched"             "${ARCHIVED}" "${PUSHED}"
 wrapper() {
   mkdir -p "$1"
   {
-    print -r -- "#!${commands[zsh]}"
+    # -f: no startup files, which may call the very command wrapped.
+    print -r -- "#!${commands[zsh]} -f"
     cat
     print -r -- "PATH=\"\${PATH#*${1:t}:}\" exec $2 \"\$@\""
   } > "$1/$2"
@@ -626,7 +634,7 @@ check    "its manifest names the copy"             "$(manifest_dest "$(last_run)
 run_repair --rollback "$(last_run)"
 check    "and its rollback exits clean"            "${RC}" "0"
 same     "and puts the preimage back"              "${ARCHIVED}" "${PUSHED}"
-find "${SLUG_STATE}" -name '*.flakelab-tmp.*' -delete
+check    "and removes what the stopped run left beside the copy" "$(find "${SLUG_STATE}" -name '*.flakelab-tmp.*' | grep -c .)" "0"
 
 print -r -- "repair: a digest it cannot take replaces nothing"
 repair_fixture repair-digest
@@ -737,6 +745,391 @@ run_repair some-slug/abc.jsonl some-slug/abc.jsonl
 check    "the same path twice repairs once"        "${RC}" "0"
 contains "as one candidate"                        "${OUT}" "1 replaced. 1 candidate(s): 1 repairable"
 check    "and the report has its outcome"          "$(cut -f1 "$(last_run)/report.tsv")" "replaced"
+
+
+# ===========================================================================
+# Review round 2
+# ===========================================================================
+
+# postwrapper <dir> <name> < <body>: an executable <name> in <dir> that runs
+# the real <name> with its arguments first, then <body> with its status in rc.
+postwrapper() {
+  mkdir -p "$1"
+  {
+    print -r -- "#!${commands[zsh]} -f"
+    print -r -- "PATH=\"\${PATH#*${1:t}:}\" command $2 \"\$@\""
+    print -r -- 'rc=$?'
+    cat
+    print -r -- 'exit ${rc}'
+  } > "$1/$2"
+  chmod +x "$1/$2"
+}
+# known_rescan <dir> <secret>: what the scanner's own decoder still finds of
+# <secret> in <dir>, literal or encoded: its finding count.
+known_rescan() {
+  local cfg="${BASE}/known.toml"
+  {
+    print -r -- '[[rules]]'
+    print -r -- 'id = "known"'
+    print -r -- "regex = $(print -rn -- "$2" | jq -Rs 'gsub("(?<c>[!-/:-@\\[-`{-~])"; "\\" + .c)')"
+  } > "${cfg}"
+  gitleaks dir --no-banner --log-level error --config "${cfg}" --report-format json \
+    --report-path "${BASE}/known.json" --exit-code 0 "$1" > /dev/null 2>&1 \
+    || { print -r -- "scanner failed"; return 0 }
+  jq 'length' "${BASE}/known.json"
+}
+hex_of() { print -rn -- "$1" | od -An -tx1 -v | tr -d ' \n' }
+# A report the gate must refuse, made from the real one: REPORT_MANGLE names how.
+postwrapper "${BASE}/mangle-bin" gitleaks <<'WRAP'
+report=""
+for (( i = 1; i < $#; i++ )); do [[ "${@[i]}" == --report-path ]] && report="${@[i+1]}"; done
+if [[ -n "${report}" && -f "${report}" ]]; then
+  case "${REPORT_MANGLE:-}" in
+    nul) jq -c 'map(.File = (.File + "\u0000" + .File))' "${report}" > "${report}.m" ;;
+    arrays) { jq -c 'map(.Secret = "" | .Match = "")' "${report}"; print -r -- '[]' } > "${report}.m" ;;
+    no-tags) jq -c 'map(del(.Tags))' "${report}" > "${report}.m" ;;
+    null-tags) jq -c 'map(.Tags = null)' "${report}" > "${report}.m" ;;
+    *) cp "${report}" "${report}.m" ;;
+  esac
+  mv "${report}.m" "${report}"
+fi
+WRAP
+# The scanner reporting generic-api-key one line early, as it may for a match
+# that ends at a line break.
+postwrapper "${BASE}/shift-bin" gitleaks <<'WRAP'
+report=""
+for (( i = 1; i < $#; i++ )); do [[ "${@[i]}" == --report-path ]] && report="${@[i+1]}"; done
+if [[ -n "${report}" && -f "${report}" ]]; then
+  jq -c 'map(if .RuleID == "generic-api-key" and .StartLine > 1
+    then .StartLine -= 1 | .EndLine -= 1 else . end)' "${report}" > "${report}.m" && mv "${report}.m" "${report}"
+fi
+WRAP
+
+print -r -- "review 2: encoded copies of a known secret in any case or escaping are redacted"
+fixture enc-forms
+hexm="$(hex_of "${OTHER}" | awk '{ o = ""; for (i = 1; i <= length($0); i++) { c = substr($0, i, 1); o = o (i % 4 < 2 ? toupper(c) : c) } print o }')"
+[[ "${hexm}" == *[A-F]* && "${hexm}" == *[a-f]* ]] || bad "the mixed-case fixture has both cases"
+pct="%$(hex_of "${OTHER[1]}")${OTHER[2,-1]}"
+jesc="{\"v\":\"${OTHER[1,3]}\\u00$(hex_of "${OTHER[4]}")${OTHER[5,-1]}\"}"
+b64j="$(print -rn -- "${jesc}" | base64 -w0)"
+sid="22222222-2222-4222-8222-222222222222"
+{
+  user_rec l "api_key=${OTHER}"
+  user_rec h "hex ${hexm} end"
+  user_rec p "pct ${pct} end"
+  user_rec j "b64 ${b64j} end"
+} > "${LIVE}"
+mkdir -p "${SLUG_HOME}/${sid}/tool-results"
+print -rl -- "api_key=${OTHER}" "hex ${hexm} end" > "${SLUG_HOME}/${sid}/tool-results/out.txt"
+run_backup --state-only --force
+check    "the sync exits clean"                    "${RC}" "0"
+check    "every record is pushed"                  "$(jq -r '.uuid' "${PUSHED}" 2> /dev/null | paste -sd,)" "l,h,p,j"
+excludes "mixed-case hex is gone"                  "$(cat "${PUSHED}" 2> /dev/null)" "${hexm}"
+excludes "partial percent-encoding is gone"        "$(cat "${PUSHED}" 2> /dev/null)" "${OTHER[2,-1]}"
+excludes "base64 of an escaped copy is gone"       "$(cat "${PUSHED}" 2> /dev/null)" "${b64j}"
+check    "the scanner's decoder finds nothing of it" "$(known_rescan "${SLUG_STATE}" "${OTHER}")" "0"
+absent   "a side file holding mixed-case hex stays on this box" "${SLUG_STATE}/${sid}/tool-results/out.txt"
+
+print -r -- "review 2: an encoding that cannot be built holds the file, never publishes the copy"
+fixture enc-fail
+b64="$(print -rn -- "${OTHER}" | base64 -w0)"
+{
+  user_rec l "api_key=${OTHER}"
+  # Glued to a letter: the scanner's own decoder cannot read the run.
+  user_rec e "glued x${b64[1,36]}y end"
+} > "${LIVE}"
+wrapper "${BASE}/b64-fail-bin" base64 <<'WRAP'
+[[ " $* " == *" -d "* ]] || exit 1
+WRAP
+BACKUP_PATH="${BASE}/b64-fail-bin"
+run_backup --state-only --force
+BACKUP_PATH=""
+check    "no copy in the state root holds the encoded run" "$(grep -rl -F -- "${b64[1,36]}" "${FIX_STATE}" | grep -c .)" "0"
+excludes "nor the literal"                         "$(cat "${PUSHED}" 2> /dev/null)" "${OTHER}"
+
+print -r -- "review 2: a review preview never shows an escaped secret"
+fixture preview-escaped
+TX_SECRETS=review
+line="$(user_rec u "api_key=${OTHER}")"
+print -r -- "${line//api_key=${OTHER}/api_key=\\u00$(hex_of "${OTHER[1]}")${OTHER[2,-1]}}" > "${LIVE}"
+run_backup --state-only --force
+TX_SECRETS=""
+check    "the sync exits clean"                    "${RC}" "0"
+check    "the finding is held for review"          "$(held_count)" "1"
+excludes "the pushed copy does not hold it"        "$(cat "${PUSHED}" 2> /dev/null)" "${OTHER[2,-1]}"
+excludes "nor does the preview"                    "$(jq -r '.preview' "${FIX_HELD}" 2> /dev/null)" "${OTHER[2,-1]}"
+excludes "nor any held entry"                      "$(cat "${FIX_HELD}" 2> /dev/null)" "${OTHER[2,-1]}"
+
+print -r -- "review 2: a scanner report that is not one list of complete findings publishes nothing"
+for mangle in nul arrays no-tags null-tags; do
+  fixture "report-${mangle}"
+  user_rec l "api_key=${OTHER}" > "${LIVE}"
+  export REPORT_MANGLE="${mangle}"
+  BACKUP_PATH="${BASE}/mangle-bin"
+  run_backup --state-only --force
+  BACKUP_PATH=""
+  unset REPORT_MANGLE
+  check    "the sync reports failure (${mangle})"  "${RC}" "1"
+  absent   "and the transcript is not pushed"      "${PUSHED}"
+  check    "no copy in the state root holds the secret" "$(grep -rl -F -- "${OTHER}" "${FIX_STATE}" | grep -c .)" "0"
+done
+
+print -r -- "review 2: no secret or encoding of one is passed on a command line"
+fixture argv
+TX_SECRETS=review
+b64="$(print -rn -- "${OTHER}" | base64 -w0)"
+{
+  user_rec l "api_key=${OTHER}"
+  user_rec e "blob ${b64} end"
+  line="$(user_rec u "token=${OTHER}")"
+  print -r -- "${line//token=${OTHER}/token=\\u00$(hex_of "${OTHER[1]}")${OTHER[2,-1]}}"
+  user_rec m "set token=${M} please"
+  asst_rec a1 "hi"
+} > "${LIVE}"
+print -r -- ": 1000:0;export API_KEY=${OTHER}" > "${FIX_HOME}/.zsh_history"
+export SPY_LOG="${BASE}/argv.log"
+: > "${SPY_LOG}"
+for cmd in jq grep awk sed cut base64 od tr sha256sum cmp cp mv mktemp head tail wc sort paste gitleaks stat date rm chmod mkdir cat sync; do
+  command -v "${cmd}" > /dev/null 2>&1 || continue
+  wrapper "${BASE}/spy-bin" "${cmd}" <<'WRAP'
+print -r -- "${0:t} $*" >> "${SPY_LOG}"
+WRAP
+done
+BACKUP_PATH="${BASE}/spy-bin"
+run_backup --state-only --force
+check    "the sync exits clean"                    "${RC}" "0"
+ANSWERS="dd"
+run_backup --review-secrets
+ANSWERS=""
+BACKUP_PATH=""
+TX_SECRETS=""
+check    "the review exits clean"                  "${RC}" "0"
+check    "the spy saw the gate's commands"         "$(( $(grep -c '^jq ' "${SPY_LOG}") > 0 ))" "1"
+excludes "no command line held the secret"         "$(< "${SPY_LOG}")" "${OTHER[2,-1]}"
+excludes "nor its base64"                          "$(< "${SPY_LOG}")" "${b64[1,36]}"
+excludes "nor its hex"                             "$(< "${SPY_LOG}")" "$(hex_of "${OTHER}")"
+unset SPY_LOG
+
+print -r -- "review 2: a redaction that merges two keys of a plain record holds the file"
+fixture key-collision-plain
+{
+  user_rec u1 "set token=${M} please"
+  jq -c -n --arg m "${M}" --arg p "${PH}" '{type:"user",uuid:"u9",usage:{($m):1,($p):2}}'
+} > "${LIVE}"
+run_backup --state-only --force
+check    "the sync reports the file it held whole"  "${RC}" "1"
+absent   "the transcript is not pushed with a value lost" "${PUSHED}"
+contains "it is held back whole"                   "${OUT}" "held back whole"
+
+print -r -- "review 2: a partial last record stays partial in the redacted copy"
+fixture partial-tail
+user_rec u1 "api_key=${OTHER}" > "${LIVE}"
+print -rn -- '{"type":"user","uuid":"u2","message":{"role":"user","content":"hel' >> "${LIVE}"
+run_backup --state-only --force
+check    "the sync exits clean"                    "${RC}" "0"
+check    "the copy counts the complete record only" "$(wc -l < "${PUSHED}")" "1"
+print -r -- 'lo"}}' >> "${LIVE}"
+run_backup --state-only --force
+check    "a sync after the record is complete exits clean" "${RC}" "0"
+check    "and pushes it whole"                     "$(field u2 .message.content "${PUSHED}" 2> /dev/null)" "hello"
+check    "beside the redacted one"                 "$(field u1 .message.content "${PUSHED}" 2> /dev/null)" "api_key=${PH}"
+
+print -r -- "review 2: a model ID finding reported on the verified field's line is still held and scrubbed"
+fixture line-off
+TX_SECRETS=review
+{
+  asst_rec a1 "hi"
+  user_rec u1 "set token=${M} please"
+} > "${LIVE}"
+BACKUP_PATH="${BASE}/shift-bin"
+run_backup --state-only --force
+BACKUP_PATH=""
+check    "the sync exits clean"                    "${RC}" "0"
+check    "the assignment is redacted"              "$(field u1 .message.content "${PUSHED}")" "set token=${PH} please"
+check    "the verified field is kept"              "$(models "${PUSHED}")" "${M}"
+check    "and the finding is held for review"      "$(held_count)" "1"
+fixture line-off-review
+TX_SECRETS=review
+{
+  asst_rec a1 "hi"
+  user_rec u1 "set token=${M} please"
+} > "${LIVE}"
+run_backup --state-only --force
+check    "a sync without the offset holds it"      "$(held_count)" "1"
+BACKUP_PATH="${BASE}/shift-bin"
+ANSWERS="d"
+run_backup --review-secrets
+ANSWERS=""
+BACKUP_PATH=""
+TX_SECRETS=""
+check    "the review exits clean"                  "${RC}" "0"
+excludes "the delete takes the assignment out of the local file" "$(< "${LIVE}")" "token=${M}"
+check    "and keeps the verified field"            "$(models "${LIVE}")" "${M}"
+
+print -r -- "review 2: a review delete never loses what a session appends while it runs"
+fixture scrub-race
+TX_SECRETS=review
+user_rec u1 "api_key=${OTHER}" > "${LIVE}"
+run_backup --state-only --force
+check    "the finding is held"                     "$(held_count)" "1"
+wrapper "${BASE}/append-bin" mv <<'WRAP'
+if [[ "${@[-1]}" == "${APPEND_LIVE:-}" && ! -e "${APPEND_MARK}" ]]; then
+  : > "${APPEND_MARK}"
+  print -r -- '{"type":"user","uuid":"late","message":{"role":"user","content":"late"}}' >> "${APPEND_LIVE}"
+fi
+WRAP
+export APPEND_LIVE="${LIVE}" APPEND_MARK="${BASE}/scrub-race/appended"
+BACKUP_PATH="${BASE}/append-bin"
+ANSWERS="d"
+run_backup --review-secrets
+BACKUP_PATH=""
+unset APPEND_LIVE APPEND_MARK
+check    "the late record is in the local file"    "$(jq -r '.uuid' "${LIVE}" 2> /dev/null | paste -sd,)" "u1,late"
+# The delete is ruled; the next review asks to apply it.
+ANSWERS="y"
+run_backup --review-secrets
+ANSWERS=""
+TX_SECRETS=""
+check    "a later review exits clean"              "${RC}" "0"
+check    "and scrubs the finding"                  "$(field u1 .message.content "${LIVE}")" "api_key=[REDACTED:generic-api-key]"
+check    "keeping the late record"                 "$(jq -r '.uuid' "${LIVE}" | paste -sd,)" "u1,late"
+
+print -r -- "review 2: the forms of a short secret are searched too"
+check    "an 8-character value has its base64 form" \
+  "$(HOME_DIR="${BASE}" zsh -c 'record_failure() { :; }; log_warn() { :; }; source "$1"; gate_encoded_forms "$2"' _ \
+    "${SCRIPT_DIR}/lib/state-gate.zsh" "${OTHER[1,8]}" | grep -c -x -F -- "$(print -rn -- "${OTHER[1,8]}" | base64 -w0 | cut -c1-8)")" "1"
+
+# ---------------------------------------------------------------------------
+# transcript-model-repair, review round 2
+# ---------------------------------------------------------------------------
+
+print -r -- "repair: an option is never another option's value"
+repair_fixture repair-opt-value
+runs_before="$(run_dirs | grep -c .)"
+run_repair --original "${SLUG_HOME:h}" --work --dry-run
+check    "an option given as a value is a usage error" "${RC}" "2"
+absent   "no folder is named after the option"     "${PWD}/--dry-run"
+same     "the copy is untouched"                   "${ARCHIVED}" "${PUSHED}"
+check    "no run folder is made"                   "$(run_dirs | grep -c .)" "${runs_before}"
+
+print -r -- "repair: --rollback takes nothing else"
+repair_fixture repair-rollback-alone
+run_repair
+check    "the repair exits clean"                  "${RC}" "0"
+run_repair --rollback "$(last_run)" --archive "${BASE}"
+check    "--rollback with --archive is a usage error" "${RC}" "2"
+same     "and the repaired copy stays"             "${GOOD}" "${PUSHED}"
+
+print -r -- "repair: a write the exchange swapped out survives an interrupted run and its rollback"
+repair_fixture repair-interrupt-late
+wrapper "${BASE}/late-kill-bin" mv <<'WRAP'
+if [[ " $* " == *" --exchange "* && "${@[-1]}" == "${KILL_DEST:-}" ]]; then
+  print -r -- '{"type":"user","uuid":"late"}' >> "${KILL_DEST}"
+  PATH="${PATH#*late-kill-bin:}" command mv "$@"
+  rc=$?
+  kill -TERM "${PPID}"
+  exit "${rc}"
+fi
+WRAP
+REPAIR_PATH="${BASE}/late-kill-bin"
+export KILL_DEST="${PUSHED}"
+run_repair
+unset KILL_DEST
+REPAIR_PATH=""
+check    "the repair is stopped"                   "$(( RC != 0 ))" "1"
+swap="$(awk -F '\t' '$1 == "replace" { print $6 }' "$(last_run)/manifest.tsv" 2> /dev/null)"
+check    "its manifest names the file the exchange swapped out" "$(tail -n 1 "${swap}" 2> /dev/null)" '{"type":"user","uuid":"late"}'
+run_repair --rollback "$(last_run)"
+check    "its rollback exits clean"                "${RC}" "0"
+check    "and puts back the writer's copy, the late line included" "$(tail -n 1 "${PUSHED}")" '{"type":"user","uuid":"late"}'
+check    "and nothing else of it changed"          "$(head -n 6 "${PUSHED}" | cmp -s - "${ARCHIVED}" && print same)" "same"
+
+print -r -- "repair: a second write before the swap back is kept, never put in rejected/"
+repair_fixture repair-double-write
+wrapper "${BASE}/double-bin" mv <<'WRAP'
+if [[ " $* " == *" --exchange "* && "${@[-1]}" == "${RACE_DEST:-}" ]]; then
+  n=$(( $(cat "${RACE_COUNT}" 2> /dev/null || print 0) + 1 ))
+  print -r -- "${n}" > "${RACE_COUNT}"
+  print -r -- "{\"type\":\"user\",\"uuid\":\"late${n}\"}" >> "${RACE_DEST}"
+fi
+WRAP
+REPAIR_PATH="${BASE}/double-bin"
+export RACE_DEST="${PUSHED}" RACE_COUNT="${BASE}/repair-double-write/count"
+run_repair
+unset RACE_DEST RACE_COUNT
+REPAIR_PATH=""
+check    "the repair reports failure"              "${RC}" "1"
+check    "the copy holds the first writer's version" "$(tail -n 1 "${PUSHED}")" '{"type":"user","uuid":"late1"}'
+swap="$(awk -F '\t' '$1 == "replace" { print $6 }' "$(last_run)/manifest.tsv" 2> /dev/null)"
+check    "the later write is kept where the manifest says" "$(tail -n 1 "${swap}" 2> /dev/null)" '{"type":"user","uuid":"late2"}'
+check    "and is not in rejected/"                 "$(grep -rl late2 "$(last_run)/rejected" 2> /dev/null | grep -c .)" "0"
+
+print -r -- "repair: a failed swap back leaves the rollback able to undo the replacement"
+repair_fixture repair-swapback-fails
+wrapper "${BASE}/swapfail-bin" mv <<'WRAP'
+if [[ " $* " == *" --exchange "* && "${@[-1]}" == "${RACE_DEST:-}" ]]; then
+  if [[ -e "${RACE_MARK}" ]]; then exit 1; fi
+  : > "${RACE_MARK}"
+  print -r -- '{"type":"user","uuid":"late"}' >> "${RACE_DEST}"
+fi
+WRAP
+REPAIR_PATH="${BASE}/swapfail-bin"
+export RACE_DEST="${PUSHED}" RACE_MARK="${BASE}/repair-swapback-fails/mark"
+run_repair
+unset RACE_DEST RACE_MARK
+REPAIR_PATH=""
+check    "the repair reports failure"              "${RC}" "1"
+same     "the repaired copy is in place"           "${GOOD}" "${PUSHED}"
+run_repair --rollback "$(last_run)"
+check    "the rollback exits clean"                "${RC}" "0"
+check    "and puts back the writer's copy"         "$(tail -n 1 "${PUSHED}")" '{"type":"user","uuid":"late"}'
+
+print -r -- "repair: what it refuses is checked again right before the exchange"
+for late in tail conflict; do
+  repair_fixture "repair-recheck-${late}"
+  wrapper "${BASE}/recheck-bin" sync <<'WRAP'
+if [[ ! -e "${LATE_MARK}" ]]; then
+  : > "${LATE_MARK}"
+  case "${LATE_KIND}" in
+    tail) print -rn -- '{"type":"user","uuid":"half' >> "${LATE_LIVE}" ;;
+    conflict) cp "${LATE_LIVE}" "${LATE_LIVE:r}_other-box_Jan-09-003137-2026_Conflict.jsonl" ;;
+  esac
+fi
+WRAP
+  REPAIR_PATH="${BASE}/recheck-bin"
+  export LATE_KIND="${late}" LATE_LIVE="${LIVE}" LATE_MARK="${BASE}/repair-recheck-${late}/mark"
+  run_repair
+  unset LATE_KIND LATE_LIVE LATE_MARK
+  REPAIR_PATH=""
+  check    "an original that gains a ${late} is refused" "${RC}" "1"
+  same     "and the copy is untouched"             "${ARCHIVED}" "${PUSHED}"
+done
+
+print -r -- "repair: a copy with nothing to repair needs no original"
+repair_fixture repair-no-original
+# Copies from another box: one with the placeholder only outside
+# .message.model, one with it there; neither has an original here.
+jq -c -n --arg p "${PH}" '{type:"user",uuid:"o1",requestedModel:$p}' > "${SLUG_STATE}/other.jsonl"
+jq -c -n --arg p "${PH}" '{type:"assistant",uuid:"o2",requestId:"r2",message:{id:"m2",role:"assistant",model:$p,content:[]}}' \
+  > "${SLUG_STATE}/needs.jsonl"
+run_repair --dry-run
+check    "the dry run reports the one it cannot repair" "${RC}" "1"
+contains "for lack of its original"                "${OUT}" "Refused some-slug/needs.jsonl: no local original"
+excludes "and not the one with nothing to repair"  "${OUT}" "Refused some-slug/other.jsonl"
+contains "which it counts as such"                 "${OUT}" "3 candidate(s): 1 repairable with 4 field(s), 1 refused, 1 with nothing to repair"
+rm "${SLUG_STATE}/needs.jsonl"
+run_repair --dry-run
+check    "without it the dry run exits clean"      "${RC}" "0"
+
+print -r -- "repair: an archive folder it cannot read stops the discovery"
+repair_fixture repair-locked-dir
+mkdir -p "${FIX_STATE}/claude/projects/locked"
+cp "${ARCHIVED}" "${FIX_STATE}/claude/projects/locked/abc.jsonl"
+chmod 000 "${FIX_STATE}/claude/projects/locked"
+run_repair --dry-run
+chmod 700 "${FIX_STATE}/claude/projects/locked"
+check    "the run fails"                           "${RC}" "1"
+contains "and says so"                             "${OUT}" "Could not read the archive"
 
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"

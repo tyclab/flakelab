@@ -165,11 +165,11 @@ if [[ -n "${span}" && -n "${target}" ]]; then
       [[ "${FAKE_GITLEAKS_RELPATH:-}" == 1 ]] && reported="${f:t}"
       findings+=("$(jq -c -n --arg f "${reported}" --argjson a "${i}" --argjson b "$(( i + 1 ))" \
         --arg m "${pair}" --arg s "${span}" \
-        '{Description:"fake secret",StartLine:$a,EndLine:$b,File:$f,RuleID:"fake-rule",Match:$m,Secret:$s}')")
+        '{Description:"fake secret",StartLine:$a,EndLine:$b,File:$f,RuleID:"fake-rule",Match:$m,Secret:$s,Tags:[]}')")
     done
   done
 fi
-[[ "${FAKE_GITLEAKS_STRAY:-}" == 1 ]] && findings+=('{"Description":"fake secret","StartLine":1,"EndLine":1,"File":"/nowhere/stray.jsonl","RuleID":"fake-rule","Match":"x","Secret":"stray-secret"}')
+[[ "${FAKE_GITLEAKS_STRAY:-}" == 1 ]] && findings+=('{"Description":"fake secret","StartLine":1,"EndLine":1,"File":"/nowhere/stray.jsonl","RuleID":"fake-rule","Match":"x","Secret":"stray-secret","Tags":[]}')
 mangle=""
 case "${FAKE_GITLEAKS_MANGLE:-}" in
   empty-report) : > "${report}"; exit 0 ;;
@@ -5041,6 +5041,10 @@ agy_home
 AGS="${FIX_STATE}/agy/conversations"
 FAKE_SECRET="hunter2-secret-and-a-good-deal-more"
 agy_summaries "${AGY_ID1}" '["file:///work/token=hunter2-secret-and-a-good-deal-more"]' ''
+run_backup --dry-run --state-only
+check    "a dry run exits clean"                   "${RC}" "0"
+excludes "and does not say it would write what the gate holds" "${OUT}" "Would write ${AGS}/${AGY_ID1}.meta.json"
+contains "it says the gate would hold it"          "${OUT}" "${AGY_ID1}.meta.json holds 1 finding(s); not written"
 run_backup --state-only --force
 check    "the run exits clean"                     "${RC}" "0"
 is_file  "the transcript is pushed"                "${AGS}/${AGY_ID1}.jsonl"
