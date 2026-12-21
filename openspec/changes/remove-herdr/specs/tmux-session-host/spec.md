@@ -46,8 +46,10 @@ exclusively on `tmux` with zero `herdr_*` modules or Herdr store paths in realiz
 
 #### Scenario: Realized closures for default and proxmox-vm contain zero Herdr store paths
 
-- **WHEN** `default` and `proxmox-vm` outputs are built/realized and their requisites inspected
-- **THEN** neither realized closure contains `herdr-core`, `herdr-app`, or `herdr-app-windows`
+- **WHEN** the derivation graphs of `default` and `proxmox-vm`, with the dashboard and agy on, are
+  walked with every store path their derivations name
+- **THEN** neither names `herdr-core`, `herdr-app`, `herdr-app-windows` or another Herdr store
+  path, so neither realized closure can contain one
 
 ## REMOVED Requirements
 

@@ -3,8 +3,8 @@
 The real claude-sessions runs against a private tmux socket (a `tmux` on PATH that adds -S) and
 fake claude, codex and agy programs that behave as far as the controls look: Claude's registry
 row, inbox socket, transcript and input box; Codex's shared server (lib/codex_fake_server.py);
-agy's presence lock, hooks and input box. Nothing reaches the box's own tmux server, Herdr or a
-real agent. The server and the fake programs end with the case.
+agy's presence lock, hooks and input box. Nothing reaches the box's own tmux server or a real
+agent. The server and the fake programs end with the case.
 """
 
 import json
@@ -231,7 +231,7 @@ class SessionsOnTmux(unittest.TestCase):
         cls.env.update(
             HOME=str(cls.home), PATH=f"{cls.bin}:{os.environ['PATH']}", XDG_RUNTIME_DIR=str(cls.run_dir),
             XDG_STATE_HOME=str(base / "state"), XDG_DATA_HOME=str(base / "data"), CODEX_HOME=str(cls.codex_home),
-            FLAKELAB_SESSIONS_BACKEND="tmux", FLAKELAB_SESSIONS_SETTLE="0.3", FAKE_RUN=str(cls.run_dir),
+            FLAKELAB_SESSIONS_SETTLE="0.3", FAKE_RUN=str(cls.run_dir),
             FAKE_LIB=str(LIB), FLAKELAB_TYCSWAP_ROOT=str(base / "tycswap"), TERM="xterm-256color")
 
     @classmethod
@@ -517,12 +517,11 @@ class SessionsOnTmux(unittest.TestCase):
     def test_8_the_tmux_host_imports_no_herdr_module(self):
         code = ("import sys; sys.path.insert(0, sys.argv[1]);"
                 "import session_common, claude_inbox, claude_lane, agy_lane, codex_threads, session_map;"
-                "session_map.herdr_host();"
                 "print(sorted(m for m in sys.modules if m.startswith('herdr')))")
         result = subprocess.run([sys.executable, "-c", code, str(LIB)], env=self.env, capture_output=True, text=True)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "[]"), result.stderr)
         result = self.sessions("--map", "--json")
-        self.assertEqual(json.loads(result.stdout)["herdr"], "off", result.stderr)
+        self.assertEqual(set(json.loads(result.stdout)), {"version", "generated", "nodes", "edges"}, result.stderr)
 
 
 if __name__ == "__main__":

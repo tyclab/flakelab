@@ -224,36 +224,6 @@ in
       description = "Port of `tycswap app --headless`, tycswap's dashboard as the user service flakelab-tycswap-app on 127.0.0.1, for the Windows tray: a distro has no tray, so the Windows binary shows the icon and drives this dashboard over WSL2's localhost forwarding (`tycswap.exe app --remote http://127.0.0.1:<port> --token-file \\\\wsl.localhost\\<distro>\\home\\<user>\\.local\\share\\tycswap\\remote.token`). On the wsl target `flakelab tray` installs that binary from the flake's pin and registers it as an at-logon scheduled task; `flakelab update` runs it after every switch. The app writes that token on every start and the tray reads it again by itself. With tycswapAutoSwitchInterval set the timer ticks and the service sets TYCSWAP_AUTO_MANAGED_BY, so the app hosts no second engine and the tray's and dashboard's auto-switch toggle writes tycswap's `autoswitch.enabled`, which every tick honours; without the timer the toggle also starts and stops the engine inside the app. null (the default) installs no service. Needs installTycswap.";
     };
 
-    sessionsBackend = mkOption {
-      type = types.enum [
-        "tmux"
-        "herdr"
-      ];
-      default = "tmux";
-      description = "Terminal host for flakelab sessions. tmux keeps the existing session windows. herdr requires installHerdrCore and uses native Herdr terminals, exact conversation recovery and the app's built-in agent tree. Switching the option does not move or restart running sessions.";
-    };
-
-    installHerdrCore = mkOption {
-      type = types.bool;
-      default = false;
-      description = "Install herdr-core (`hc`, https://herdr.dev/core/), the terminal runtime the Herdr app attaches to. Pinned to a release in flake.nix as upstream's static binary. Clients start the core through upstream's transient user services. A flakelab drop-in removes the starting agent's identity from the core environment. With sessionsBackend = herdr, a user oneshot also starts it for recovery after login.";
-    };
-
-    installHerdrWindowsApp = mkOption {
-      type = types.bool;
-      default = false;
-      description = "Sync the flake-pinned Windows Herdr frontend in WSL mode on flakelab update. Requires installHerdrCore in the distro. The Windows installation adds no core or PATH entry. Disabling it removes recorded managed files and preserves user edits.";
-    };
-
-    herdrPrograms = mkOption {
-      type = types.attrsOf (types.listOf types.str);
-      default = { };
-      example = {
-        aider = [ "aider" ];
-      };
-      description = "Extra agents for the Windows Herdr start menu. With installHerdrWindowsApp enabled, flakelab writes each command to the program's `run` field in programs.json and syncs it to Windows. With sessionsBackend = herdr, flakelab's entries for `claude`, `codex` and `agy` (when agy.enable is set) take precedence. A program leaving both lists loses its run field. Other fields stay the user's.";
-    };
-
     # The tiering is the whole point, and it is easy to get backwards:
     #   hard_deny  cannot be cleared by anything, including a direct operator
     #              instruction. Reserve it for boundaries that are never legitimate.
@@ -580,13 +550,13 @@ in
     agy.remoteControl = mkOption {
       type = types.bool;
       default = false;
-      description = "Turn on the Antigravity CLI's Remote Control in every agy lane that `flakelab sessions` starts or resumes, so its approval prompts and questions can be answered at antigravity.google.com on another device as well as in the terminal: agy has no hook for a waiting prompt, so nothing else outside the terminal can answer one. A lane starts with `agy --remote-control`. agy drops a first prompt beside the flag (google-antigravity/antigravity-cli#2337), so under sessionsBackend = herdr the brief is sent as the lane's first message; under tmux, with `--here` and for a prompt among the words after `--` the prompt wins, and the lane starts without Remote Control and says so. Off by default: while a lane runs, its conversation is reachable through Google's service for the signed-in Google account, which an adopter must choose. An agy started outside `flakelab sessions`, or one that `--open` resumes in a terminal tab on a box without tmux, is not touched; type `/remote-control` there.";
+      description = "Turn on the Antigravity CLI's Remote Control in every agy lane that `flakelab sessions` starts or resumes, so its approval prompts and questions can be answered at antigravity.google.com on another device as well as in the terminal: agy has no hook for a waiting prompt, so nothing else outside the terminal can answer one. A lane starts with `agy --remote-control`. agy drops a first prompt beside the flag (google-antigravity/antigravity-cli#2337), so the brief is typed as the lane's first message once agy waits for input; with `--here` and for a prompt among the words after `--` the prompt wins, and the lane starts without Remote Control and says so. Off by default: while a lane runs, its conversation is reachable through Google's service for the signed-in Google account, which an adopter must choose. An agy started outside `flakelab sessions`, or one that `--open` resumes in a terminal tab on a box without tmux, is not touched; type `/remote-control` there.";
     };
 
     agy.lanePath = mkOption {
       type = types.listOf (types.strMatching "/[^:]*");
       default = [ ];
-      description = "Folders (absolute paths) appended to PATH in every agy lane that `flakelab sessions` starts or resumes in tmux or Herdr, after the lane's own PATH: the commands that skills of an agy plugin name, as Claude Code adds its plugins' `bin` folders for its sessions. agy has no setting for it. An agy started by hand does not get them, nor one that `--open` resumes in a terminal tab on a box without tmux.";
+      description = "Folders (absolute paths) appended to PATH in every agy lane that `flakelab sessions` starts or resumes in tmux, after the lane's own PATH: the commands that skills of an agy plugin name, as Claude Code adds its plugins' `bin` folders for its sessions. agy has no setting for it. An agy started by hand does not get them, nor one that `--open` resumes in a terminal tab on a box without tmux.";
     };
 
     agy.approvals = mkOption {

@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 LANE_DIR = Path(__file__).resolve().parent.parent
-DATA_PH = "__HERDR_DATA__"
+DATA_PH = "__AGENTS_DATA__"
 APP_PH = "/*__APP_JS__*/"
 _CACHE = contextvars.ContextVar("_agent_explorer_cache", default=None)
 AGY_EDIT_TOOLS = {
@@ -537,7 +537,7 @@ def extract_session(sid, transcript, map_node, home):
     running = map_node.get("running") is True
     helper_ids = {h["id"] for h in (map_node.get("helpers") or [])
                   if isinstance(h, dict) and isinstance(h.get("id"), str)}
-    helpers_known = "helpers" in map_node  # absent (Windows-hosted): the live signal is unknown
+    helpers_known = "helpers" in map_node  # absent: the map does not say which tasks run
 
     def live(task_id):
         """Running session and the task is alive per the map, or the map cannot say."""
@@ -1642,7 +1642,7 @@ def main(argv=None):
     ap.add_argument("--agy-dir", help="Antigravity brain dir (default: ~/.gemini/antigravity-cli/brain)")
     ap.add_argument("--session", action="append", default=[], help="only this session id (prefix ok); repeatable")
     ap.add_argument("--now", help="snapshot time, ISO-8601 or epoch ms (default: map generated)")
-    ap.add_argument("--out", default=str(LANE_DIR / "page" / "herdr-agent-explorer.html"))
+    ap.add_argument("--out", default=str(LANE_DIR / "page" / "agent-explorer.html"))
     ap.add_argument("--template", default=str(LANE_DIR / "config" / "web" / "agents.html"))
     ap.add_argument("--app-js", default=str(LANE_DIR / "config" / "web" / "agents.js"))
     args = ap.parse_args(argv)

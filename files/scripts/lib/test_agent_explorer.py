@@ -26,9 +26,9 @@ T0 = 1796900000000
 MIN = 60000
 GENERATED = 1796929393
 TEMPLATE = ('<!DOCTYPE html><html><head><title>t</title></head><body>'
-            '<script id="herdr-data" type="application/json">__HERDR_DATA__</script>'
+            '<script id="agents-data" type="application/json">__AGENTS_DATA__</script>'
             '<script>/*__APP_JS__*/</script></body></html>\n')
-APP_JS = 'const DATA = JSON.parse(document.getElementById("herdr-data").textContent);\n'
+APP_JS = 'const DATA = JSON.parse(document.getElementById("agents-data").textContent);\n'
 
 SID_W = "11111111-aaaa-4aaa-8aaa-111111111111"
 SID_A = "22222222-bbbb-4bbb-8bbb-222222222222"
@@ -397,7 +397,7 @@ class Fixture:
     def map_data(self, w_running=True, w_helpers="default", w_state=None):
         h = self.h
         data = {
-            "version": 1, "generated": GENERATED, "herdr": "ok",
+            "version": 1, "generated": GENERATED,
             "nodes": [
                 {"id": "pid:1:2", "tool": "codex", "session": None, "name": "codex sk-ant-api03-abcdef",
                  "status": "unknown", "running": True, "host": {"kind": "windows"}, "cwd": h, "started": GENERATED},
@@ -414,14 +414,14 @@ class Fixture:
                  "helpers": [{"id": AA1, "title": "a", "status": "working"}]},
                 {"id": "claude:" + SID_N, "tool": "claude", "session": SID_N, "name": "no-transcript",
                  "status": "ended", "running": False, "host": None},
-                {"id": "herdr:t1", "tool": "agy", "session": "agyconv", "name": "agy --conversation=agyconv",
+                {"id": "agy:agyconv", "tool": "agy", "session": "agyconv", "name": "agy --conversation=agyconv",
                  "status": "working", "running": True, "cwd": h, "started": GENERATED - 60},
             ],
             "edges": [
                 {"from": "claude:" + SID_W, "to": "claude:" + SID_A, "kind": "started"},
-                {"from": "herdr:t1", "to": "claude:" + SID_W, "kind": "message", "count": 3, "steer": 1,
+                {"from": "agy:agyconv", "to": "claude:" + SID_W, "kind": "message", "count": 3, "steer": 1,
                  "last": GENERATED - 30},
-                {"from": "herdr:t1", "to": "claude:gone", "kind": "message", "count": 1, "steer": 0, "last": 1},
+                {"from": "agy:agyconv", "to": "claude:gone", "kind": "message", "count": 1, "steer": 0, "last": 1},
             ],
         }
         w = data["nodes"][1]
@@ -443,7 +443,7 @@ class Fixture:
 
 
 def extract_payload(html):
-    m = re.search(r'<script id="herdr-data" type="application/json">(.*?)</script>', html, re.S)
+    m = re.search(r'<script id="agents-data" type="application/json">(.*?)</script>', html, re.S)
     return m.group(1)
 
 
@@ -523,7 +523,7 @@ class ExplorerTest(unittest.TestCase):
 
     def test_placeholder_and_script_errors(self):
         with self.assertRaises(be.BuildError):
-            be.render_html(self.data, TEMPLATE.replace("__HERDR_DATA__", ""), APP_JS)
+            be.render_html(self.data, TEMPLATE.replace("__AGENTS_DATA__", ""), APP_JS)
         with self.assertRaises(be.BuildError):
             be.render_html(self.data, TEMPLATE.replace("/*__APP_JS__*/", "/*__APP_JS__*//*__APP_JS__*/"), APP_JS)
         with self.assertRaises(be.BuildError):
@@ -535,12 +535,12 @@ class ExplorerTest(unittest.TestCase):
                                str(self.fx.claude), "--template", str(bad), "--app-js", str(self.fx.app_js),
                                "--out", str(Path(self.tmp) / "x.html")], capture_output=True, text=True, env=env)
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("__HERDR_DATA__", proc.stderr)
+        self.assertIn("__AGENTS_DATA__", proc.stderr)
 
     def test_placeholders_replaced_once_each(self):
         # app.js text that names the data placeholder must not be filled with data
-        html = be.render_html(self.data, TEMPLATE, "/* __HERDR_DATA__ */\n")
-        self.assertIn("/* __HERDR_DATA__ */", html)
+        html = be.render_html(self.data, TEMPLATE, "/* __AGENTS_DATA__ */\n")
+        self.assertIn("/* __AGENTS_DATA__ */", html)
         self.assertNotIn("/*__APP_JS__*/", html)
         self.assertEqual(json.loads(extract_payload(html))["v"], 2)
 
@@ -616,7 +616,7 @@ class ExplorerTest(unittest.TestCase):
         return agents, runs
 
     def test_helpers_absent_means_unknown(self):
-        agents, runs = self.w_statuses(None)                # Windows-hosted: no helpers key
+        agents, runs = self.w_statuses(None)                # no helpers key, as every map node now
         self.assertEqual(agents[RES_GONE], "running")        # resumed, no later finish evidence
         self.assertEqual(agents[BG_RUN], "running")
         self.assertEqual(runs["wf_d2"], "running")           # no json, journal without result
@@ -958,7 +958,7 @@ class ExplorerTest(unittest.TestCase):
             map_data = {
                 "generated": GENERATED,
                 "nodes": [{
-                    "id": "herdr:t1", "tool": "agy", "session": main_sid, "name": "agy-demo",
+                    "id": "agy:" + main_sid, "tool": "agy", "session": main_sid, "name": "agy-demo",
                     "status": "working", "running": True, "cwd": str(home / "git" / "worktrees" / "repo-x" / "feat" / "demo"),
                     "started": GENERATED - 60,
                 }],

@@ -111,31 +111,6 @@ nix eval .#nixosConfigurations.default.options.flakelab.stateRoot.description
 Two boxes built from one overlay need their own `boxName`: it names each box's
 backup instance and shared state, so they never overwrite each other.
 
-For native Windows Herdr with a WSL core, put these settings directly in
-`flakelab.lib.mkSystem { ... }` or inside `userData` if your overlay uses it.
-The `flakelab.` option prefix applies only inside a NixOS module.
-
-```nix
-installHerdrCore = true;
-installHerdrWindowsApp = true;
-```
-
-Remove the old `installHerdrApp` key from existing overlays, even if it was
-set to `false`. Run `flakelab update` and open **Herdr Windows (flakelab)**
-from Start. The update removes the old Linux desktop entry and checks for
-a stale WSLg shortcut for this distro.
-
-To run flakelab sessions in Herdr, add `sessionsBackend = "herdr";`.
-The Windows app then starts Claude, Codex and, when `agy.enable` is set, agy
-through `flakelab sessions --here`. Add other menu entries with
-`herdrPrograms.aider = [ "aider" ];` for example. The session commands take
-precedence over entries with the same names.
-
-`flakelab herdr-windows --dry-run` reports drift. Omit `--dry-run` to sync.
-Close the Windows app before replacing or removing its executable. To remove
-the managed copy, turn `installHerdrWindowsApp` off and run `flakelab update`.
-User files, edited copies and layout choices stay.
-
 There is no `pip`: install Python tooling with `uv`. The system `python3` is
 there for scripts and carries PyYAML only.
 

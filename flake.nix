@@ -229,85 +229,6 @@
       };
       tycswapOverlay = _final: _prev: { inherit tycswap tycswapWindows; };
 
-      # herdr-core (`hc`): the terminal runtime the Herdr app attaches to. Upstream
-      # ships one static binary per release and no source tag to build from, so
-      # this is a fixed-output fetch: `sha256` is the hex value that
-      # https://releases.herdr.dev/core/<version>/manifest.json names for
-      # linux-x86_64. hc leaves a copy it cannot write to whoever installed it,
-      # so a bump here is the only update a box gets; checks.herdr-core fails on
-      # a stale hash. Renovate reads version and sha256 from the release
-      # server's latest.json (renovate.json, customDatasources) and moves both
-      # lines in one pull request, so they stay next to each other.
-      herdrCore =
-        let
-          # renovate: datasource=custom.herdr-core depName=herdr-core
-          version = "0.1.23";
-          sha256 = "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d";
-        in
-        pkgs.stdenvNoCC.mkDerivation {
-          pname = "herdr-core";
-          inherit version;
-          src = pkgs.fetchurl {
-            url = "https://releases.herdr.dev/core/${version}/herdr-core-linux-x86_64.tar.gz";
-            inherit sha256;
-          };
-          # The tarball has no top-level directory.
-          sourceRoot = ".";
-          dontConfigure = true;
-          dontBuild = true;
-          # static-pie: nothing to patch, and a strip would only change the pinned bytes.
-          dontFixup = true;
-          installPhase = ''
-            runHook preInstall
-            install -Dm755 herdr-core $out/bin/herdr-core
-            ln -s herdr-core $out/bin/hc
-            install -Dm644 -t $out/share/licenses/herdr-core LICENSE THIRD-PARTY-NOTICES
-            runHook postInstall
-          '';
-          doInstallCheck = true;
-          installCheckPhase = ''
-            [ "$($out/bin/hc --version)" = "hc ${version}" ]
-          '';
-          meta = {
-            description = "Terminal runtime for coding agents: terminals that outlive their client";
-            homepage = "https://herdr.dev/core/";
-            license = nixpkgs.lib.licenses.asl20;
-            sourceProvenance = [ nixpkgs.lib.sourceTypes.binaryNativeCode ];
-            platforms = [ "x86_64-linux" ];
-            mainProgram = "hc";
-          };
-        };
-      # The Windows build of the Herdr app, pinned as herdr-core is: `sha256` is
-      # the hex value https://releases.herdr.dev/app/<version>/manifest.json
-      # names for windows-x86_64, and Renovate moves it with the version.
-      herdrWindows =
-        let
-          # renovate: datasource=custom.herdr-app-windows depName=herdr-app-windows
-          version = "0.1.21";
-          sha256 = "f3aa46d831b820315c5df0a07be39cbe7e88adbc0c5fbd648ab3c357806621f1";
-        in
-        pkgs.stdenvNoCC.mkDerivation {
-          pname = "herdr-app-windows";
-          inherit version;
-          src = pkgs.fetchurl {
-            url = "https://releases.herdr.dev/app/${version}/herdr-app-windows-x86_64.tar.gz";
-            inherit sha256;
-          };
-          dontConfigure = true;
-          dontBuild = true;
-          dontFixup = true;
-          # The adjacent SVG enables upstream self-update; the exe has its own icon.
-          # A bump changes version and sha256; checks.herdr-windows verifies the fetch.
-          installPhase = ''
-            mkdir -p "$out"
-            install -m644 herdr-app.exe LICENSE THIRD-PARTY-NOTICES "$out/"
-          '';
-        };
-      herdrCoreOverlay = _final: _prev: {
-        herdr-core = herdrCore;
-        inherit herdrWindows;
-      };
-
       openspecPkg = openspec.packages.${system}.openspec;
       # Copy only the generated skills tree from the same pinned release and verify every
       # expected workflow skill exists at build time so an upstream rename fails in CI.
@@ -468,7 +389,6 @@
                         bubblewrapOverlay
                         rsyncOverlay
                         tycswapOverlay
-                        herdrCoreOverlay
                         openspecOverlay
                       ];
                     }
@@ -528,8 +448,6 @@
           system
           tycswap
           tycswapWindows
-          herdrCore
-          herdrWindows
           openspecPkg
           openspecSkills
           resolveUserData
@@ -569,9 +487,6 @@
 
         # `nix run .#tycswap -- --version` builds the switcher the distro installs.
         inherit tycswap;
-
-        # `nix run .#herdr-core -- --version`: the hc `installHerdrCore` puts on PATH.
-        herdr-core = herdrCore;
 
         # `nix run .#openspec -- --version`: the CLI `openspec.enable` puts on PATH.
         openspec = openspecPkg;

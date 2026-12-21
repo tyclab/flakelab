@@ -187,7 +187,6 @@ rec {
   # A caller without the login environment gets the placement broker too, so a
   # detached Claude window can ask its placement on the phone (start_session).
   claude-sessions = pkgs.writeShellScriptBin "claude-sessions" ''
-    export FLAKELAB_SESSIONS_BACKEND=${lib.escapeShellArg cfg.sessionsBackend}
     ${lib.optionalString (cfg.installTycswap && cfg.questions.enable) ''
       export TYCSWAP_PLACEMENT_BROKER="''${TYCSWAP_PLACEMENT_BROKER:-${
         (import ./mcp-clients.nix { inherit pkgs cfg; }).servers.flakelab-questions.command
@@ -205,22 +204,16 @@ rec {
         pkgs.gawk
         pkgs.jq
         pkgs.tmux
-        (pkgs.python3.withPackages (ps: [ ps.pyte ]))
+        pkgs.python3
         pkgs.git
       ]
-    }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}${
-      lib.optionalString (cfg.sessionsBackend == "herdr") ":${pkgs.herdr-core}/bin"
-    }:$HOME/.local/share/flakelab/claude/bin:$HOME/.local/bin:$PATH
+    }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}:$HOME/.local/share/flakelab/claude/bin:$HOME/.local/bin:$PATH
     exec ${zsh} ${s}/claude-sessions "$@"
   '';
 
   # After an auto-switch tick: tells Claude sessions parked on a usage-limit banner
   # to go on once the live account of their store has room for the limit they hit.
   claude-wake-parked = pkgs.writeShellScriptBin "claude-wake-parked" ''
-    export FLAKELAB_SESSIONS_BACKEND=${lib.escapeShellArg cfg.sessionsBackend}
-    ${lib.optionalString (cfg.stateRoot != null) ''
-      export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}
-    ''}
     export PATH=${
       bin [
         pkgs.zsh
@@ -229,7 +222,7 @@ rec {
         pkgs.gawk
         pkgs.jq
         pkgs.tmux
-        (pkgs.python3.withPackages (ps: [ ps.pyte ]))
+        pkgs.python3
       ]
     }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}:$PATH
     exec ${zsh} ${s}/claude-wake-parked "$@"
@@ -329,16 +322,6 @@ rec {
       ]
     }:$PATH
     exec ${zsh} ${s}/nix-tycswap-tray "$@"
-  '';
-
-  nix-herdr-windows = pkgs.writeShellScriptBin "nix-herdr-windows" ''
-    export FLAKELAB_HERDR_WINDOWS_PACKAGE=${
-      lib.escapeShellArg (
-        if cfg.target == "wsl" && cfg.installHerdrWindowsApp then "${pkgs.herdrWindows}" else ""
-      )
-    }
-    export FLAKELAB_HERDR_RETIRED_DESKTOP=/usr/share/applications/herdr-app.desktop
-    exec ${pkgs.python3}/bin/python3 ${s}/nix-herdr-windows "$@"
   '';
 
   # $0 yields /nix once packaged, so FLAKELAB_REPO_ROOT carries the repo root instead.
@@ -595,7 +578,6 @@ rec {
       bin [
         pkgs.zsh
         nix-tycswap-tray
-        nix-herdr-windows
         nix-access-tokens
         pkgs.git
         pkgs.openssh

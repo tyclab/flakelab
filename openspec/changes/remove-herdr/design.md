@@ -35,8 +35,9 @@ Empirical audit of `flakelab` showed that deleting Herdr touches far more than `
 
 - Delete all Herdr code, Nix options, packages, Renovate entries, CLI subcommands, updater hooks,
   and checks cleanly after per-box bridge verification.
-- Verify realized system closures (requisites of built derivations, not merely drvPath) contain
-  zero Herdr store paths for both `default` and `proxmox-vm`.
+- Verify that the derivation graphs of `default` and `proxmox-vm`, every derivation and store
+  path their realized closures can come from, name no Herdr store path (flake check `no-herdr`,
+  which builds neither system).
 - Ensure `claude-wake-parked`, `session_map.py`, `agy_lane.py`, `flakelab update`, `flakelab doctor`,
   and `flakelab web` run cleanly on both fresh and migrated homes.
 

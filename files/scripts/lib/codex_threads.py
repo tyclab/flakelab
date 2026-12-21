@@ -485,10 +485,7 @@ def daemon_env():
     """The environment `codex app-server daemon start` gets: the caller's, without the calling
     agent's identity, so the shared server is nobody's child conversation."""
     from session_common import clean_agent_env
-    env = clean_agent_env(providers=True)
-    for key in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE", "HC_SOCKET", "HC_SESSION"):
-        env.pop(key, None)
-    return env
+    return clean_agent_env(providers=True)
 
 
 def connect_or_start():
