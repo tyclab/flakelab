@@ -9,7 +9,7 @@ it from another window, another machine or a phone.
 | a flaky link, a changing address  | mosh over SSH (`flakelab.mosh.enable` on the VM)                                                                     |
 | a box without a public address    | the WireGuard tunnel                                                                                                 |
 | know that a session waits for you | the question tool or `flakelab notify`, below                                                                        |
-| no SSH app on the phone           | `flakelab web`, below                                                                                                |
+| logins and sessions in a browser  | `flakelab web`, below                                                                                                |
 
 ## Sessions
 
@@ -119,17 +119,19 @@ form that starts a session as `flakelab sessions --start` does.
   `flakelab.web.bind`. Keep it on the tunnel.
 - The page, its logo and `/api/health` load without a token. Every other API
   call needs the token in `~/.local/state/flakelab/web/token`
-  (`flakelab web --print-token` shows it, `--rotate-token` replaces it and ends
-  every terminal session).
-- `flakelab.web.terminal` adds a browser terminal on the `agents` tmux session;
-  a Herdr host's sessions are not in it. It has no credential of its own; the
-  dashboard's token is its only door.
+  (`flakelab web --print-token` shows it, `--rotate-token` replaces it; a
+  running server follows at once).
+- The page has no terminal: join a session with `flakelab sessions --attach`
+  in a terminal on the box or over SSH.
+- Activation never restarts `flakelab-web.service`; `flakelab doctor` says when
+  it runs a previous generation's code. A tmux server the page's start button
+  began lives in the unit's cgroup and ends when the unit stops, so look at
+  `systemd-cgls --user-unit flakelab-web.service` before a restart.
 
 ```nix
 flakelab.web = {
-  enable   = true;
-  bind     = "10.66.0.2";   # this box's WireGuard address
-  port     = 8321;
-  terminal = true;
+  enable = true;
+  bind   = "10.66.0.2";   # this box's WireGuard address
+  port   = 8321;
 };
 ```

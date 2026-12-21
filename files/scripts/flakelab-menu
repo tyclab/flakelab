@@ -50,7 +50,7 @@ actions[backup]='|back up now
 |backup options|--dry-run --force --keep=Snapshots_to_retain --revisit-keeps'
 actions[clone]='|clone and refresh the configured repositories||clone'
 actions[notify]='|send a notification|!--message=Message --title=Title --priority=Priority_1_to_5 --tags=Comma_separated_tags --dry-run'
-actions[web]='|serve the dashboard|--bind=Bind_address --port=Port --token-file=/Token_file --terminal-socket=/Terminal_socket --logo=/Logo_file
+actions[web]='|serve the dashboard|--bind=Bind_address --port=Port --token-file=/Token_file --logo=/Logo_file
 --print-token|show the dashboard token|--token-file=/Token_file
 --rotate-token|rotate the dashboard token|--token-file=/Token_file'
 actions[mcp]='status|list configured MCP accounts

@@ -309,6 +309,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Removed
 
+- The browser terminal: `flakelab.web.terminal`, `flakelab.web.tmuxSession`, the `flakelab-ttyd` user service and its ttyd package, `flakelab web --terminal-socket` and `FLAKELAB_WEB_TERMINAL_SOCKET`, the `/terminal/` relay, `POST /api/terminal` with its session cookie, and `terminal` in `/api/state`. Drop both keys from existing overlays: an overlay that still sets either fails evaluation. Join a session with `flakelab sessions --attach` in a terminal or over SSH. On a box that ran the terminal, look at `systemd-cgls --user-unit flakelab-ttyd.service` before the first switch to this version: a tmux server listed there ends when the unit stops.
 - Removed the Linux Herdr desktop package, its flake check and the `installHerdrApp` option. Drop that key from existing overlays. Use `installHerdrCore` for the terminal runtime and `installHerdrWindowsApp` for the Windows frontend.
 - TycSnap Windows Terminal pane recovery, its startup prompt, saved titles and Codex title observer. The implementation is preserved on `archive/tycsnap-20261203` while Herdr is evaluated. Explicit session saves, autosaves and `flakelab sessions --open` remain available.
 

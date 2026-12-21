@@ -1929,6 +1929,61 @@ in
     assert builtins.isString vm.system.build.toplevel.drvPath;
     pkgs.runCommandLocal "flakelab-check-targets" { } "touch $out";
 
+  # The browser terminal is gone. An overlay that still sets one of its options
+  # fails evaluation, and with the dashboard on, neither system's build graph
+  # holds ttyd or its unit. The graph is every derivation the system's closure
+  # can come from: the builder walks the .drv files, which are in the sandbox
+  # as the closure of the top one, so neither system is built.
+  # exportReferencesGraph would not do: it adds every derivation's outputs.
+  web-no-terminal =
+    let
+      evals =
+        web:
+        (builtins.tryEval
+          (mkSystem (
+            import ./users
+            // {
+              web = {
+                enable = true;
+              }
+              // web;
+            }
+          )).config.flakelab.web.enable
+        ).success;
+      drvOf =
+        system:
+        builtins.unsafeDiscardOutputDependency
+          (system.extendModules {
+            modules = [ { flakelab.web.enable = nixpkgs.lib.mkForce true; } ];
+          }).config.system.build.toplevel.drvPath;
+    in
+    assert evals { };
+    assert !(evals { terminal = true; });
+    assert !(evals { terminal = false; });
+    assert !(evals { tmuxSession = "agents"; });
+    pkgs.runCommandLocal "flakelab-check-web-no-terminal" { } ''
+      for g in wsl:${drvOf self.nixosConfigurations.default} vm:${drvOf self.nixosConfigurations.proxmox-vm}; do
+        name=''${g%%:*}
+        echo "''${g#*:}" > frontier
+        : > seen
+        while [ -s frontier ]; do
+          sort -u -o seen seen frontier
+          xargs grep -ohE '/nix/store/[0-9a-z]{32}-[^"]+\.drv' < frontier | sort -u | comm -23 - seen > next || true
+          mv next frontier
+        done
+        grep -qE '^/nix/store/[0-9a-z]{32}-flakelab-web\.service\.drv$' seen || {
+          echo "$name: the dashboard's unit is not in the graph" >&2
+          exit 1
+        }
+        if grep -E '^/nix/store/[0-9a-z]{32}-(flakelab-)?ttyd([-.]|$)' seen; then
+          echo "$name: ttyd is in the graph" >&2
+          exit 1
+        fi
+        echo "$name: $(wc -l < seen) derivations, no ttyd"
+      done
+      touch "$out"
+    '';
+
   # The activation record flakelab-switch-result reads: the snippet must run last
   # in both systems, and the generated text - run under the activation script's
   # own ERR trap - must record a failure before it, a clean run, and survive a
