@@ -55,11 +55,12 @@ Empirical audit of `flakelab` showed that deleting Herdr touches far more than `
    converged to `{}`), verified disabled HM config/unit teardown, and refreshed `flakelab-web.service`
    (after checking cgroups!). Preserve a documented bridge revision for any skipped offline host.
 
-2. **Clean `nix/home/claude.nix`, `claude_selection.py`, `pyte`, and `nix/targets/wsl.nix:64`.**
-   - Migrate or verify zero remaining restore readers of `claude_selection.py` before removing
-     `nix/home/claude.nix:244-249`, `files/scripts/lib/claude_selection.py`, and
-     `files/scripts/lib/test-claude-selection.py`; simplify line 263 to `if tycswapHook` (keeping
-     `tycswap` + notification hooks intact) and retain `agy` settings in `nix/home/tooling.nix:109`.
+2. **Clean `nix/home/claude.nix`, `pyte`, and `nix/targets/wsl.nix:64`; keep `claude_selection.py`.**
+   - `claude_selection.py` has a restore reader on tmux: `flakelab sessions --save` records each
+     Claude's model and effort from it (`tmux-session-controls` review round 2). Its statusline
+     writer, `files/scripts/lib/claude_selection.py` and `files/scripts/lib/test-claude-selection.py`
+     stay; only the `sessionsBackend == "herdr"` condition goes, with `tycswap` + notification hooks
+     intact and `agy` settings retained in `nix/home/tooling.nix:109`.
    - Drop `pkgs.python3.withPackages (ps: [ ps.pyte ])` in `nix/scripts.nix:199,221` once nothing
      imports `pyte` (verify `herdr_claude.py:335` paint cases ported in `tmux-session-controls` do
      not need `pyte`).
@@ -73,6 +74,8 @@ Empirical audit of `flakelab` showed that deleting Herdr touches far more than `
    `files/scripts/lib/agent_explorer.py:21,1645`, `files/config/web/agents.html:253`,
    `files/config/web/agents.js:1,1586`, `files/scripts/lib/test_agent_explorer.py`, and
    `files/scripts/test-web:50,381-390` together so embedded data IDs and UI bindings stay in sync.
+   The standalone export renders the page the dashboard serves: its data element takes the snapshot
+   and its script tag the app, so the page needs no placeholders of its own.
 
 4. **Reconcile `claude-wake-parked` accurately.**
    `claude-wake-parked` uses the `tmux`-native identity-bound wake path hardened in

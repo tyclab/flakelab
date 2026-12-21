@@ -49,7 +49,8 @@ exclusively on `tmux` with zero `herdr_*` modules or Herdr store paths in realiz
 - **WHEN** the derivation graphs of `default` and `proxmox-vm`, with the dashboard and agy on, are
   walked with every store path their derivations name
 - **THEN** neither names `herdr-core`, `herdr-app`, `herdr-app-windows` or another Herdr store
-  path, so neither realized closure can contain one
+  path, so neither realized closure can contain one, and a derivation the walk cannot read fails
+  the check instead of passing as one without Herdr
 
 ## REMOVED Requirements
 
