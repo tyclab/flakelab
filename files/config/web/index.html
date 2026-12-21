@@ -51,7 +51,7 @@
 </style>
 </head>
 <body>
-<h1><img id="logo" class="logo" alt="" hidden>flakelab <small id="clock"></small> <small><a href="/agents">agents</a></small> <small><a id="terminal" href="#" hidden>terminal ↗</a></small></h1>
+<h1><img id="logo" class="logo" alt="" hidden>flakelab <small id="clock"></small> <small><a href="/agents">agents</a></small></h1>
 
 <div class="card" id="auth" hidden>
   <form class="row" id="tokenform">
@@ -74,7 +74,7 @@
     <select id="tool"><option>claude</option><option>codex</option></select>
     <input id="dir" placeholder="/home/you/git/project" size="36" required>
     <button type="submit">start</button>
-    <span class="mut">then <code>flakelab sessions --attach</code>, or the terminal</span>
+    <span class="mut">then <code>flakelab sessions --attach</code></span>
   </form>
 </div>
 
@@ -165,7 +165,6 @@
       tr.innerHTML = `<td>${esc(s.tool)}</td><td>${esc(s.pid)}</td><td>${esc(s.age)}</td><td><code>${esc(s.session || "—")}</code></td><td>${esc(host)}</td><td class="wrap">${esc(s.dir || s.cwd)}</td>`;
       sb.appendChild(tr);
     }
-    $("#terminal").hidden = !st.terminal;
     $("#clock").textContent = new Date().toLocaleTimeString();
   };
 
@@ -190,13 +189,6 @@
     token = $("#token").value.trim();
     try { localStorage.setItem("flakelab.token", token); } catch (e) {}
     refresh();
-  };
-  // The terminal tab cannot carry the bearer: the server issues it a
-  // session cookie, scoped to /terminal, against the token first.
-  $("#terminal").onclick = async (ev) => {
-    ev.preventDefault();
-    try { await api("/api/terminal", {}); window.open("/terminal/", "_blank"); }
-    catch (e) { log(`terminal: ${e.message}`, true); }
   };
   $("#start").onsubmit = async (ev) => {
     ev.preventDefault();

@@ -16,20 +16,11 @@ token; it asks for the token once and keeps it in the browser. A request
 whose Host is not this server's address is refused (421): a page elsewhere
 that rebinds a name to this address gets nothing.
 
-The terminal: with FLAKELAB_WEB_TERMINAL_SOCKET set, ttyd listens on that
-Unix socket with no credential of its own and this server is its only door.
-POST /api/terminal, with the bearer, issues a session cookie scoped to
-/terminal (HttpOnly, SameSite=Strict, 12 hours); /terminal/ and everything
-under it is then tunnelled to the socket as it came, WebSocket included (an
-upgrade request must carry one Origin matching Host and this server's port).
-Rotation and expiry also end open relays, even when idle.
-
 Environment (set by the zsh wrapper):
   FLAKELAB_WEB_BIND, FLAKELAB_WEB_PORT      address and port
   FLAKELAB_WEB_TOKEN_FILE                   the token file
   FLAKELAB_WEB_STATIC                       the directory holding index.html
   FLAKELAB_WEB_TYCSWAP, FLAKELAB_WEB_SESSIONS    the two commands
-  FLAKELAB_WEB_TERMINAL_SOCKET              optional: ttyd's Unix socket
   FLAKELAB_WEB_LOGO                         optional: an image served at /logo, the
                                             page's heading mark and tab icon
   FLAKELAB_WEB_TIMEOUT                      seconds per CLI call (default 60)
@@ -40,11 +31,10 @@ explorer assets), GET /logo (the configured image, 404 without one),
 GET /api/health {ok, logo}.
 
 API (all JSON, the bearer required):
-  GET  /api/state                {accounts (tycswap list --json), sessions, terminal}
+  GET  /api/state                {accounts (tycswap list --json), sessions}
   GET  /api/agents               cached agent dependency explorer payload (v2)
   POST /api/switch {entry}       tycswap switch <entry> [--force]
   POST /api/sessions/start {tool, dir}   claude-sessions --start <tool> <dir> --detach
-  POST /api/terminal             a session cookie for /terminal/ (204)
 Every CLI result comes back as {ok, code, stdout, stderr} beside the parsed
 document where there is one.
 """
@@ -54,18 +44,14 @@ import ipaddress
 import json
 import os
 import secrets
-import selectors
 import shlex
 import socket
 import subprocess
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
-from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_explorer
@@ -91,7 +77,6 @@ STATIC = Path(
 )
 TYCSWAP = os.environ.get("FLAKELAB_WEB_TYCSWAP", "tycswap")
 SESSIONS = os.environ.get("FLAKELAB_WEB_SESSIONS", "claude-sessions")
-TERMINAL_SOCKET = os.environ.get("FLAKELAB_WEB_TERMINAL_SOCKET", "")
 LOGO = os.environ.get("FLAKELAB_WEB_LOGO", "")
 # Any other suffix is refused at start: a stray path never serves as the mark.
 LOGO_TYPES = {
@@ -107,9 +92,6 @@ TOOLS = ("claude", "codex")
 # A connection that sends nothing for this long is dropped: an idle
 # connection holds a thread, and a peer on the tunnel can open any number.
 IDLE_S = 30
-COOKIE = "flakelab_terminal"
-SESSION_S = 12 * 3600
-RECHECK_S = 1
 
 
 def bind_refusal(addr: str):
@@ -129,15 +111,13 @@ def bind_refusal(addr: str):
 
 
 class Token:
-    """The token as the file holds it now, and the terminal sessions issued
-    against it. The file is read again when it changes (a rotation), and
-    every session goes with the old token."""
+    """The token as the file holds it now. The file is read again when it
+    changes (a rotation)."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.value = ""
         self.stamp = None
-        self.sessions = {}
 
     def _make(self) -> str:
         TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -163,34 +143,10 @@ class Token:
                 stamp = (st.st_mtime_ns, st.st_ino, st.st_size)
             if stamp != self.stamp:
                 self.stamp, self.value = stamp, tok
-                self.sessions.clear()
             return self.value
 
     def check(self, presented: str) -> bool:
         return bool(presented) and presented.isascii() and hmac.compare_digest(presented, self.current())
-
-    def open_session(self, presented: str) -> str | None:
-        if not presented or not presented.isascii():
-            return None
-        self.current()
-        with self.lock:
-            # The bearer may have rotated since the request was authenticated.
-            if not hmac.compare_digest(presented, self.value):
-                return None
-            sid = secrets.token_urlsafe(32)
-            now = time.monotonic()
-            self.sessions = {k: v for k, v in self.sessions.items() if v > now}
-            self.sessions[sid] = now + SESSION_S
-        return sid
-
-    def has_session(self, sid: str) -> bool:
-        self.current()
-        with self.lock:
-            now = time.monotonic()
-            for k, exp in self.sessions.items():
-                if hmac.compare_digest(k, sid) and exp > now:
-                    return True
-        return False
 
 
 TOKEN = Token()
@@ -249,7 +205,6 @@ def state():
     return {
         "accounts": parse(acc["stdout"], {}),
         "sessions": parse(se["stdout"], []),
-        "terminal": bool(TERMINAL_SOCKET),
         "calls": {"accounts": acc, "sessions": se},
     }
 
@@ -272,9 +227,6 @@ def agents_graph():
 class Handler(BaseHTTPRequestHandler):
     server_version = "flakelab-web/1.0"
     timeout = IDLE_S
-    # Unbuffered reads: after the headers nothing of the client's stream sits
-    # in a buffer, so the tunnel hands ttyd every byte that follows.
-    rbufsize = 0
 
     # --- plumbing -----------------------------------------------------------
     def log_message(
@@ -282,14 +234,12 @@ class Handler(BaseHTTPRequestHandler):
     ):  # one line per request on stderr, no client noise
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
-    def send_json(self, code, doc, extra=()):
+    def send_json(self, code, doc):
         body = json.dumps(doc).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        for k, v in extra:
-            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -312,15 +262,6 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         return auth[7:].strip() if auth.startswith("Bearer ") else ""
 
-    def terminal_session(self) -> str:
-        jar = cookies.SimpleCookie()
-        try:
-            jar.load(self.headers.get("Cookie", ""))
-        except cookies.CookieError:
-            return ""
-        morsel = jar.get(COOKIE)
-        return morsel.value if morsel is not None else ""
-
     def body(self):
         # Digits only: int() would also take "+1", "1_0" and non-ASCII digits.
         cl = (self.headers.get("Content-Length") or "0").strip()
@@ -329,9 +270,8 @@ class Handler(BaseHTTPRequestHandler):
         n = int(cl)
         if n == 0:
             return {}
-        # rfile is unbuffered (rbufsize), so one read returns what one recv
-        # got: a body that arrives in pieces is read until it is whole, and
-        # one that ends short of it is refused.
+        # A body that arrives in pieces is read until it is whole, and one
+        # that ends short of it is refused.
         raw, got = bytearray(min(n, 65536)), 0
         try:
             while got < len(raw):
@@ -347,135 +287,12 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return doc if isinstance(doc, dict) else None
 
-    # --- the terminal -------------------------------------------------------
-    def is_terminal(self, path) -> bool:
-        return path == "/terminal" or path.startswith("/terminal/")
-
-    def is_upgrade(self) -> bool:
-        conn = ",".join(self.headers.get_all("Connection") or [])
-        tokens = {part.strip().lower() for part in conn.split(",")}
-        return "upgrade" in tokens or bool(self.headers.get_all("Upgrade"))
-
-    def origin_ok(self) -> bool:
-        """An upgrade to the terminal must carry one http Origin matching Host
-        and this server's listening port: cookies scope by host, not port, so a
-        page on another port of the same host must not open ttyd's WebSocket."""
-        hosts = self.headers.get_all("Host") or []
-        origins = self.headers.get_all("Origin") or []
-        if len(hosts) != 1 or len(origins) != 1:
-            return False
-        host_raw, origin = hosts[0].strip(), origins[0].strip()
-        if not host_raw or not origin or any(c.isspace() for c in host_raw + origin):
-            return False
-        try:
-            h = urlsplit("//" + host_raw)
-            o = urlsplit(origin)
-            host_port, origin_port = h.port, o.port
-        except ValueError:
-            return False
-        if o.scheme != "http" or h.netloc.endswith(":") or o.netloc.endswith(":"):
-            return False
-        if any((o.username is not None, o.password is not None, o.path, o.query, o.fragment)):
-            return False
-        if any((h.username is not None, h.password is not None, h.path, h.query, h.fragment)):
-            return False
-        if not o.hostname or not h.hostname:
-            return False
-        expected_port = self.server.server_address[1]
-        return (
-            o.hostname == h.hostname
-            and (80 if host_port is None else host_port) == expected_port
-            and (80 if origin_port is None else origin_port) == expected_port
-        )
-
-    def tunnel(self):
-        """This request, then the bytes both ways, to ttyd on its socket."""
-        if not TERMINAL_SOCKET:
-            self.send_json(404, {"error": "no terminal is configured"})
-            return
-        sid = self.terminal_session()
-        if not sid or not sid.isascii() or not TOKEN.has_session(sid):
-            self.send_json(401, {"error": "a terminal session is required: open it from the dashboard"})
-            return
-        upgrade = self.is_upgrade()
-        if upgrade and not self.origin_ok():
-            self.send_json(403, {"error": "unexpected Origin"})
-            return
-        up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            up.settimeout(5)
-            up.connect(TERMINAL_SOCKET)
-        except OSError:
-            up.close()
-            self.send_json(502, {"error": "the terminal is not running"})
-            return
-        head = [f"{self.command} {self.path} {self.request_version}"]
-        for k, v in self.headers.items():
-            if k.lower() in ("cookie", "authorization"):
-                continue  # credentials stay on this side of the relay
-            if k.lower() == "connection" and not upgrade:
-                continue
-            head.append(f"{k}: {v}")
-        if not upgrade:
-            head.append("Connection: close")
-        head.append("")
-        head.append("")
-        try:
-            up.sendall("\r\n".join(head).encode("latin-1"))
-        except (OSError, UnicodeEncodeError):
-            up.close()
-            self.send_json(502, {"error": "the terminal did not take the request"})
-            return
-        client = self.connection
-        client.setblocking(False)
-        up.setblocking(False)
-        sel = selectors.DefaultSelector()
-        sel.register(client, selectors.EVENT_READ, up)
-        sel.register(up, selectors.EVENT_READ, client)
-        try:
-            while True:
-                ready = sel.select(RECHECK_S)
-                if not ready and not TOKEN.has_session(sid):
-                    return
-                for key, _ in ready:
-                    src, dst = key.fileobj, key.data
-                    assert isinstance(src, socket.socket)
-                    try:
-                        data = memoryview(src.recv(65536))
-                    except BlockingIOError:
-                        continue
-                    if not data:
-                        return
-                    # A blocked write must not hold a revoked relay open.
-                    while data:
-                        if not TOKEN.has_session(sid):
-                            return
-                        try:
-                            sent = dst.send(data)
-                        except BlockingIOError:
-                            with selectors.DefaultSelector() as writable:
-                                writable.register(dst, selectors.EVENT_WRITE)
-                                writable.select(RECHECK_S)
-                            continue
-                        if not sent:
-                            return
-                        data = data[sent:]
-        except OSError:
-            return
-        finally:
-            sel.close()
-            up.close()
-            self.close_connection = True
-
     # --- routes -------------------------------------------------------------
     def do_GET(self):
         if not self.host_ok():
             self.send_json(421, {"error": "unexpected Host"})
             return
         path = self.path.split("?", 1)[0]
-        if self.is_terminal(path):
-            self.tunnel()
-            return
         if path in ("/", "/index.html"):
             page = STATIC / "index.html"
             if not page.is_file():
@@ -543,26 +360,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(421, {"error": "unexpected Host"})
             return
         path = self.path.split("?", 1)[0]
-        if self.is_terminal(path):
-            self.tunnel()
-            return
         if not path.startswith("/api/"):
             self.send_json(404, {"error": "not found"})
             return
-        presented = self.bearer()
-        if not TOKEN.check(presented):
+        if not TOKEN.check(self.bearer()):
             self.send_json(401, {"error": "a bearer token is required"})
-            return
-        if path == "/api/terminal":
-            if not TERMINAL_SOCKET:
-                self.send_json(404, {"error": "no terminal is configured"})
-                return
-            sid = TOKEN.open_session(presented)
-            if sid is None:
-                self.send_json(401, {"error": "a bearer token is required"})
-                return
-            cookie = f"{COOKIE}={sid}; Path=/terminal; HttpOnly; SameSite=Strict; Max-Age={SESSION_S}"
-            self.send_json(200, {"ok": True, "terminal": "/terminal/"}, [("Set-Cookie", cookie)])
             return
         doc = self.body()
         if doc is None:
