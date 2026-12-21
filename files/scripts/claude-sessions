@@ -2,12 +2,9 @@
 
 set -uo pipefail
 
-# The session map reads every host (Herdr's save and core, tmux, /proc) and writes nothing.
+# The session map reads tmux and /proc and writes nothing.
 if [[ "${1:-}" == --map ]]; then
   exec python3 "${0:A:h}/lib/session_map.py" "${@:2}"
-fi
-if [[ "${FLAKELAB_SESSIONS_BACKEND:-tmux}" == herdr ]]; then
-  exec python3 "${0:A:h}/lib/herdr_sessions.py" --dispatch "$@"
 fi
 
 #
@@ -74,9 +71,9 @@ fi
 #                                      changed in the last <hours> (default 24),
 #                                      newest first: the window closed by mistake
 #   claude-sessions --json             the live sessions as a JSON array
-#   claude-sessions --map [--json]     every running agent session, in Herdr, tmux
-#                                      or neither, and who started or messaged
-#                                      which (lib/session_map.py; reads only)
+#   claude-sessions --map [--json]     every running agent session, in tmux or
+#                                      not, and who started or messaged which
+#                                      (lib/session_map.py; reads only)
 #
 # --resume lines are one per terminal. A directory this box lacks gets no `cd`:
 # `claude --resume <id>` works from anywhere, and a failing `cd` would stop the line.
@@ -333,7 +330,7 @@ while (( $# > 0 )); do
       if [[ "$MODE" == start && -n "$START_TOOL" && -z "$START_DIR" && "$1" != -* ]]; then
         START_DIR="$1"
       elif [[ "$MODE" == here && -z "$LANE_PROMPT$LANE_PROMPT_FILE" && "$1" != -* ]]; then
-        # As on Herdr: the word after --here's tool is the first prompt.
+        # The word after --here's tool is the first prompt.
         LANE_PROMPT="$1"; LANE_FLAGS+=(--prompt)
       elif [[ "$MODE" == close && "$1" != -* ]]; then
         CLOSE_TARGETS+=("$1")
@@ -770,7 +767,6 @@ gather() {
       IFS="$US" read -r wid wname <<<"$host"
       for record in "${sessions[@]}"; do
         IFS="$US" read -r sid cwd <<<"$record"
-        [[ -n "$sid" && ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
         prefix="${tool}${US}${p}${US}${age:-0}${US}"
         suffix="${US}${cwd}${US}${wid:-}${US}${wname:-}${US}${group}${US}${profile}"
         # A managed window names the lane it launched. Codex can change the
@@ -790,7 +786,6 @@ gather() {
           [[ -n "$sid" ]] && { [[ "${args[2]:-}" == app-server || -n "${WINDOW_SESSION[${wid:-none}]:-}" ]] && ASK[$sid]=1 }
         fi
         [[ -z "$sid" ]] && print -ru2 -- "note: ${tool} pid ${p} in ${cwd} has no local session id: starting or a client of a shared server; nothing to save or resume by this pid"
-        [[ -n "$sid" && ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
         ROWS+=("${prefix}${sid}${suffix}")
       done
     done
@@ -1040,7 +1035,6 @@ collect_pairs() {
     while IFS= read -r line; do
       [[ "$line" == \#* || -z "$line" ]] && continue
       parse_line "$line" || { print -ru2 -- "Error: invalid snapshot line in ${src}"; return 1 }
-      [[ ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${PL_SID}:"* ]] && continue
       PAIRS+=("${PL_TOOL}${US}${PL_CWD}${US}${PL_SID}${US}${PL_GROUP}${US}${PL_PROFILE}${US}${PL_MODEL}${US}${PL_EFFORT}${US}${PL_CALLER}")
     done < "$src"
   else
@@ -1335,9 +1329,6 @@ print_recent() {
     [[ -n "$(profile_group "$profile")" ]] && default_copy "$sid" && continue
     [[ -n "${live[claude${US}${sid}${US}${profile}]:-}" || -n "${seen[claude${US}${sid}${US}${profile}]:-}" ]] && continue
     seen[claude${US}${sid}${US}${profile}]=1
-    # Open in Herdr (the Herdr backend passes the ids): running, not stopped. Marked
-    # seen first, so the state root's copy below is skipped as a listed one's is.
-    [[ ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
     cwd="$(tail -n 50 "$f" | jq -R -r 'fromjson? | .cwd? // empty' 2>/dev/null | tail -n 1)"
     group="$(profile_group "$profile")"
     recent_add "$f" claude "$cwd" "$sid" "" "$group" "$profile"
@@ -1347,7 +1338,6 @@ print_recent() {
     [[ -n "$sid" ]] || continue
     [[ -n "${live[codex${US}${sid}${US}]:-}" ]] && continue
     seen[codex${US}${sid}${US}]=1
-    [[ ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
     cwd="$(head -n 5 "$f" | jq -R -r 'fromjson? | select(.type? == "session_meta") | .payload.cwd? // empty' 2>/dev/null | head -n 1)"
     recent_add "$f" codex "$cwd" "$sid"
   done
@@ -1358,7 +1348,6 @@ print_recent() {
   for f in "${HOME}"/.gemini/antigravity-cli/conversations/*.db(N.mh-${RECENT_HOURS}om); do
     sid="${f:t:r}"
     [[ "$sid" =~ '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' && -z "${live[agy${US}${sid}${US}]:-}" ]] || continue
-    [[ ":${FLAKELAB_SESSIONS_EXCLUDE_IDS:-}:" == *":${sid}:"* ]] && continue
     cwd="$(jq -r --arg id "$sid" '.conversations[$id] // {} | if .is_internal == true then "-" else (.summary.WorkspaceURIs[0]? // "" | ltrimstr("file://")) end' "$agy_meta" 2>/dev/null)"
     # A percent-encoded URI path (measured, agy 1.5.28: a space as %20, % as %25).
     cwd="${cwd//\\/\\\\}"; cwd="${(g::)${cwd//\%/\\x}}"
@@ -2082,9 +2071,9 @@ close_sessions() {
 # Controls of one session: --state, --wait, --read, --send, --steer, --compact.
 
 # One lane at a time, by the lock file claude-wake-parked takes too: a send, compact, close or wake
-# of a lane that another one holds is refused at once, never waited for (as the wake and Herdr's
-# lease). One lock at a time: taking one lets the last go, so two closes of the same lanes in
-# opposite order cannot each hold one and wait on the other.
+# of a lane that another one holds is refused at once, never waited for. One lock at a time:
+# taking one lets the last go, so two closes of the same lanes in opposite order cannot each hold
+# one and wait on the other.
 LANE_LOCK_FD=""
 lane_lock() {
   local key="${1//[^A-Za-z0-9_.:-]/_}" dir="${XDG_RUNTIME_DIR:-/run/user/${UID}}"
@@ -2243,7 +2232,7 @@ control_session() {
 }
 
 # --here: the tool in this terminal, through what a --start window runs, without the caller's
-# agent identity. As on Herdr, a word after the tool is the first prompt.
+# agent identity. A word after the tool is the first prompt.
 here_session() {
   local sid prompt
   local -a provider_keys=() args=() keys=()

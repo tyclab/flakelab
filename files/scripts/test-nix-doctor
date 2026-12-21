@@ -32,18 +32,11 @@ TOOLS="${BASE}/tools"
 mkdir -p "${TOOLS}"
 for f in ${^path}/*(N-*); do
   case "${f:t}" in
-    systemctl|loginctl|ssh|ssh-add|glab|gh|bw|claude|codex|agy|unshare|tycswap|cswap|flakelab-switch-result|flakelab-nix-access-tokens|nix-herdr-windows|nix-t3code-windows|*.exe|wslpath|xdg-open) continue ;;
+    systemctl|loginctl|ssh|ssh-add|glab|gh|bw|claude|codex|agy|unshare|tycswap|cswap|flakelab-switch-result|flakelab-nix-access-tokens|nix-t3code-windows|*.exe|wslpath|xdg-open) continue ;;
   esac
   [[ -e "${TOOLS}/${f:t}" ]] || ln -s "${f}" "${TOOLS}/${f:t}"
 done
 mkdir -p "${BASE}/home" "${BASE}/overlay"
-cat > "${TOOLS}/nix-herdr-windows" <<'STUB'
-#!/usr/bin/env zsh
-[[ "$1" == --dry-run ]] || exit 2
-[[ -n "${FAKE_HERDR_SILENT:-}" ]] || print -r -- "herdr-windows: current"
-exit "${FAKE_HERDR_RC:-0}"
-STUB
-chmod +x "${TOOLS}/nix-herdr-windows"
 cat > "${TOOLS}/nix-t3code-windows" <<'STUB'
 #!/usr/bin/env zsh
 [[ "$1" == --dry-run ]] || exit 2
@@ -734,19 +727,20 @@ chmod +x "${TOOLS}/nix-tycswap-tray"
 NOTRAY="${BASE}/notray"; mkdir -p "${NOTRAY}"
 for f in "${TOOLS}"/*(N); do [[ "${f:t}" == nix-tycswap-tray ]] || ln -s "${f}" "${NOTRAY}/${f:t}"; done
 print -r -- "the Windows tray"
-out="$(section 'Windows Herdr' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl)"
-contains "the Windows frontend status is shown" "${out}" "herdr-windows: current"
-out="$(section 'Windows Herdr' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_HERDR_RC=1)"
-contains "Windows frontend drift warns" "${out}" "Windows Herdr frontend needs sync"
-out="$(env -i __ETC_ZSHENV_SOURCED=1 PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FLAKELAB_CMD_EXE="${NOCMD}" FAKE_HERDR_SILENT=1 zsh "${DOCTOR}" 2>&1 < /dev/null)"
-lacks "a box without the Windows frontend shows no section" "${out}" "==> Windows Herdr"
+# A home the Windows Herdr sync of earlier releases wrote its state into reads as a clean one.
+mkdir -p "${BASE}/migrated/.local/state/flakelab"
+print -r -- '{}' > "${BASE}/migrated/.local/state/flakelab/herdr-windows.json"
+for label home in clean "${BASE}/home" migrated "${BASE}/migrated"; do
+  out="$(doctor_run PATH="${TOOLS}" HOME="${home}" FLAKELAB_TARGET=wsl)"
+  lacks "a ${label} home: the doctor says nothing of Herdr" "${out:l}" "herdr"
+done
 print -r -- "T3 Code"
 out="$(section 'Windows T3 Code' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl)"
 contains "the T3 Code Windows app's status is shown" "${out}" "[ OK ] t3code-windows: current"
 out="$(section 'Windows T3 Code' PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_T3CODE_RC=1 FAKE_T3CODE_OUT='t3code-windows: would write C:/x/T3 Code (Beta).exe')"
 contains "its drift is listed" "${out}" "t3code-windows: would write C:/x/T3 Code (Beta).exe"
 contains "and warns with the command that syncs it" "${out}" "the T3 Code Windows app needs sync: flakelab t3code-windows"
-out="$(doctor_run PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_HERDR_SILENT=1 FAKE_T3CODE_SILENT=1)"
+out="$(doctor_run PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FAKE_T3CODE_SILENT=1)"
 lacks "a box without the T3 Code Windows app shows no section" "${out}" "==> Windows T3 Code"
 out="$(doctor_run PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=proxmox-vm FAKE_T3CODE_RC=1)"
 lacks "another target asks for no Windows sync" "${out}" "==> Windows T3 Code"

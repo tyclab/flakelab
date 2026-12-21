@@ -241,8 +241,8 @@ let
   # first when the session runs on the other store than its model's.
   # Native statusline callbacks carry current model/effort even before the first
   # prompt and after a session-only selection change. Keep only that small record:
-  # `flakelab sessions --save` and Herdr recovery restore a session on it; last
-  # assistant metadata may already be out of date.
+  # `flakelab sessions --save` restores a session on it; last assistant metadata
+  # may already be out of date.
   claudeStatuslineObserve = pkgs.writeShellScript "flakelab-claude-statusline" ''
     input=$(cat)
     printf '%s' "$input" | ${lib.getExe pkgs.python3} ${../../files/scripts/lib/claude_selection.py}

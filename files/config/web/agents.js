@@ -1,4 +1,4 @@
-/* Herdr agent dependency explorer: the page's script (CONCEPT.md §3-§7).
+/* Agent dependency explorer: the page's script (CONCEPT.md §3-§7).
  * Plain browser JS, no modules, no build step; tools/build_explorer.py inlines it into tools/template.html.
  * Text reaches the page only through textContent / createTextNode / setAttribute. Every name goes through
  * one accessor (nm, sb, af, fx, vd, snm, fnm, fileName, fileDir) so "Hide names" covers every surface.
@@ -1583,7 +1583,7 @@
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
     go({u: ''});
   });
-  const dataEl = $('herdr-data');
+  const dataEl = $('agents-data');
   const rawEmbedded = dataEl ? dataEl.textContent.trim() : '';
   let embedded = null;
   if (rawEmbedded) { try { embedded = JSON.parse(rawEmbedded); } catch (err) { embedded = null; } }

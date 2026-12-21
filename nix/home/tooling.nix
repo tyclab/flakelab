@@ -106,7 +106,7 @@ in
   '';
 
   # flakelab.agy.remoteControl, agy.lanePath and agy.grantWorktreeGitDir as a file: lib/agy_lane.py
-  # reads it where a lane starts. Herdr runs a lane's launcher in its server's environment, which no
+  # reads it where a lane starts. tmux runs a lane's command in its server's environment, which no
   # wrapper of flakelab sets, so an exported variable would not arrive.
   home.file.".config/flakelab/agy-lane.json" =
     lib.mkIf (cfg.agy.remoteControl || cfg.agy.lanePath != [ ] || !cfg.agy.grantWorktreeGitDir)

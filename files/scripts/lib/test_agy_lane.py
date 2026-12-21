@@ -19,9 +19,6 @@ from session_common import Refusal
 from test_session_map import FakeProc
 
 
-class RpcError(Refusal):
-    """What Herdr's core raises for a refused call (herdr_core.RpcError), without importing it."""
-
 SID = "0f1a7316-b4c8-4ae4-a724-884beade03d4"
 OTHER = "6f1c0d2e-2222-4a2b-8c3d-000000000002"
 RULE = "\u2500" * 40
@@ -338,23 +335,6 @@ class Identity(Base):
                 agy_lane.main(["exec", "--", *words])
                 self.assertEqual(execute.call_args.args[1], started)
 
-    def test_follow_reports_a_new_conversation_and_ends_with_agy(self):
-        class Stop:
-            flag = False
-
-            def wait(self, timeout):
-                return self.flag
-
-        self.agy(80)
-        seen, stopped = [], Stop()
-
-        def named(value):
-            seen.append(value)
-            shutil.rmtree(self.proc.root / "80")
-
-        agy_lane.follow(80, named, self.fail, stopped).join(5)
-        self.assertEqual(seen, [{"session": SID}])
-
 
 class Hook(Base):
     def run_hook(self, event, parent=80):
@@ -427,59 +407,29 @@ class Hook(Base):
         self.proc.add(90, "agy", 1, exe="/x/agy", fds=[f"{self.cli}/presence/{SID}.lock"], start=1)
         self.assertEqual(agy_lane.observe(90)["state"], "starting")
 
-    def test_herdr_names_a_dialog_and_readiness_before_the_first_turn(self):
-        starting = {"state": "starting", "session": None}
-        self.assertEqual(agy_lane.herdr_state({"state": "idle"}, {"status": {"state": "blocked", "kind": "permission"}}),
-                         "waiting_for_approval")
-        self.assertEqual(agy_lane.herdr_state({"state": "idle"}, {"status": {"state": "blocked"}}), "waiting_for_input")
-        self.assertEqual(agy_lane.herdr_state(starting, {"status": {"app": "antigravity", "state": "idle"}}), "idle")
-        self.assertEqual(agy_lane.herdr_state(starting, {}), "starting")
-        self.assertEqual(agy_lane.herdr_state({"state": "working"}, {"status": {"state": "done"}}), "working")
-
 
 class Send(Base):
-    """Herdr: a send marks the lane working before it types, and Herdr's own precondition guards the typing."""
+    """A send marks the lane working before it types; its undo restores the state unless a hook wrote since."""
 
-    def native(self, status):
+    def native(self):
         self.agy(80)
         self.proc.add(os.getpid(), "python3", 80)
         with patch("sys.stdout", new_callable=io.StringIO):
             agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "Stop", "conversationId": SID, "fullyIdle": True})))
-        return {"session": SID, "pid": 80, "start": 8000, "status": status}
+        return {"session": SID, "pid": 80, "start": 8000}
 
-    def test_typing_needs_idle_where_agy_reports_it_and_marks_the_lane_working_first(self):
-        calls = []
+    def test_a_send_marks_the_lane_working_before_it_types(self):
+        agy_lane.sending(self.native())
+        self.assertEqual(agy_lane.observe(80)["state"], "working", "a wait right after reads no earlier idle")
 
-        class Core:
-            def call(self, method, params):
-                calls.append((method, params, agy_lane.observe(80)["state"]))
-                return {"started": True}
-
-        for status, guard in (("idle", {"if": "idle"}), ("done", {})):
-            with self.subTest(status=status):
-                calls.clear()
-                result = agy_lane.herdr_type(Core(), {"terminal": "t1", "session": SID}, "go", self.native(status))
-                self.assertEqual(calls, [("terminal.send", {"terminal": "t1", "text": "go", **guard}, "working")])
-                self.assertEqual(result, {"session": SID, "submitted": True, "started": True})
-                self.assertEqual(agy_lane.observe(80)["state"], "working", "a wait right after reads no earlier idle")
-                shutil.rmtree(self.proc.root)
-
-    def test_a_refused_send_restores_the_state_unless_a_hook_wrote_since(self):
-        class Refused:
-            def __init__(self, hook=None):
-                self.hook = hook
-
-            def call(self, method, params):
-                if self.hook:
-                    agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "PreInvocation", "conversationId": SID})))
-                raise RpcError({"message": "t1 is working, not idle", "data": {"kind": "status_mismatch"}})
-
-        native = self.native("idle")
-        with self.assertRaises(RpcError):
-            agy_lane.herdr_type(Refused(), {"terminal": "t1"}, "go", native)
+    def test_a_failed_send_restores_the_state_unless_a_hook_wrote_since(self):
+        native = self.native()
+        agy_lane.sending(native)()
         self.assertEqual(agy_lane.observe(80)["state"], "idle")
-        with self.assertRaises(RpcError), patch("sys.stdout", new_callable=io.StringIO):
-            agy_lane.herdr_type(Refused(hook=True), {"terminal": "t1"}, "go", native)
+        undo = agy_lane.sending(native)
+        with patch("sys.stdout", new_callable=io.StringIO):
+            agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "PreInvocation", "conversationId": SID})))
+        undo()
         self.assertEqual(agy_lane.observe(80)["state"], "working")
         agy_lane.record(SID, 80, 8000, "idle", "Stop")
         real = agy_lane.record
@@ -489,15 +439,17 @@ class Send(Base):
             real(SID, 80, 8000, "working", "PreInvocation")
             return written
 
-        with patch.object(agy_lane, "record", side_effect=hook_right_after), self.assertRaises(RpcError):
-            agy_lane.herdr_type(Refused(), {"terminal": "t1"}, "go", native)
+        with patch.object(agy_lane, "record", side_effect=hook_right_after):
+            undo = agy_lane.sending(native)
+        undo()
         self.assertEqual(json.loads(agy_lane.state_file(SID, 80, 8000).read_text())["event"], "PreInvocation")
 
     def test_a_hook_that_writes_while_the_undo_runs_still_wins(self):
         """The undo's look and its write are one step for the hook writer: a PreInvocation that lands
         between them is never overwritten by the old Stop."""
-        native = self.native("idle")
+        native = self.native()
         before = agy_lane.state_file(SID, 80, 8000).read_bytes()
+        undo = agy_lane.sending(native)
         real_replace, writers = os.replace, []
 
         def replace(source, target):
@@ -509,12 +461,8 @@ class Send(Base):
                 writer.join(0.5)
             return real_replace(source, target)
 
-        class Refused:
-            def call(self, method, params):
-                raise RpcError({"message": "t1 is working, not idle"})
-
-        with patch.object(agy_lane.os, "replace", side_effect=replace), self.assertRaises(RpcError):
-            agy_lane.herdr_type(Refused(), {"terminal": "t1"}, "go", native)
+        with patch.object(agy_lane.os, "replace", side_effect=replace):
+            undo()
         for writer in writers:
             writer.join(5)
         self.assertEqual(len(writers), 1, "the undo wrote the old state back")
@@ -635,7 +583,6 @@ class Tmux(Base):
         self.proc.add(80, "python3", 1, argv=launcher)
         with patch.object(agy_lane.time, "sleep"):
             self.assertEqual(agy_lane.named(80, 0)["state"], "starting")
-            self.assertEqual(agy_lane.observe(80)["state"], "exited", "Herdr's launcher root is read as before")
             with self.tmux(self.lane()), patch("sys.stdout", new_callable=io.StringIO) as out:
                 self.assertEqual(agy_lane.tmux_wait("@20", 0), 1)
             self.assertEqual(json.loads(out.getvalue())["state"], "timeout")
@@ -657,8 +604,8 @@ class Tmux(Base):
             self.agy(80, session=None, argv=("agy", "-i", "go"))  # the exec, right after the look
             return found
         with patch.object(agy_lane, "process", side_effect=then_exec):
-            self.assertEqual(agy_lane.observe(80, pane=True)["state"], "starting")
-        self.assertEqual(agy_lane.observe(80, pane=True)["state"], "starting", "agy before its first message")
+            self.assertEqual(agy_lane.observe(80)["state"], "starting")
+        self.assertEqual(agy_lane.observe(80)["state"], "starting", "agy before its first message")
 
     def test_only_flakelabs_window_command_or_launcher_is_on_its_way_to_agy(self):
         shell = ("zsh", "-c", self.command().replace("-i go", "-i \"$(cat -- /x/brief)\""))

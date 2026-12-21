@@ -87,16 +87,12 @@ The installed router receives `FLAKELAB_DISPATCH_DIR` and `FLAKELAB_TARGET`. Wra
 
 ```mermaid
 flowchart TD
-  Request["flakelab sessions --start"] --> Host{"Configured session backend"}
-  Host -->|Default| Tmux["tmux window in the agents session"]
-  Host -->|Herdr| Core["Kept terminal in herdr-core"]
+  Request["flakelab sessions --start"] --> Tmux["tmux window in the agents session"]
   Tmux --> Client["Claude Code or Codex process"]
-  Core --> Client
   Viewer["Terminal viewer"] -.->|Attach or detach| Tmux
-  Viewer -.->|Attach or detach| Core
 ```
 
-A terminal can disconnect while its hosted process continues. `flakelab sessions --save` records continuation IDs before a reboot. The autosave timer can capture them without a manual save. `--resume` prints continuation commands for the default tmux backend. On WSL, `--open` can reopen those sessions. Keep conversations and account logins separate when restoring to another box. [Session commands](files/scripts/claude-sessions) · [remote sessions](remote-sessions.md)
+A terminal can disconnect while its hosted process continues. `flakelab sessions --save` records continuation IDs before a reboot. The autosave timer can capture them without a manual save. `--resume` prints continuation commands for those sessions. On WSL, `--open` can reopen those sessions. Keep conversations and account logins separate when restoring to another box. [Session commands](files/scripts/claude-sessions) · [remote sessions](remote-sessions.md)
 
 ### Login selection
 

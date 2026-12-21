@@ -1,8 +1,6 @@
-"""What every `flakelab sessions` backend shares: the refusal, a clean child environment and the
-content-free count of delivered messages. (The lane lock is zsh's: claude-sessions and
+"""What every `flakelab sessions` lane module shares: the refusal, a clean child environment and
+the content-free count of delivered messages. (The lane lock is zsh's: claude-sessions and
 claude-wake-parked, its only takers, hold it with `zsystem flock`.)
-
-It imports no backend module, so the tmux host runs without Herdr's.
 """
 
 import os

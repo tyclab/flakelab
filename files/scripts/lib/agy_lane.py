@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agy (the Antigravity CLI) as a `flakelab sessions` lane, for the Herdr and the tmux host.
+"""agy (the Antigravity CLI) as a `flakelab sessions` lane in the tmux host.
 
 Before a start, the folder's trust in agy's settings.json; the lane's command line; the
 conversation a running agy holds; and its turn state, which the flakelab plugin's hooks
@@ -266,18 +266,17 @@ def saved(conversation, home=None):
 REMOTE_FLAG = "--remote-control"
 # agy-workaround https://github.com/google-antigravity/antigravity-cli/issues/2337: agy runs the flag as
 # its first input and drops a first prompt given beside it (the issue: flag before -i, 1.5.25; measured
-# on 1.5.30: in every order). So the flag never goes beside a first prompt. On Herdr `flakelab sessions
-# --start` sends the brief as the lane's first message (herdr_sessions.agy_brief); where no brief can be
-# sent (--here, a prompt among the words after --) the prompt wins and the lane starts without Remote
-# Control; on tmux the brief is typed once agy waits for input (tmux_brief). Change back when the flag
-# keeps -i's prompt: the flag on every start, the brief with -i.
+# on 1.5.30: in every order). So the flag never goes beside a first prompt. `flakelab sessions --start`
+# types the brief once agy waits for input (tmux_brief); where no brief can be typed (--here, a prompt
+# among the words after --) the prompt wins and the lane starts without Remote Control. Change back when
+# the flag keeps -i's prompt: the flag on every start, the brief with -i.
 PROMPT_FLAGS = ("-i", "--prompt-interactive")
 
 
 def lane_options(home=None):
     """flakelab.agy's options for a lane, as nix/home/tooling.nix writes them.
 
-    A file, not exported variables: Herdr starts a lane's launcher in its server's environment,
+    A file, not exported variables: tmux runs a lane's command in its server's environment,
     which no wrapper of flakelab sets.
     """
     try:
@@ -347,7 +346,7 @@ def argv(model=None, effort=None, prompt=None, conversation=None):
 
 
 def clean_env(cwd, keep_tmux=False):
-    """The caller's environment without its agent identity, as Herdr's launcher passes it on.
+    """The caller's environment without its agent identity, as the lane's agy gets it.
 
     PWD is the resolved folder that trust() listed: agy may take its workspace from PWD. PATH ends
     with flakelab.agy.lanePath's folders.
@@ -373,7 +372,7 @@ def conversation_process(procs, pid):
 
 
 def process(root, procs=None):
-    """The agy conversation process at or nearest below pid root (Herdr's launcher runs it as a child)."""
+    """The agy conversation process at or nearest below pid root."""
     procs = procs or session_map.Procs()
     if not root:
         return None
@@ -475,7 +474,7 @@ def turn(session, pid, procs):
 
 def sending(observed):
     """Mark the lane working before text goes in, so no reader takes the last turn's idle for the
-    next; the undo for a send Herdr refused. A hook that wrote since wins over both."""
+    next; the undo for a send that failed. A hook that wrote since wins over both."""
     session, pid, start = observed.get("session"), observed.get("pid"), observed.get("start")
     if not (session and pid and start is not None):
         return lambda: None
@@ -518,15 +517,15 @@ def launching(procs, root):
             and (script.parent == LIB or bool(STORE_LIB.fullmatch(str(script.parent)))))
 
 
-def observe(root, procs=None, pane=False):
+def observe(root, procs=None):
     """{state, session, pid, start} of the agy at or below pid root; exited without one.
 
-    pane: root is a tmux lane's pane process, which becomes agy by exec: starting until then.
+    root is a tmux lane's pane process, which becomes agy by exec: starting until then.
     """
     procs = procs or session_map.Procs()
     # Whether the pane still runs the launcher is read before agy is looked for: the launcher
     # execs agy, and in the other order an exec between the two reads matches neither.
-    starting = bool(pane and root and launching(procs, root))
+    starting = bool(root and launching(procs, root))
     pid = process(root, procs)
     if not pid:
         return {"state": "starting" if starting else "exited", "session": None, "pid": None}
@@ -541,63 +540,12 @@ def named(root, seconds):
     deadline, began = time.monotonic() + seconds, session_map.Procs().start(root)
     while True:
         procs = session_map.Procs()
-        observed = observe(root, procs, pane=True)
+        observed = observe(root, procs)
         if procs.start(root) != began:  # the pane's process ended, and its pid went to another
             observed = {"state": "exited", "session": None, "pid": None}
         if observed["state"] == "exited" or observed.get("session") or time.monotonic() >= deadline:
             return observed
         time.sleep(0.25)
-
-
-def follow(pid, on_identity, on_error, stopped):
-    """For Herdr's launcher: on_identity({session}) whenever its agy child holds a new conversation."""
-    def run():
-        previous = None
-        # A new conversation gets its id within 0.25 s of its first message; a switch is rarer.
-        while not stopped.wait(0.5 if previous is None else 2):
-            try:
-                observed = observe(pid)
-                if observed["state"] == "exited":
-                    return
-                if observed.get("session") and observed["session"] != previous:
-                    on_identity({"session": observed["session"]})
-                    previous = observed["session"]
-            except Exception as error:  # The lane runs on; the record keeps the error.
-                on_error(error)
-
-    thread = threading.Thread(target=run, name="agy-identity", daemon=True)
-    thread.start()
-    return thread
-
-
-def herdr_state(observed, terminal):
-    """The hooks' state, with what agy itself reports to Herdr: a dialog, and readiness before its first turn."""
-    status = terminal.get("status") if isinstance(terminal.get("status"), dict) else {}
-    if status.get("state") == "blocked":
-        return "waiting_for_approval" if status.get("kind") == "permission" else "waiting_for_input"
-    # No hook has run in this agy yet: a new or resumed agy waits for input once it reports idle.
-    if observed["state"] == "starting" and status.get("state") in ("idle", "done"):
-        return "idle"
-    return observed["state"]
-
-
-def herdr_type(core, row, text, native, turn=True):
-    """Paste text and press Enter in an idle agy's Herdr terminal; Herdr refuses one that shows a dialog.
-
-    Herdr's precondition takes idle or working only, and agy reports done after each turn
-    (measured, agy 1.5.28, herdr-core 0.1.22): idle is required only where agy reports it.
-    turn: the text starts a turn whose hooks replace the working mark; /exit runs none.
-    """
-    params = {"terminal": row["terminal"], "text": text}
-    if native.get("status") == "idle":
-        params["if"] = "idle"
-    undo = sending(native) if turn else (lambda: None)
-    try:
-        result = core.call("terminal.send", params)
-    except BaseException:
-        undo()
-        raise
-    return {"session": row.get("session"), "submitted": True, "started": result.get("started")}
 
 
 # ---------------------------------------------------------------------------
@@ -646,7 +594,7 @@ def tmux_lane(target):
         window, panes, pane, pid, mode, dead, mark, command = (line.split("\x1f", 7) + [""] * 8)[:8]
         if not mark.startswith("agy:") or dead == "1" or not lane_command(command) or not pid.isdigit():
             continue
-        observed, marked = observe(int(pid), procs, pane=True), mark.removeprefix("agy:")
+        observed, marked = observe(int(pid), procs), mark.removeprefix("agy:")
         if target not in (window, marked, observed.get("session")):
             continue
         if marked and observed.get("session") not in (None, marked):

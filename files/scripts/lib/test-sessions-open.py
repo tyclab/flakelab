@@ -30,8 +30,7 @@ class SessionsOpen(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.base / "state"),
                         PATH=f"{self.bin}:{SCRIPTS}:{os.environ['PATH']}", WSL_DISTRO_NAME="test",
                         FLAKELAB_BOOT_ID_FILE=str(self.boot), FLAKELAB_MACHINE_ID_FILE=str(self.base / "missing"),
-                        FLAKELAB_STATE_ROOT=str(self.base), FLAKELAB_PROC_ROOT=str(self.proc),
-                        FLAKELAB_SESSIONS_BACKEND="tmux")
+                        FLAKELAB_STATE_ROOT=str(self.base), FLAKELAB_PROC_ROOT=str(self.proc))
         for var in ("CLAUDECODE", "CODEX_THREAD_ID", "TMUX"):
             self.env.pop(var, None)
         self.stub("pgrep", 'cat "$HOME/pids-$2" 2>/dev/null')
@@ -148,7 +147,7 @@ class SessionsOpen(unittest.TestCase):
             "HOME", "PATH", "WSL_DISTRO_NAME", "FLAKELAB_STATE_ROOT", "FLAKELAB_PROC_ROOT",
             "FLAKELAB_BOOT_ID_FILE", "FLAKELAB_MACHINE_ID_FILE",
         )}
-        self.env.update(SHELL=shutil.which("sh"), TERM="xterm", FLAKELAB_SESSIONS_BACKEND="tmux")
+        self.env.update(SHELL=shutil.which("sh"), TERM="xterm")
         keys = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR",
                 "CLAUDE_SECURESTORAGE_CONFIG_DIR", "AWS_SESSION_TOKEN"]
         report = self.home / "restored-provider.json"
