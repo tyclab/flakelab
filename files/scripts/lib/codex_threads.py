@@ -8,7 +8,9 @@ send it a message or compact it without a keystroke, and stop one before its win
 closed.
 
     codex_threads.py start --cwd DIR [--model M] [--effort E] [--name N] [--trust]   # prompt on stdin
+    codex_threads.py ensure                                                          # the shared server runs
     codex_threads.py state [--deadline SECONDS] ID...
+    codex_threads.py shown [--deadline SECONDS] TITLE...
     codex_threads.py wait [--timeout SECONDS] ID
     codex_threads.py send ID                                                         # message on stdin
     codex_threads.py compact ID
@@ -31,6 +33,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import select
 import socket
 import subprocess
@@ -512,6 +515,16 @@ def connect_or_start():
     return Server()
 
 
+def ensure(_args):
+    """The shared server a Codex window connects to (--remote): Codex's own idempotent daemon
+    start where none runs yet."""
+    server = connect_or_start()
+    try:
+        return {"server": server.version}
+    finally:
+        server.close()
+
+
 def decision(projects, key):
     """trusted, untrusted, or None: an entry without one of the two words decides nothing."""
     entry = projects.get(key)
@@ -624,6 +637,44 @@ def state(args):
     return out
 
 
+# -- which conversation a window shows -----------------------------------------------------
+
+# A Codex TUI started with -c 'tui.terminal_title=["thread-id"]' titles its terminal with the id
+# of the conversation it shows, and changes it when the client switches to another: the whole id,
+# or its first 29 characters and "..." (the Herdr adapter, lib/herdr_codex.py, read it so).
+TITLE = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-(?:[0-9a-f]{12}|[0-9a-f]{5}\.\.\.))", re.I)
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def shown(args):
+    """The loaded conversation each terminal title names: the one whose id it is, or whose id
+    begins with its shortened form. Null for none or several, for a title that is no id, and for
+    every title when the loaded list is not answered by the deadline."""
+    deadline = Deadline(args.deadline) if args.deadline else None
+    out = [{"title": title, "session": None} for title in args.titles]
+    server = Server(deadline=deadline)
+    try:
+        loaded = [tid for tid in loaded_ids(server) if UUID.fullmatch(tid)]
+    except NoAnswer:
+        if deadline and deadline.over():
+            return out
+        raise
+    finally:
+        server.close()
+    for row in out:
+        match = TITLE.fullmatch(row["title"].strip())
+        if not match:
+            continue
+        want = match[1].lower()
+        if want.endswith("..."):
+            hits = {tid for tid in loaded if tid.lower().startswith(want[:-3])}
+        else:
+            hits = {tid for tid in loaded if tid.lower() == want}
+        if len(hits) == 1:
+            row["session"] = hits.pop()
+    return out
+
+
 # -- wait, messages, compaction ---------------------------------------------------------
 
 # What `flakelab sessions` reports for a Codex state, in the words it uses for every tool.
@@ -632,9 +683,17 @@ REPORTED = {"idle": "idle", "working": "working", "approval": "blocked", "questi
 
 
 def wait(args):
-    """Until the session is no longer working, or timeout seconds passed (state timeout)."""
+    """Until the session is no longer working, or timeout seconds passed (state timeout). The
+    timeout bounds the connection and every call too: an answer that arrives after it is not
+    reported, the state then is timeout with the last state read before (native, or null)."""
     deadline = Deadline(args.timeout) if args.timeout is not None else None
-    server = Server()
+    now = None
+    try:
+        server = Server(deadline=deadline)
+    except NoAnswer:
+        if deadline is not None and deadline.over():
+            return {"session": args.id, "state": "timeout", "native": None}
+        raise
     try:
         while True:
             try:
@@ -642,6 +701,10 @@ def wait(args):
             except RpcError as err:
                 if err.rpc_code == INVALID_REQUEST and args.id in str(err):
                     return {"session": args.id, "state": "absent", "native": "missing"}
+                raise
+            except NoAnswer:
+                if deadline is not None and deadline.over():
+                    return {"session": args.id, "state": "timeout", "native": now}
                 raise
             if now != "working":
                 return {"session": args.id, "state": REPORTED[now], "native": now}
@@ -653,9 +716,9 @@ def wait(args):
 
 
 def running_turn(server, tid):
-    """The id of the one running turn, read right before a steer; refused when not exactly one."""
-    listed = server.call("thread/turns/list", {"threadId": tid, "limit": 2, "sortDirection": "desc"})
-    turns = [turn for turn in server.need(listed, "data", "thread/turns/list", list)
+    """The id of the one running turn, read right before a steer from every turn the server
+    lists, page by page; refused when not exactly one."""
+    turns = [turn for turn in server.pages("thread/turns/list", {"threadId": tid, "sortDirection": "desc"})
              if isinstance(turn, dict) and turn.get("status") == "inProgress"]
     if len(turns) != 1 or not isinstance(turns[0].get("id"), str):
         raise Refusal(f"{tid} has {len(turns)} running turns; nothing was sent")
@@ -690,7 +753,11 @@ def send(args):
             raise type(err)(f"{err}; the message may have arrived and is not sent again") from None
     finally:
         server.close()
-    turn = result.get("turnId") or (result.get("turn") or {}).get("id")
+    found = result.get("turn")
+    turn = result.get("turnId") if method == "turn/steer" else (found.get("id") if isinstance(found, dict) else None)
+    if not isinstance(turn, str) or not turn:
+        # Answered without an error, so the server took the request; what it did is not said.
+        raise Refusal(f"{method}: the answer named no turn; the message may have arrived and is not sent again ({server.where()})")
     return {"session": args.id, "state": now, "sent": "steer" if method == "turn/steer" else "turn", "turn": turn}
 
 
@@ -856,6 +923,11 @@ def main(argv=None):
     p.add_argument("--deadline", type=float)
     p.add_argument("ids", nargs="+", metavar="ID")
     p.set_defaults(run=state)
+    sub.add_parser("ensure").set_defaults(run=ensure)
+    p = sub.add_parser("shown")
+    p.add_argument("--deadline", type=float)
+    p.add_argument("titles", nargs="+", metavar="TITLE")
+    p.set_defaults(run=shown)
     p = sub.add_parser("wait")
     p.add_argument("--timeout", type=float)
     p.add_argument("id", metavar="ID")

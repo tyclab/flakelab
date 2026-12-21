@@ -349,8 +349,10 @@ class FakeCodex:
             if params.get("sortDirection") == "desc":
                 turns.reverse()
             if isinstance(params.get("limit"), int):
-                turns = turns[: params["limit"]]
-            return {**sample, "data": turns}
+                return {**sample, "data": turns[: params["limit"]]}
+            # Without a limit, in pages like every other list (page_size).
+            data, cursor = self._page(turns, params)
+            return {**sample, "data": data, "nextCursor": cursor}
         if method == "thread/loaded/list":
             loaded = [tid for tid, t in self.threads.items() if t["state"] != "unloaded"]
             loaded, self.ghosts = self.ghosts + loaded, []

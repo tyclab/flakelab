@@ -656,7 +656,7 @@ class MessageTest(Case):
         self.fake.add_thread(T2, state="working")
         self.fake.threads[T2]["turns"].insert(0, ["other-running", "inProgress"])
         self.fake.threads[T2]["turns"].append(["second-running", "inProgress"])
-        for tid, text, code, word in ((T1, b"go", 1, "approval"), (T2, b"go", 1, "2 running turns"), (T1, b"  \n", 2, "empty")):
+        for tid, text, code, word in ((T1, b"go", 1, "approval"), (T2, b"go", 1, "3 running turns"), (T1, b"  \n", 2, "empty")):
             rc, out, err = self.send(tid, text)
             self.assertEqual((rc, out), (code, None))
             self.assertIn(word, err)
@@ -696,6 +696,107 @@ class MessageTest(Case):
         self.assertEqual(out["state"], "idle")
         rc, out, _ = self.run_helper("wait", "99999999-0000-7000-8000-000000000000")
         self.assertEqual(out["state"], "absent")
+
+    def test_wait_ends_at_its_timeout_even_inside_a_slow_answer(self):
+        # Review round 2 (T9): a 1.4 s thread/read must not report idle after a 1 s timeout.
+        self.fake.add_thread(T1)
+        self.fake.read_delays = {"1": 1.4}
+        rc, out, err = self.run_helper("wait", "--timeout", "1", T1, timeout=30)
+        self.assertEqual((rc, out), (0, {"session": T1, "state": "timeout", "native": None}), err)
+
+    def test_wait_that_times_out_names_the_last_state_it_read(self):
+        self.fake.add_thread(T2, state="working")
+        self.fake.read_delays = {"1": 0.6}
+        rc, out, err = self.run_helper("wait", "--timeout", "1", T2, timeout=30)
+        self.assertEqual((rc, out), (0, {"session": T2, "state": "timeout", "native": "working"}), err)
+
+    def test_a_timeout_on_the_first_answer_of_the_server_is_a_timeout(self):
+        self.fake.add_thread(T1)
+        self.fake.fail = {"initialize": ["silent"]}
+        began = time.monotonic()
+        rc, out, err = self.run_helper("wait", "--timeout", "1", T1, timeout=30)
+        self.assertEqual((rc, out), (0, {"session": T1, "state": "timeout", "native": None}), err)
+        self.assertLess(time.monotonic() - began, 4)
+
+    def test_two_running_turns_anywhere_in_the_list_refuse_a_steer(self):
+        # Review round 2 (T10): a completed turn between two running ones hid the older one.
+        self.fake.add_thread(T2, state="working")
+        self.fake.threads[T2]["turns"] = [["older-running", "inProgress"], ["between", "completed"], ["newest", "inProgress"]]
+        rc, out, err = self.send(T2)
+        self.assertEqual((rc, out), (1, None))
+        self.assertIn("2 running turns", err)
+        self.assertEqual(self.called("turn/steer"), [])
+
+    def test_running_turns_on_a_later_page_are_counted(self):
+        self.fake.add_thread(T2, state="working")
+        self.fake.threads[T2]["turns"] = [["older-running", "inProgress"], ["a", "completed"], ["b", "completed"], ["newest", "inProgress"]]
+        self.fake.page_size = 1
+        rc, out, err = self.send(T2)
+        self.assertEqual((rc, out), (1, None))
+        self.assertIn("2 running turns", err)
+        self.assertEqual(self.called("turn/steer"), [])
+        self.assertGreater(len(self.called("thread/turns/list")), 1, "every page was read")
+
+    def test_an_answer_that_names_no_turn_is_uncertain_and_never_resent(self):
+        self.fake.add_thread(T1)
+        self.fake.add_thread(T2, state="working")
+        for tid, method, plan in ((T1, "turn/start", "drop:turn"), (T2, "turn/steer", "drop:turnId")):
+            with self.subTest(method=method):
+                self.fake.fail = {method: [plan]}
+                rc, out, err = self.send(tid)
+                self.assertEqual((rc, out), (1, None))
+                self.assertIn("the answer named no turn; the message may have arrived and is not sent again", err)
+                self.assertEqual(len(self.called(method)), 1)
+
+
+class ShownTest(Case):
+    """shown: which loaded conversation a Codex TUI's terminal title names; ensure: the server a
+    Codex window connects to runs."""
+
+    def test_ensure_answers_with_the_running_server(self):
+        rc, out, err = self.run_helper("ensure")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(out), {"server"})
+        self.assertEqual(len(self.called("initialize")), 1)
+
+    TWIN_A, TWIN_B = "55555555-5555-7555-8555-555555500001", "55555555-5555-7555-8555-555555500002"
+
+    def test_full_and_shortened_ids_resolve_to_the_one_loaded_conversation(self):
+        for tid in (T1, T2, self.TWIN_A, self.TWIN_B):
+            self.fake.add_thread(tid)
+        self.fake.add_thread(T3, state="unloaded")
+        titles = [T1, T2[:29] + "...", self.TWIN_A[:29] + "...", "99999999-0000-7000-8000-000000000000", T3,
+                  "codex", "", T1.upper(), f"{T1} extra"]
+        rc, out, err = self.run_helper("shown", *titles)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, [{"title": title, "session": session} for title, session in zip(titles, [
+            T1, T2, None, None, None, None, None, T1, None])])
+        self.assertEqual(len(self.called("initialize")), 1, "one connection for all titles")
+
+    def test_the_loaded_list_is_read_to_its_end(self):
+        for tid in (T1, T2, T3):
+            self.fake.add_thread(tid)
+        self.fake.page_size = 1
+        rc, out, err = self.run_helper("shown", T3[:29] + "...")
+        self.assertEqual((rc, out), (0, [{"title": T3[:29] + "...", "session": T3}]), err)
+
+    def test_a_list_unanswered_by_the_deadline_names_no_one(self):
+        self.fake.add_thread(T1)
+        self.fake.fail = {"thread/loaded/list": ["silent"]}
+        began = time.monotonic()
+        rc, out, err = self.run_helper("shown", "--deadline", "1", T1, timeout=20)
+        self.assertEqual((rc, out), (0, [{"title": T1, "session": None}]), err)
+        self.assertLess(time.monotonic() - began, 4)
+
+    def test_a_server_that_cannot_be_reached_is_an_error(self):
+        self.fake.fail = {"initialize": ["silent"]}
+        rc, out, err = self.run_helper("shown", "--deadline", "1", T1, timeout=20)
+        self.assertEqual((rc, out), (1, None))
+        self.assertIn("initialize", err)
+        self.fake.stop()
+        rc, out, err = self.run_helper("shown", T1)
+        self.assertEqual((rc, out), (1, None))
+        self.assertIn("does not answer", err)
 
 
 class CloseTest(Case):
