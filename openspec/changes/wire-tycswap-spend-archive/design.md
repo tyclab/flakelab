@@ -21,7 +21,7 @@
 
 - Export `TYCSWAP_SPEND_ARCHIVE_DIR` cleanly across service (`app` branch only), login shells
   (`home.sessionVariables`), and non-login zsh subshells (`programs.zsh.envExtra`) strictly when
-  `cfg.installTycswap && cfg.stateRoot != null && cfg.stateTranscripts`.
+  `cfg.installTycswap`, an absolute `cfg.stateRoot` and `cfg.stateTranscripts`.
 - Prevent stale environment inheritance after disabling transcript sync and safely quote paths with
   spaces or systemd `%` specifiers (`%%`).
 - Keep `tycswap` free of `FLAKELAB_*` naming coupling.
@@ -35,29 +35,34 @@
 
 ## Decisions
 
-1. **Compute `spendArchiveEnabled` independently of `app` and `on`.**
-   Define `spendArchiveEnabled = cfg.installTycswap && cfg.stateRoot != null && cfg.stateRoot != "" && cfg.stateTranscripts;`:
-   - Inside `flakelab-tycswap-app.Service.Environment` (only inside `lib.optionalAttrs app`), append
-     `lib.optional spendArchiveEnabled "TYCSWAP_SPEND_ARCHIVE_DIR=${builtins.replaceStrings ["%"] ["%%"] cfg.stateRoot}"`
-     (with proper systemd quoting if whitespace is present) alongside `TYCSWAP_AUTO_MANAGED_BY`.
-   - Set `home.sessionVariables = lib.mkIf spendArchiveEnabled { TYCSWAP_SPEND_ARCHIVE_DIR = cfg.stateRoot; };`
-     in `nix/home/tycswap.nix` (using an explicit assertion or merge check if an overlay already
-     defines `sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR` conflictingly).
-   - Export `TYCSWAP_SPEND_ARCHIVE_DIR` in `nix/home/zsh.nix`'s `programs.zsh.envExtra` when
-     `spendArchiveEnabled` (properly shell-quoted via `lib.escapeShellArg`), and unset it in
-     `flakelab-tycswap-app.Service.UnsetEnvironment` (or clean stale systemd user-manager env)
-     when `!spendArchiveEnabled` so a prior inherited value never leaks into a disabled host.
+1. **One gate, `spendArchiveEnabled`, in `nix/home/tycswap.nix`, independent of `app` and `on`:**
+   `cfg.installTycswap && cfg.stateRoot != null && lib.hasPrefix "/" cfg.stateRoot && cfg.stateTranscripts`.
+   `tycswap`'s `internal/spend` takes the archive only as an absolute path and reads `claude/`,
+   `codex/` and `agy/` below it, the trees the state sync writes, so the value is `stateRoot` itself
+   and an empty or relative `stateRoot` exports nothing.
+   - The app unit (only inside `lib.optionalAttrs app`) appends
+     `lib.replaceStrings [ "%" ] [ "%%" ] (builtins.toJSON "TYCSWAP_SPEND_ARCHIVE_DIR=${cfg.stateRoot}")`
+     after `TYCSWAP_AUTO_MANAGED_BY`: always quoted, as nixpkgs' `systemd-lib.nix` writes
+     `Environment=`, since Home Manager writes the value as is and systemd splits an unquoted entry
+     at whitespace; `%%` because systemd expands specifiers before it unquotes.
+   - Without the gate the app unit carries `UnsetEnvironment = [ "TYCSWAP_SPEND_ARCHIVE_DIR" ]`, so a
+     value the user manager carries (an `import-environment` from an old shell) never reaches it.
+   - `home.sessionVariables` and `programs.zsh.envExtra` (`lib.escapeShellArg`) are set in the same
+     module under `lib.mkIf spendArchiveEnabled`: `envExtra` is `types.lines` and merges with
+     `nix/home/zsh.nix`'s, so the gate is written once instead of in two modules.
+   - An overlay's `flakelab.sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR` fails an assertion naming it:
+     merged into `home.sessionVariables` it would either conflict with flakelab's value or export
+     the archive where the policy is off.
 
-2. **Document old shells and test effective runtime environment.**
+2. **Old shells and the running app.**
    Existing interactive shells opened before activation retain their prior environment until a
-   fresh login (`docs/agents/provisioning.md:33-35`). `flakelab-tycswap-app.service` does not use
-   `neverRestartedByActivation`, so Home Manager activation refreshes the daemon automatically.
+   fresh login (`docs/agents/provisioning.md`). `flakelab-tycswap-app.service` does not use
+   `neverRestartedByActivation`, so Home Manager activation restarts it when its unit changes.
 
 ## Risks / Trade-offs
 
-- **Overlay conflict on `sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR`:** _Mitigation:_ detect or
-  document explicit precedence in `nix/checks.nix` rather than silently overwriting a conflicting
-  value.
-- **Unmigrated `tycswap` binary:** `tycswap` releases predating `spend-ingestion` simply ignore
-  `TYCSWAP_SPEND_ARCHIVE_DIR`; end-to-end verification requires a `tycswap` pin carrying
-  `spend-ingestion` and a refreshed service process.
+- **Overlay conflict on `sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR`:** _Mitigation:_ the assertion
+  above, held by `checks.tycswap-spend-archive`.
+- **Unmigrated `tycswap` binary:** `tycswap` releases without `spend-ingestion` and
+  `spend-pace-dashboard` ignore `TYCSWAP_SPEND_ARCHIVE_DIR`; end-to-end verification needs a pin
+  carrying both and a refreshed service process.

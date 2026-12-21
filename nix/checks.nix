@@ -2923,6 +2923,118 @@ in
       touch $out
     '';
 
+  # tycswap's spend view reads the transcript archive at TYCSWAP_SPEND_ARCHIVE_DIR, the state
+  # root: in the app unit, the session variables and .zshenv only with installTycswap, an
+  # absolute stateRoot and stateTranscripts. Without them the app unsets an inherited value.
+  tycswap-spend-archive =
+    let
+      inherit (nixpkgs) lib;
+      ext =
+        attrs: self.nixosConfigurations.default.extendModules { modules = [ { flakelab = attrs; } ]; };
+      hmOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
+      appOf = sys: (hmOf sys).systemd.user.services.flakelab-tycswap-app.Service;
+      unitOf = sys: (hmOf sys).xdg.configFile."systemd/user/flakelab-tycswap-app.service".source;
+      root = "/srv/flakelab state/100% done";
+      archive = {
+        stateRoot = root;
+        stateTranscripts = true;
+      };
+      entry = ''"TYCSWAP_SPEND_ARCHIVE_DIR=/srv/flakelab state/100%% done"'';
+      line = "export TYCSWAP_SPEND_ARCHIVE_DIR=${lib.escapeShellArg root}";
+      inShells =
+        sys:
+        ((hmOf sys).home.sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR or null) == root
+        && builtins.elem line (lib.splitString "\n" (hmOf sys).programs.zsh.envExtra);
+      inNoShell =
+        sys:
+        !((hmOf sys).home.sessionVariables ? TYCSWAP_SPEND_ARCHIVE_DIR)
+        && !(lib.hasInfix "TYCSWAP_SPEND_ARCHIVE_DIR" (hmOf sys).programs.zsh.envExtra);
+      unsetInApp =
+        sys:
+        !(lib.any (lib.hasInfix "TYCSWAP_SPEND_ARCHIVE_DIR") (appOf sys).Environment)
+        && (appOf sys).UnsetEnvironment == [ "TYCSWAP_SPEND_ARCHIVE_DIR" ];
+      named =
+        sys:
+        lib.any (a: !a.assertion && lib.hasInfix "TYCSWAP_SPEND_ARCHIVE_DIR" a.message)
+          (hmOf sys).assertions;
+      app = ext (archive // { tycswapAppPort = 7337; });
+      managedApp = ext (
+        archive
+        // {
+          tycswapAppPort = 7337;
+          tycswapAutoSwitchInterval = "2min";
+        }
+      );
+      shellOnly = ext archive;
+      noTycswap = ext (archive // { installTycswap = false; });
+      noRoot = ext {
+        stateTranscripts = true;
+        tycswapAppPort = 7337;
+      };
+      relativeRoot = ext (
+        archive
+        // {
+          stateRoot = "flakelab-state";
+          tycswapAppPort = 7337;
+        }
+      );
+      noTranscripts = ext {
+        stateRoot = root;
+        tycswapAppPort = 7337;
+      };
+      overlaySet = ext (archive // { sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR = "/elsewhere"; });
+    in
+    # (a) The app with the timer off and on; the managed-by entry stays.
+    assert (appOf app).Environment == [ entry ] && (appOf app).UnsetEnvironment == [ ];
+    assert
+      (appOf managedApp).Environment == [
+        "TYCSWAP_AUTO_MANAGED_BY=flakelab-tycswap-autoswitch.timer"
+        entry
+      ];
+    assert inShells app && inShells managedApp;
+    # (b) No app unit, the shells still export it for the CLI.
+    assert !((hmOf shellOnly).systemd.user.services ? flakelab-tycswap-app);
+    assert inShells shellOnly;
+    # (c) to (e): without tycswap, an absolute stateRoot or stateTranscripts, nowhere.
+    assert inNoShell noTycswap && !((hmOf noTycswap).systemd.user.services ? flakelab-tycswap-app);
+    assert inNoShell noRoot && unsetInApp noRoot;
+    assert inNoShell relativeRoot && unsetInApp relativeRoot;
+    assert inNoShell noTranscripts && unsetInApp noTranscripts;
+    assert inNoShell self.nixosConfigurations.default;
+    # (g) The overlay cannot set it; flakelab's own setting passes its assertion.
+    assert named overlaySet;
+    assert !(named app);
+    # (f) The shells and systemd read the escaped value back as the root.
+    pkgs.runCommandLocal "flakelab-check-tycswap-spend-archive"
+      {
+        nativeBuildInputs = [ pkgs.systemd ];
+      }
+      ''
+        printf '%s\n' ${lib.escapeShellArg ((hmOf app).lib.shell.export "TYCSWAP_SPEND_ARCHIVE_DIR" root)} > session.sh
+        printf '%s\n' ${lib.escapeShellArg line} > zshenv
+        for f in ./session.sh ./zshenv; do
+          got=$(env -i ${pkgs.zsh}/bin/zsh -fc '. "$1"; print -r -- "$TYCSWAP_SPEND_ARCHIVE_DIR"' zsh "$f")
+          test "$got" = ${lib.escapeShellArg root}
+        done
+        grep -qxF 'Environment=${entry}' ${unitOf managedApp}
+        grep -qxF 'UnsetEnvironment=TYCSWAP_SPEND_ARCHIVE_DIR' ${unitOf noTranscripts}
+        # A user manager's verify needs a runtime directory. The same entry unquoted is what
+        # systemd would split: its rejection shows the verify ran.
+        export HOME="$TMPDIR/home" XDG_RUNTIME_DIR="$TMPDIR/run"
+        mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
+        sed 's|^Environment="\(TYCSWAP_SPEND_ARCHIVE_DIR=.*\)"$|Environment=\1|' ${unitOf managedApp} > unquoted.service
+        systemd-analyze --user verify --man=no ./unquoted.service > verify.log 2>&1 || true
+        grep -q 'Invalid environment assignment' verify.log
+        for unit in ${unitOf managedApp} ${unitOf noTranscripts}; do
+          systemd-analyze --user verify --man=no "$unit" > verify.log 2>&1 || true
+          if grep -i environment verify.log; then
+            echo "systemd rejects an environment line of $unit" >&2
+            exit 1
+          fi
+        done
+        touch $out
+      '';
+
   # The prompt's git segment is oh-my-zsh's git_prompt_info, which a theme
   # colours: rendered here with the configured one (synchronously; the prompt
   # itself fills it in asynchronously). An overlay's theme still wins.

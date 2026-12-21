@@ -2,8 +2,9 @@
 
 ## Why
 
-Token spend ingestion and the Spend & Pace dashboard now live in `tycswap` (`flakelab-tycswap-app`
-and CLI), so `tycswap` needs to know where the replicated transcript archive (`stateRoot`) resides
+Token spend ingestion and the Spend & Pace dashboard are moving into `tycswap` (its
+`spend-ingestion` and `spend-pace-dashboard` changes; the dashboard is `flakelab-tycswap-app`), so
+`tycswap` needs to know where the replicated transcript archive (`stateRoot`) resides
 when—and only when—transcript replication is enabled on the host (`flakelab.stateTranscripts = true`).
 Exporting `stateRoot` unconditionally when `stateTranscripts = false` (such as on a headless VM
 where transcripts never leave the host) would risk exposing stale leftover archive files against
@@ -12,21 +13,23 @@ variable.
 
 ## What Changes
 
-- Export `TYCSWAP_SPEND_ARCHIVE_DIR` strictly when `cfg.installTycswap && cfg.stateRoot != null &&
-cfg.stateTranscripts == true` across three distinct surfaces:
-  1. Appended to `flakelab-tycswap-app.service`'s `Environment` list ONLY inside the existing `app`
-     branch (`cfg.tycswapAppPort != null`), preserving `TYCSWAP_AUTO_MANAGED_BY` and escaping
-     spaces / systemd `%` specifiers safely.
-  2. Exported in `home.sessionVariables` (independent of `tycswapAppPort` / `tycswapAutoSwitchInterval`)
-     and `programs.zsh.envExtra` (`nix/home/zsh.nix`) so both login shells and non-login subshells /
-     tmux panes / manual `tycswap` invocations see it.
-- Omit `TYCSWAP_SPEND_ARCHIVE_DIR` whenever `installTycswap == false`, `stateRoot == null`, or
-  `stateTranscripts == false`, and explicitly handle clearing any stale inherited value in the
-  systemd user manager environment on disable so a previously active host that turns transcript
-  sync off does not leak the old path into restarted `flakelab-tycswap-app.service`.
-- Add comprehensive Nix evaluation checks in `nix/checks.nix` covering all combinations of
-  `installTycswap`, `tycswapAppPort`, `tycswapAutoSwitchInterval`, `stateRoot`, `stateTranscripts`,
-  spaces/`%` escaping, and conflicting overlay `sessionVariables`.
+- Export `TYCSWAP_SPEND_ARCHIVE_DIR=<stateRoot>` strictly when `cfg.installTycswap`, `cfg.stateRoot`
+  is an absolute path (tycswap ignores any other) and `cfg.stateTranscripts`, across three surfaces,
+  all set in `nix/home/tycswap.nix`:
+  1. `flakelab-tycswap-app.service`'s `Environment` list, inside the existing `app` branch
+     (`cfg.tycswapAppPort != null`), beside `TYCSWAP_AUTO_MANAGED_BY`; the entry is quoted and
+     C-escaped as NixOS writes `Environment=`, with `%` doubled for systemd's specifiers.
+  2. `home.sessionVariables` (independent of `tycswapAppPort` / `tycswapAutoSwitchInterval`) and
+     `programs.zsh.envExtra`, so login shells and non-login subshells, tmux panes and manual
+     `tycswap` runs see it.
+- Omit it everywhere otherwise, and give the app unit `UnsetEnvironment=TYCSWAP_SPEND_ARCHIVE_DIR`
+  so a value the systemd user manager still carries never reaches a restarted
+  `flakelab-tycswap-app.service`.
+- Refuse `flakelab.sessionVariables.TYCSWAP_SPEND_ARCHIVE_DIR` with an assertion: the variable is
+  flakelab's own, set by the policy above.
+- Add the flake check `tycswap-spend-archive` in `nix/checks.nix` covering `installTycswap`,
+  `tycswapAppPort`, `tycswapAutoSwitchInterval`, `stateRoot` (null, relative), `stateTranscripts`,
+  a path with spaces and `%`, and the overlay assertion.
 
 ## Capabilities
 
@@ -41,7 +44,10 @@ None.
 
 ## Impact
 
-- Nix: `nix/home/tycswap.nix`, `nix/home/zsh.nix`, `nix/checks.nix`.
-- Cross-repo: pairs with `tycswap`'s `spend-ingestion` change (harmless before `tycswap` reads
-  `TYCSWAP_SPEND_ARCHIVE_DIR`; end-to-end live proof requires a `tycswap` pin carrying
-  `spend-ingestion` and a refreshed `flakelab-tycswap-app.service`).
+- Nix: `nix/home/tycswap.nix`, `nix/checks.nix`.
+- Cross-repo: pairs with `tycswap`'s `spend-ingestion` change, whose `internal/spend` reads
+  `<dir>/claude/{projects,diverged}`, `<dir>/codex/{sessions,diverged}` and
+  `<dir>/agy/{conversations,diverged}`: the trees flakelab's state sync writes under `stateRoot`.
+  Harmless before a `tycswap` pin reads the variable; end-to-end live proof needs a pin carrying
+  `spend-pace-dashboard`, whose app reads it once at start, and a refreshed
+  `flakelab-tycswap-app.service`.
