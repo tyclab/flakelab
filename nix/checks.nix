@@ -1010,9 +1010,14 @@ in
         echo '{"env":{"MY_VAR":"mine"}}' > "$settings"
         bash -euo pipefail ${entryEarlier}
         jq -e '.env | .MY_VAR == "mine" and .WHATSAPP_MCP_DIR == "/example/whatsapp-mcp-server" and .PLAYWRIGHT_MCP_EXTENSION == "true"' "$settings" > /dev/null
-        jq -e '.statusLine.command | test("/statusbar/\\*/ \\| sort -V \\| tail -1\\)statusline-command\\.sh\"$")' "$settings" > /dev/null
+        echo "the statusline keeps the session's model and effort selection, then runs the plugin"
+        jq -e '.statusLine | (.command | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$")) and (has("refreshInterval") | not)' "$settings" > /dev/null
+        script=$(jq -r '.statusLine.command' "$settings")
+        grep -q -e '-claude_selection\.py$' "$script"
+        grep -q 'statusline-command.sh"$' "$script"
+        if grep -q tycswap "$script"; then exit 1; fi
 
-        echo "with the auto-switch timer the statusline also feeds tycswap and refreshes every 15 s, and the hook and the observed tick journal their events; without it, the plugin alone again"
+        echo "with the auto-switch timer the statusline also feeds tycswap and refreshes every 15 s, and the hook and the observed tick journal their events; without it, the selection and the plugin again"
         bash -euo pipefail ${entryObserving}
         jq -e '.statusLine.command | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$")' "$settings" > /dev/null
         jq -e '.statusLine.refreshInterval == 15' "$settings" > /dev/null
@@ -1024,7 +1029,7 @@ in
         jq -e '[.hooks.Notification[].hooks[].command] | any(test("/bin/tycswap auto --once --json 2>&1 \\| /nix/store/[^/ ]+/bin/systemd-cat -t flakelab-tycswap-hook \\|\\| true$"))' "$settings" > /dev/null
         grep -q 'statusline-command.sh"$' "$script"
         bash -euo pipefail ${entryEarlier}
-        jq -e '.statusLine | (.command | test("statusline-command\\.sh\"$")) and (has("refreshInterval") | not)' "$settings" > /dev/null
+        jq -e '.statusLine | (.command | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$")) and (has("refreshInterval") | not)' "$settings" > /dev/null
         bash -euo pipefail ${entryLater}
         jq -e --argjson b "$base" '.env | keys == ($b + ["MY_VAR"] | sort)' "$settings" > /dev/null
         jq -e 'has("statusLine") | not' "$settings" > /dev/null

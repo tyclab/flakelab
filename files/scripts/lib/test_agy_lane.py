@@ -444,6 +444,30 @@ class Send(Base):
         undo()
         self.assertEqual(json.loads(agy_lane.state_file(SID, 80, 8000).read_text())["event"], "PreInvocation")
 
+    def test_a_hook_that_writes_while_the_undo_runs_still_wins(self):
+        """The undo's look and its write are one step for the hook writer: a PreInvocation that lands
+        between them is never overwritten by the old Stop."""
+        native = self.native()
+        before = agy_lane.state_file(SID, 80, 8000).read_bytes()
+        undo = agy_lane.sending(native)
+        real_replace, writers = os.replace, []
+
+        def replace(source, target):
+            # The undo putting the old Stop back: agy's PreInvocation arrives right then.
+            if not writers and Path(source).read_bytes() == before:
+                writer = threading.Thread(target=agy_lane.record, args=(SID, 80, 8000, "working", "PreInvocation"))
+                writers.append(writer)
+                writer.start()
+                writer.join(0.5)
+            return real_replace(source, target)
+
+        with patch.object(agy_lane.os, "replace", side_effect=replace):
+            undo()
+        for writer in writers:
+            writer.join(5)
+        self.assertEqual(len(writers), 1, "the undo wrote the old state back")
+        self.assertEqual(json.loads(agy_lane.state_file(SID, 80, 8000).read_text())["event"], "PreInvocation")
+
 
 class Tmux(Base):
     def command(self):
@@ -734,6 +758,140 @@ class Tmux(Base):
                 patch.object(agy_lane.time, "sleep"), patch.object(agy_lane.time, "monotonic", side_effect=lambda: next(clock)), \
                 patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(agy_lane.tmux_close(SID), 0)
+
+
+class Typing(Tmux):
+    """A message or a first prompt pasted into an idle agy lane, and the look before its Enter."""
+
+    def shown(self, text, cursor_at=None):
+        """agy's box showing text as typed, wrapped by the caller with \\n; the cursor after it."""
+        rows = text.split("\n")
+        body = "\n  ".join(rows)
+        if cursor_at is None:
+            body += CURSOR
+        else:
+            body = body[:cursor_at] + CURSOR + body[cursor_at:]
+        return f"reply\n{RULE}\n> {body}\n{RULE}\n                auto · low\n"
+
+    def idle_agy(self):
+        self.agy(80)
+        self.proc.add(os.getpid(), "python3", 80)
+        with patch("sys.stdout", new_callable=io.StringIO):
+            agy_lane.hook(io.StringIO(json.dumps({"hookEventName": "Stop", "conversationId": SID, "fullyIdle": True})))
+
+    def typed(self, run, *screens, during=None):
+        """run() against an idle agy lane: its result or refusal, what was pasted and every key sent."""
+        self.idle_agy()
+        pasted, sent = [], []
+        with self.tmux(self.lane(), *screens), \
+                patch.object(agy_lane, "paste", side_effect=lambda pane, text: pasted.append(text)), \
+                patch.object(agy_lane, "keys", side_effect=lambda pane, *words: sent.append(words)), \
+                patch.object(agy_lane.time, "sleep", side_effect=during):
+            try:
+                result = run()
+            except Refusal as error:
+                result = error
+        return result, pasted, sent
+
+    def test_enter_follows_only_while_agy_still_holds_the_conversation(self):
+        def lock_lost(_):  # agy drops the conversation's presence lock while the text is in its box
+            (self.proc.root / "80/fd/3").unlink(missing_ok=True)
+
+        result, pasted, sent = self.typed(lambda: agy_lane.tmux_send(SID, "hello there"),
+                                          EMPTY, self.shown("hello there"), during=lock_lost)
+        self.assertIsInstance(result, Refusal)
+        self.assertRegex(str(result), "Enter was not sent")
+        self.assertEqual((pasted, sent), (["hello there"], []))
+
+    def test_spaces_inside_the_text_must_read_back_and_only_wrapping_is_ignored(self):
+        for text, box in (("a b c", "abc"), ("a  b", "a b"), ("ab", "a b"), ("hello there", "hello the")):
+            with self.subTest(text=text, box=box):
+                shutil.rmtree(self.proc.root, ignore_errors=True)
+                result, _, sent = self.typed(lambda: agy_lane.tmux_send(SID, text), EMPTY, self.shown(box))
+                self.assertIsInstance(result, Refusal)
+                self.assertEqual(sent, [])
+        long = "hello there and a long draft that wraps"
+        for text, box in ((long, "hello there and a long\ndraft that wraps"),  # agy wraps at a space
+                          ("abcdefgh", "abcd\nefgh"),  # mid-word
+                          ("line one\nline two", "line one\nline two"),
+                          ("brief ✓ " + "word " * 3, "brief ✓ word word\nword")):
+            with self.subTest(text=text, box=box):
+                shutil.rmtree(self.proc.root, ignore_errors=True)
+                result, _, sent = self.typed(lambda: agy_lane.tmux_send(SID, text), EMPTY, self.shown(box))
+                self.assertEqual(result, {"session": SID, "window": "@20", "submitted": True})
+                self.assertEqual(sent, [("Enter",)])
+
+    def test_trailing_whitespace_is_not_typed(self):
+        # A prompt file's last line break and a trailing space: agy's cursor would stand after them.
+        for text in ("first ✓\n", "brief ✓ " + "word " * 3, "a b \n\n"):
+            with self.subTest(text=text):
+                shutil.rmtree(self.proc.root, ignore_errors=True)
+                result, pasted, sent = self.typed(lambda: agy_lane.tmux_send(SID, text), EMPTY, self.shown(text.rstrip()))
+                self.assertEqual(result, {"session": SID, "window": "@20", "submitted": True})
+                self.assertEqual((pasted, sent), ([text.rstrip()], [("Enter",)]))
+
+    def test_enter_needs_the_cursor_right_after_the_text(self):
+        for box, cursor_at in (("hello there", 5), ("hello there", 0), ("brief ✓ x", 6)):
+            with self.subTest(box=box, cursor_at=cursor_at):
+                shutil.rmtree(self.proc.root, ignore_errors=True)
+                result, _, sent = self.typed(lambda: agy_lane.tmux_send(SID, box), EMPTY, self.shown(box, cursor_at))
+                self.assertIsInstance(result, Refusal)
+                self.assertEqual(sent, [])
+
+    def brief(self, expect=f"80:8000:{SID}", text="first ✓"):
+        out = io.StringIO()
+        with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(text.encode()))), patch("sys.stdout", out):
+            code = agy_lane.main(["tmux", "brief", "@20", "5", "--expect", expect])
+        return code, out.getvalue()
+
+    def test_the_first_prompt_goes_only_to_the_agy_and_conversation_the_start_saw(self):
+        result, pasted, sent = self.typed(self.brief, EMPTY, self.shown("first ✓"))
+        self.assertEqual(result[0], 0)
+        self.assertEqual(json.loads(result[1]), {"session": SID, "window": "@20", "submitted": True})
+        self.assertEqual((pasted, sent), (["first ✓"], [("Enter",)]))
+        for expect in ("80:7999:" + SID, "81:8000:" + SID, f"80:8000:{OTHER}"):
+            with self.subTest(expect=expect):
+                shutil.rmtree(self.proc.root, ignore_errors=True)
+                result, pasted, sent = self.typed(lambda: self.brief(expect), EMPTY, self.shown("first ✓"))
+                self.assertIsInstance(result, Refusal)
+                self.assertEqual((pasted, sent), ([], []))
+
+    def test_a_first_prompt_whose_agy_was_replaced_or_lost_its_conversation_is_not_entered(self):
+        def replaced(_):  # another agy on the same pid while the prompt is in the box
+            shutil.rmtree(self.proc.root / "80")
+            self.proc.add(80, "agy", 1, exe="/home/u/.local/bin/agy", argv=("agy",), cwd=str(self.base),
+                          fds=[f"{self.cli}/presence/{SID}.lock"], start=9999)
+
+        def lock_lost(_):
+            (self.proc.root / "80/fd/3").unlink(missing_ok=True)
+
+        for during in (replaced, lock_lost):
+            with self.subTest(during=during.__name__):
+                shutil.rmtree(self.proc.root, ignore_errors=True)
+                result, pasted, sent = self.typed(self.brief, EMPTY, self.shown("first ✓"), during=during)
+                self.assertIsInstance(result, Refusal)
+                self.assertEqual((pasted, sent), (["first ✓"], []))
+        shutil.rmtree(self.proc.root, ignore_errors=True)
+        self.agy(80, session=None)  # the conversation is gone before the prompt is typed
+        with self.tmux(self.lane(), EMPTY), patch.object(agy_lane, "paste") as paste, \
+                patch.object(agy_lane.time, "sleep"), self.assertRaises(Refusal):
+            self.brief()
+        paste.assert_not_called()
+
+    def test_a_slash_command_is_never_a_first_prompt(self):
+        result, pasted, sent = self.typed(lambda: self.brief(text="/compact"), EMPTY)
+        self.assertIsInstance(result, Refusal)
+        self.assertRegex(str(result), "slash command")
+        self.assertEqual((pasted, sent), ([], []))
+
+    def test_a_brief_without_the_process_it_is_for_is_a_usage_error(self):
+        with patch("sys.stderr", new_callable=io.StringIO), patch("sys.stdin", io.StringIO("go")), \
+                patch.object(agy_lane, "tmux", side_effect=AssertionError("no tmux for a usage error")):
+            for words in (["tmux", "brief", "@20", "5"], ["tmux", "brief", "@20", "5", "--expect", "80:8000"],
+                          ["tmux", "brief", "@20", "5", "--expect", "x:8000:" + SID],
+                          ["tmux", "brief", "@20", "5", "--expect", "80:8000:not-a-uuid"]):
+                with self.subTest(words=words):
+                    self.assertEqual(agy_lane.main(words), 2)
 
 
 class Cli(Base):

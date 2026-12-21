@@ -108,7 +108,10 @@ class SessionsOpen(unittest.TestCase):
         self.stub("tmux", f'exec {shlex.quote(native)} -S {shlex.quote(sock)} "$@"')
         self.stub("codex", "exec sleep 60")
         answer = json.dumps(dict(session=SID, finished=True, state="idle", reasons=[], cwd=self.cwd))
-        self.stub("codex-helper", f"printf '%s\\n' {shlex.quote(answer)}")
+        # The shared server has SID loaded: the title naming it names that conversation.
+        shown = json.dumps([dict(title=SID, session=SID)])
+        self.stub("codex-helper", f'case "$1" in shown) printf "%s\\n" {shlex.quote(shown)};; '
+                                  f'*) printf "%s\\n" {shlex.quote(answer)};; esac')
         self.env["FLAKELAB_CODEX_THREADS"] = str(self.bin / "codex-helper")
 
         def tmux(*args):
@@ -117,9 +120,14 @@ class SessionsOpen(unittest.TestCase):
 
         self.addCleanup(lambda: subprocess.run([str(self.bin / "tmux"), "kill-server"], env=self.env,
                                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        # flakelab's Codex window command, titled with the conversation it shows as Codex titles itself.
+        command = (f"exec python3 {shlex.quote(str(SCRIPTS))}/lib/session_common.py exec -- codex --remote "
+                   f"unix://{self.home}/.codex/app-server-control/app-server-control.sock "
+                   f"-c 'tui.terminal_title=[\"thread-id\"]' resume {SID}")
         wid = tmux("-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{window_id}",
-                   "-s", "agents", "-c", self.cwd, "codex resume " + SID)
+                   "-s", "agents", "-c", self.cwd, command)
         tmux("set-option", "-w", "-t", "agents:" + wid, "@flakelab_session", SID)
+        tmux("select-pane", "-t", "agents:" + wid, "-T", SID)
         tmux("new-window", "-d", "-t", "agents", "sleep 60")
         tmux("new-session", "-d", "-t", "agents", "-s", "agents-view")
         server = tmux("display-message", "-p", "-t", "agents-view", "#{pid}")

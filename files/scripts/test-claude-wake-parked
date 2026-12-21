@@ -22,7 +22,7 @@ export HOME="${BASE}/home" XDG_RUNTIME_DIR="${BASE}/run" FLAKELAB_TYCSWAP_ROOT="
 unset CLAUDE_CONFIG_DIR XDG_DATA_HOME
 mkdir -p "${HOME}/.claude/sessions" "$XDG_RUNTIME_DIR"
 # The stub pane shows typed text in its input box (line 3 of a screen) unless <pane>.swallow exists;
-# <pane>.ontype runs once text is typed; <pane>.restore is its window's @flakelab_restore_input.
+# <pane>.ontype runs once text is typed.
 cat > "${STUBS}/tmux" <<'STUB'
 #!/usr/bin/env zsh
 case "$1" in
@@ -43,8 +43,6 @@ case "$1" in
     else
       rm -f "${PANE_DIR}/${n}.typed"
     fi ;;
-  show-options) cat "${PANE_DIR}/${@[-2]#%}.restore" 2>/dev/null ;;
-  set-option) print -r -- "$*" >> "${TMUX_LOG}"; [[ "$3" == -u ]] && rm -f "${PANE_DIR:?}/${5#%}.restore" ;;
   *) exit 1 ;;
 esac
 STUB
@@ -52,7 +50,7 @@ STUB
 export REAL_PYTHON="$(command -v python3)"
 cat > "${STUBS}/python3" <<'STUB'
 #!/usr/bin/env zsh
-if [[ "$1" == */lib/claude_inbox.py && "$2" == send ]]; then
+if [[ "$1" == */lib/claude_inbox.py && "$2" == send && ! -e "${PANE_DIR}/inbox.real" ]]; then
   shift 2
   print -r -- "$* <$(cat)>" >> "$INBOX_LOG"
   [[ -r "${PANE_DIR}/inbox.fail" ]] && { cat "${PANE_DIR}/inbox.fail" >&2; exit 1 }
@@ -64,7 +62,11 @@ STUB
 cat > "${STUBS}/tycswap" <<'STUB'
 #!/usr/bin/env zsh
 case "$1 $2" in
-  "status --json") [[ -r "${STATUS_JSON}" ]] && cat "${STATUS_JSON}" || exit 1 ;;
+  "status --json")
+    # <status>.after runs at every read after the first of a run: what changes nearest a delivery.
+    if [[ -e "${STATUS_JSON}.after" && -e "${STATUS_JSON}.read" ]]; then zsh "${STATUS_JSON}.after"; fi
+    : > "${STATUS_JSON}.read"
+    [[ -r "${STATUS_JSON}" ]] && cat "${STATUS_JSON}" || exit 1 ;;
   "config list") print -r -- "autoswitch.fiveHourThreshold    90"; print -r -- "autoswitch.sevenDayThreshold    97             (default)"; print -r -- "autoswitch.modelThreshold       95             (default)" ;;
   *) exit 1 ;;
 esac
@@ -133,7 +135,8 @@ print -rl -- "● Working on it." "  ⎿  You've hit your 5-hour limit · resets
 for n in {1..14}; do proc $(( 1100 + n )) "$CV" "" "PATH=/bin"; done
 print -rl -- "%1 0 claude 1101" "%2 0 claude 1102" "%3 0 claude 1103" "%4 0 codex 1104" "%5 0 2.1.325 1105" "%6 0 claude 1106" "%7 0 claude 1107" \
   "%8 0 claude 1108" "%9 0 claude 1109" "%10 1 claude 1110" "%11 0 claude 1111" "%12 0 claude 1112" "%13 0 claude 1113" "%14 0 claude 1114" > "${PANES}/list"
-run() { OUT="$("$CMD" 2>&1)"; RC=$?; SENT="$(cat "$TMUX_LOG" 2>/dev/null)"; }
+run() { rm -f "${STATUS_JSON}.read"; OUT="$("$CMD" 2>&1)"; RC=$?; SENT="$(cat "$TMUX_LOG" 2>/dev/null)"; }
+hold() { mkdir -p "${FLAKELAB_WAKE_STATE}/holds"; print -r -- "$2" > "${FLAKELAB_WAKE_STATE}/holds/$(sid_of "$1")" }
 
 print -r -- "the live account has 5-hour and weekly room, Fable spent"
 status 4 88 100
@@ -358,19 +361,35 @@ proc 4300 "$CV" "" "PATH=/bin"
 said 4300 "11111111-1111-4111-8111-111111111111"
 screen 43 "❯ " "${PARKED[@]}"
 print -r -- "%43 0 claude 4300" > "${PANES}/list"
-print -r -- "11111111-1111-4111-8111-111111111111" > "${PANES}/43.restore"
+hold 4300 "11111111-1111-4111-8111-111111111111"
 : > "$TMUX_LOG"
 run
 check "is not woken while it has had no input since flakelab restored it" "$SENT" ""
 contains "and says so" "$OUT" "held %43"
-print -r -- none > "${PANES}/43.restore"
-rm -f "${HOME:?}/.claude/projects/-work/$(sid_of 4300).jsonl"
+mv "${HOME}/.claude/projects/-work/$(sid_of 4300).jsonl" "${BASE}/4300.jsonl"
+run
+check "nor when its transcript cannot be read: an unknown input keeps the hold" "$SENT" ""
+[[ -e "${FLAKELAB_WAKE_STATE}/holds/$(sid_of 4300)" ]] && ok "and the hold stays" || bad "and the hold stays"
+hold 4300 none
+jq -nc '{type:"assistant", message:{stop_reason:"end_turn", content:[]}}' > "${HOME}/.claude/projects/-work/$(sid_of 4300).jsonl"
 run
 check "nor when it had no input at all" "$SENT" ""
+mv "${BASE}/4300.jsonl" "${HOME}/.claude/projects/-work/$(sid_of 4300).jsonl"
 said 4300 "22222222-2222-4222-8222-222222222222"
 run
 contains "an explicit input since lifts the hold" "$SENT" "send-keys -t %43 Enter"
-[[ ! -e "${PANES}/43.restore" ]] && ok "and the hold is cleared" || bad "and the hold is cleared"
+[[ ! -e "${FLAKELAB_WAKE_STATE}/holds/$(sid_of 4300)" ]] && ok "and the hold is cleared" || bad "and the hold is cleared"
+
+print -r -- "a parked screen whose Claude is not idle by its registry"
+rm -rf "${FLAKELAB_WAKE_STATE:?}"
+proc 4600 "$CV" "" "PATH=/bin"
+registry 4600 busy
+screen 46 "❯ " "${PARKED[@]}"
+print -r -- "%46 0 claude 4600" > "${PANES}/list"
+: > "$TMUX_LOG"
+run
+check "nothing is typed into a Claude whose row says busy" "$SENT" ""
+contains "and it is said why" "$OUT" "not woken %46: native Claude is busy"
 
 print -r -- "changes between the typed line and Enter"
 rm -rf "${FLAKELAB_WAKE_STATE:?}"
@@ -423,6 +442,40 @@ print -r -- "Error: Claude inbox transport failed: [Errno 32] Broken pipe; outco
 run; run
 check "an outcome that is not known is never sent again in that window" "$(grep -c . "$INBOX_LOG")" "1"
 rm -f "${PANES:?}/inbox.fail"
+
+print -r -- "what changes nearest an inbox delivery"
+rm -rf "${FLAKELAB_WAKE_STATE:?}"
+proc 4700 "$CV" "" "PATH=/bin"
+registry 4700 idle "${BASE}/inbox.sock"
+screen 47 "❯ " "${PARKED[@]}"
+print -r -- "%47 0 claude 4700" > "${PANES}/list"
+print -r -- "${(q)REAL_PYTHON} -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"active\"][\"usage\"][\"fiveHour\"][\"pct\"]=99; json.dump(d,open(p,\"w\"))' ${(q)STATUS_JSON}" > "${STATUS_JSON}.after"
+: > "$TMUX_LOG"; : > "$INBOX_LOG"
+run
+check "no room any more by the delivery sends nothing" "$(<"$INBOX_LOG")" ""
+contains "and says so" "$OUT" "not woken %47: its session, store or room changed"
+status 4 88 100
+print -r -- "${(q)REAL_PYTHON} -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"active\"][\"number\"]=8; json.dump(d,open(p,\"w\"))' ${(q)STATUS_JSON}" > "${STATUS_JSON}.after"
+run
+check "nor another account by the delivery" "$(<"$INBOX_LOG")" ""
+status 4 88 100
+print -r -- "jq -nc '{type:\"user\", uuid:\"44444444-4444-4444-8444-444444444444\", message:{content:\"mine\"}}' >> ${(q)HOME}/.claude/projects/-work/$(sid_of 4700).jsonl" > "${STATUS_JSON}.after"
+run
+check "nor a manual input by the delivery" "$(<"$INBOX_LOG")" ""
+rm -f "${STATUS_JSON}.after"
+run
+contains "with nothing changed it is woken" "$(<"$INBOX_LOG")" "--expect 4700:470000 $(sid_of 4700) next"
+
+print -r -- "an inbox that takes no connection"
+rm -rf "${FLAKELAB_WAKE_STATE:?}"
+: > "${PANES}/inbox.real"
+registry 4700 idle "${BASE}/no-such-inbox.sock"
+: > "$INBOX_LOG"
+run
+contains "nothing was sent and it is said so" "$OUT" "not woken %47: Claude inbox socket is unavailable"
+contains "with no message sent" "$OUT" "no message sent"
+[[ ! -e "$(statefile 4700)" ]] && ok "so the next run may try again" || bad "so the next run may try again"
+rm -f "${PANES:?}/inbox.fail" "${PANES:?}/inbox.real"
 
 print -r -- ""
 print -r -- "${PASS} passed, ${FAIL} failed"
