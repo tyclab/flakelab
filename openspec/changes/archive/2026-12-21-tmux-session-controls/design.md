@@ -52,12 +52,16 @@ modules (`claude_lane.py`, `agy_lane.py`, `codex_threads.py`, `open_tab.py`, `se
      ledger (`count`, `last`, `steer`, kept in a window's `@flakelab_messages`) so `session_map.py`
      keeps message-edge provenance without Herdr. The per-lane lock is zsh's `zsystem flock` in
      `claude-sessions` and `claude-wake-parked`, its only takers, on one file per lane under
-     `$XDG_RUNTIME_DIR/flakelab-sessions`.
+     `$XDG_RUNTIME_DIR/flakelab-sessions`. A command holds one lane lock at a time, and a lane
+     whose lock another control holds is refused at once, nothing done.
    - `files/scripts/lib/claude_inbox.py`: native Claude Unix inbox client extracted from
      `herdr_claude.py:24-64,204-245` preserving single-registry-row lookup (resolving the actual
      profile registry at `claude-sessions:1425-1435`), owned direct socket check, peer UID/PID and
      process-start check, `next`/`now` priorities, explicit refusal when waiting for approval or
-     wrong ownership, and strict ban on keyboard retry after an uncertain post-submit error.
+     wrong ownership, and strict ban on keyboard retry after an uncertain post-submit error. A
+     failure before the first byte is written (no socket, a refused connection) says no message
+     was sent; from the write on, the outcome is unknown. The registries it searches include every
+     running Claude's own `CLAUDE_CONFIG_DIR`, so a custom profile the table shows is reachable.
    - `files/scripts/lib/codex_threads.py`: restore direct app-server `send`/`steer` (the thread's
      state decides for both, as in the Herdr adapter: `turn/start` idle, `turn/steer` with one
      `expectedTurnId` working), `compact` (`thread/compact/start` after second idle check),
@@ -70,22 +74,37 @@ modules (`claude_lane.py`, `agy_lane.py`, `codex_threads.py`, `open_tab.py`, `se
 2. **Safe unique targeting and consistent managed marks across CLI and web.**
    Ensure plain `--start`, prompted `--start`, restored views, and `web.py` launches (which go
    through `claude-sessions --start`) write complete `@flakelab_session` marks passing
-   launch-command verification: `claude:<id>` for every Claude start, `agy:`/`agy:<id>`, the bare
-   id for a prompted Codex start and `codex:` for a plain one, whose id stays unknown. Resolve a
-   target to one window by id or by the one mark naming it, refusing ambiguous, unmarked or missing
-   matches; check the native process by PID/start before typing; send Claude and Codex messages to
-   the conversation id through the native transport, so a thread switched inside a Codex client
-   does not redirect them. Keep `--close --force`/`--archive` refused for Claude and `agy`.
+   launch-command verification: `claude:<id>` for every Claude start whose conversation flakelab
+   gives (`--session-id`) or whose words name it (`--resume <id>`, `--session-id <id>`; a start
+   naming none, such as `--continue`, runs unmarked as typed), `agy:`/`agy:<id>`, and for Codex
+   the bare id of the conversation the window shows, `codex:` until it is known. Every Codex
+   window runs `session_common.py exec -- codex --remote <shared server> -c
+tui.terminal_title=["thread-id"]` with `CODEX_HOME`, so it gets the clean agent environment and
+   titles itself with its conversation; `codex_threads.py shown` resolves the title against the
+   server's loaded conversations, and the mark follows it, before a title a lane counting as the
+   conversation it resumes. A Codex mark counts only on a window of one pane running that command.
+   Resolve a target to one window by id or by the one mark naming it, refusing ambiguous, unmarked
+   or missing matches, and act on that window; a conversation two windows show is closed or
+   attached by naming each window. Check the native process by PID/start before typing; send
+   Claude and Codex messages to the conversation id through the native transport, only while a
+   window shows it. Keep `--close --force`/`--archive` refused for Claude and `agy`.
 
 3. **Harden `claude-wake-parked` and `agy` two-phase launch on `tmux` before cutover.**
    - `claude-wake-parked`: bind suppression and eligibility to `(session_id, pid, start_time)` rather
      than bare tmux pane ID, honor held restores (no automatic wake of a held session before
      explicit input), and re-check turn/login/reset state immediately before waking to prevent races
-     with manual sends.
+     with manual sends. A restore writes the hold (`<wake state>/holds/<id>`: the last explicit
+     input, `none`, or `unknown` without one transcript) before its window starts and is refused
+     when it cannot; only a known input that differs lifts it. The wake takes the lane lock before
+     its checks, wakes only a native process whose row says idle, and repeats every check after
+     the lock on both the inbox and the typed path.
    - `agy_lane.py`: with Remote Control on (agy then drops `-i`), start without the prompt, bind
      exact PID/start, wait for the empty safe prompt, type the first prompt once after the session
      ID appears, re-check pane state after paste and before Enter, and undo only unchanged working
-     markers; without Remote Control `-i` carries it. Reject a raw `--remote-control` beside a raw
+     markers; without Remote Control `-i` carries it. The second phase is bound to the PID, start
+     and conversation the first saw (`agy_lane.py tmux brief --expect`) under the lane lock. A typed
+     text loses its trailing whitespace, must read back exactly but for agy's wrapping, with the
+     cursor right after it, and Enter follows only while the same agy holds the same conversation. Reject a raw `--remote-control` beside a raw
      `-i`, preserve idle `/compact`, and refuse `--steer` always: agy takes a message only while
      idle.
 
@@ -95,6 +114,9 @@ modules (`claude_lane.py`, `agy_lane.py`, `codex_threads.py`, `open_tab.py`, `se
    records, distinguish `shell` graph state from input readiness, and document/test both
    `session_map.py --json` (carrying `host`) and `web.py` `/api/agents` (`agent_explorer.py`
    projection) explicitly. Preserve standard, `sessions/*/projects`, and group profile discovery.
+   A window's caller and messages belong only to the agent its mark names (an unnamed mark: the
+   pane's own agent), the `agents` session's own pane row wins over grouped views, and a ledger
+   entry that is not an object is skipped.
 
 5. **Fix Windows Terminal socket propagation and test ownership.**
    The tab `claude-sessions --open` hands `open_tab.py` runs `tmux -S <socket> attach-session -t
@@ -102,8 +124,19 @@ modules (`claude_lane.py`, `agy_lane.py`, `codex_threads.py`, `open_tab.py`, `se
    unchanged); a WT failure removes the view, never the window. Keep title sanitization and
    hex-encoded argv, and port `test-herdr-claude.py` + `testdata/herdr/claude-input-paints.json`
    cases plus independent `test_session_map.py` / `test_agy_lane.py` registrations in `Makefile` and
-   `nix/checks.nix` now. `test-claude-selection.py` stays in `test-herdr-sessions`:
-   `claude_selection.py` serves only `herdr_claude.py`.
+   `nix/checks.nix` now. `test-claude-selection.py` runs in `test-claude-sessions`:
+   `claude_selection.py` records the statusline's selection on every backend, and `--save` reads
+   it.
+
+6. **Keep a session's login and selection across save and restore.**
+   `--save` records a session's profile, model, effort (Claude: the statusline's selection; Codex:
+   its rollout's last `turn_context`; agy: its arguments) and its window's caller, and a restore
+   gives them back. Only a retired tycswap run/env profile (a folder directly under the store's
+   `sessions/`) resumes on the default login, its transcript copied there; any other profile keeps
+   its `CLAUDE_CONFIG_DIR`, and duplicates are dropped by the login a session resumes on. A lane
+   start drops only what tycswap itself does not count as a choice (`startOverride`): the Fable
+   store, a Mythos login folder or a per-session link, in tycswap's store as `GetBackupRoot`
+   resolves it.
 
 ## Risks / Trade-offs
 
@@ -111,5 +144,6 @@ modules (`claude_lane.py`, `agy_lane.py`, `codex_threads.py`, `open_tab.py`, `se
   format from `claude-sessions` text snapshots (`claude-sessions:811-843`). _Mitigation:_ preserve
   old saves read-only during migration, inventory full metadata (ID, cwd, login/home, model,
   effort, caller, held status) in `withdraw-herdr-and-terminal`, and never auto-wake held restores.
+  A tmux `--save` holds the same but the hold: a restore writes a fresh one.
 - **Tycswap `add-no-start-mark` retirement of `TYCSWAP_START_RETURN`:** stripping it defensively on
   today's pin is harmless once `tycswap` retires the variable; avoid depending on it existing.

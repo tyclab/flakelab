@@ -43,7 +43,21 @@ wake/send/compact/close serialized per lane, a sanitized parent environment, and
 - **THEN** it acts on the one window of the tmux server it runs against with that id or with the
   one `@flakelab_session` mark naming the conversation, checks the native process by PID/start
   before anything is typed, and sends Claude and Codex messages to the conversation id through the
-  native transport
+  native transport, only while a window shows it
+
+#### Scenario: A Codex window is the conversation its client shows
+
+- **WHEN** a Codex window's client shows a conversation, from its start or after a switch inside
+  the client
+- **THEN** the window's mark names the conversation its title shows among the shared server's
+  loaded ones, a control of another conversation does not reach that window, and a Codex mark
+  counts only on a window of one pane running the Codex window command in the clean agent
+  environment with its `CODEX_HOME`
+
+#### Scenario: A lane another control holds
+
+- **WHEN** a control or the wake finds the lane's lock held
+- **THEN** it is refused at once with nothing done, and a command holds one lane lock at a time
 
 #### Scenario: Nested Claude parent spawns a child without inheriting managed profile as explicit
 
@@ -56,16 +70,18 @@ wake/send/compact/close serialized per lane, a sanitized parent environment, and
 
 #### Scenario: Ambiguous target or unsupported force close is refused safely
 
-- **WHEN** a control targets an ambiguous/missing handle or invokes `--close --force` / `--archive`
-  on Claude or `agy` (versus Codex interrupt + background cleanup + revalidation)
+- **WHEN** a control, `--close` or `--attach` targets an ambiguous/missing handle, a conversation
+  two windows show, or invokes `--close --force` / `--archive` on Claude or `agy` (versus Codex
+  interrupt + background cleanup + revalidation)
 - **THEN** the command returns an explicit refusal without typing into or killing an unintended
-  pane or sibling window
+  pane or sibling window, and names the windows to target instead
 
 #### Scenario: Launch via web dashboard sets managed tmux markers and passes launch checks
 
 - **WHEN** a session starts via `flakelab web` or plain `flakelab sessions --start` on `tmux`
 - **THEN** the window carries complete `@flakelab_session` metadata passing launch-command checks
-  and exposes a valid handle even while native session ID discovery is still pending
+  and exposes a valid handle even while native session ID discovery is still pending; a Claude
+  start whose words name its conversation carries that conversation's mark
 
 ### Requirement: Claude and Codex use verified native transports on tmux
 
@@ -93,8 +109,9 @@ and pre-window trust.
 - **WHEN** `--send` targets a Claude whose input box shows a faint SGR placeholder, `--compact`
   reads that box, or an inbox send fails ambiguously after submission
 - **THEN** the message goes through the inbox regardless of the box, the placeholder counts as an
-  empty box for `/compact`, and an ambiguous inbox failure is reported as an unknown outcome and
-  never retried via tmux `send-keys`
+  empty box for `/compact`, a failure before the message is written says no message was sent, and
+  an ambiguous inbox failure after it is reported as an unknown outcome and never retried via tmux
+  `send-keys`
 
 ### Requirement: Antigravity uses guarded two-phase start, idle compaction, and explicit busy refusal
 
@@ -112,10 +129,11 @@ carries it. `agy` lanes SHALL support guarded idle `--send` and `/compact` and S
 
 - **WHEN** `flakelab sessions --start agy` runs with `--prompt` or `--prompt-file` on `tmux` with
   Remote Control on
-- **THEN** `agy` launches once without `-i`, the lane is bound to its exact PID/start, the first
-  prompt waits for the empty prompt, Unicode/wrapped text is delivered after pre-Enter
-  re-verification, a refused send rolls back only an unchanged working marker, and `--steer` is
-  refused explicitly
+- **THEN** `agy` launches once without `-i`, the lane is bound to its exact PID/start and
+  conversation under its lock, the first prompt waits for the empty prompt, Unicode/wrapped text
+  is delivered after pre-Enter re-verification that the same agy holds the same conversation and
+  shows the text with the cursor after it, a refused send rolls back only an unchanged working
+  marker, and `--steer` is refused explicitly
 
 ### Requirement: Parked-session wake, WT views, and transcript discovery work safely on tmux
 
@@ -132,12 +150,26 @@ group profile discovery and `--save`/`--resume`.
 - **THEN** the underlying `tmux` session survives intact, headless Claude/Codex controls succeed,
   and missing `agy` is reported gracefully without crashing `--json`, `--map`, or `/api/agents`
 
+#### Scenario: A restored Claude is held from the wake
+
+- **WHEN** `--open` restores a Claude session
+- **THEN** its hold (its last explicit input, or unknown) is written before its process starts or
+  the restore is refused, and the wake leaves it until a known input differs; the wake wakes only
+  a native process whose row says idle and repeats its checks after taking the lane's lock
+
+#### Scenario: Save and restore keep a session's login, selection and caller
+
+- **WHEN** `--save` records a session and `--resume` or `--open` brings it back
+- **THEN** its profile, model, effort and its window's caller come back with it; a custom profile
+  keeps its `CLAUDE_CONFIG_DIR` and history, and only a retired tycswap run/env profile resumes on
+  the default login
+
 #### Scenario: Resuming a Claude session from a legacy tycswap profile store
 
 - **WHEN** a resumable Claude transcript exists only under `~/.local/share/tycswap/sessions/*/projects`
   or a group profile directory and not under `~/.claude/projects`
 - **THEN** `claude-sessions` discovers and resumes it cleanly on `tmux` without duplicate wake of
-  held restores
+  held restores, once even where the save also names its default-login copy
 
 ### Requirement: Bridge compatibility preserves selectable Herdr backend
 
