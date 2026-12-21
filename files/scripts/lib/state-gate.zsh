@@ -726,6 +726,8 @@ gate_kept_kind() {
 # jq definitions for the kept-field rules. occ: occurrences of $s in a string;
 # an empty one holds none (jq splits it into no pieces at all, which counted
 # minus one). all_occ: in every string value and key of a parsed record.
+# raw_occ: in every string token of the raw text, decoded, which counts the
+# keys a parse drops as duplicates and the copies written with escapes.
 # kept_n: how many verified fields of kind $k hold exactly $s — the
 # .message.model of an assistant record (model, at most one), the elements of
 # .params.betas of an api-request record (beta).
@@ -733,6 +735,7 @@ GATE_MODEL_JQ='
   def occ($s): if type == "string" and length > 0 and ($s | length) > 0
     then (split($s) | length - 1) else 0 end;
   def all_occ($s): ([.. | strings | occ($s)] + [.. | objects | keys_unsorted[] | occ($s)]) | add // 0;
+  def raw_occ($s): [scan("\"(?:[^\"\\\\]|\\\\.)*\"") | fromjson | occ($s)] | add // 0;
   def kept_n($s; $k):
     if type != "object" then 0
     elif $k == "model" then
@@ -746,15 +749,16 @@ GATE_MODEL_JQ='
 
 # "<n>\x01<class>" for each "<n>\x01<line>" on stdin, <id-file> holding one
 # kept ID (its bytes alone) of kind <kind>: `spare` when the line's ONLY
-# occurrences of it are its verified fields, `struct` when it holds those and
-# more, `plain` otherwise. One jq for all the lines of a file.
+# occurrences of it, raw, parsed and decoded, are its verified fields,
+# `struct` when it holds those and more, `plain` otherwise. One jq for all the lines of a file.
 gate_model_classify() {
   jq -R -r --rawfile id "$1" --arg kind "$2" "${GATE_MODEL_JQ}"'
     split("\u0001") as $f | $f[0] as $n | ($f[1:] | join("\u0001")) as $t
     | ($t | try fromjson catch null) as $o
     | ($o | kept_n($id; $kind)) as $c
     | if $c == 0 then "plain"
-      elif ($t | occ($id)) == $c and ($o | all_occ($id)) == $c then "spare"
+      elif ($t | occ($id)) == $c and ($o | all_occ($id)) == $c and ($t | raw_occ($id)) == $c
+      then "spare"
       else "struct" end
     | $n + "\u0001" + .'
 }
@@ -821,7 +825,8 @@ gate_struct_line() {
   return 0
 }
 
-# The numbers of the lines of <file> whose parsed strings or keys hold a
+# The numbers of the lines of <file> whose parsed strings or keys, or whose
+# raw string tokens (a key the parse drops as a duplicate included), hold a
 # needle of <pairs> beyond a kept needle's verified fields, one per line; a
 # line that is not JSON is the literal pass's. Non-zero when <file> cannot be
 # read.
@@ -835,7 +840,8 @@ gate_struct_residue() {
         | ($l | try fromjson catch null) as $o
         | select($o != null)
         | ($o | keeps($p)) as $ks
-        | select(any($p[]; . as $x | ($o | all_occ($x.s)) > allowed($ks; $x.s; $o)))
+        | select(any($p[]; . as $x
+            | ([($o | all_occ($x.s)), ($l | raw_occ($x.s))] | max) > allowed($ks; $x.s; $o)))
         | $n)' < "${file}" 2> /dev/null
 }
 
@@ -1466,13 +1472,19 @@ gate_redact_body() {
       needles_at[${ln}]+="${needle}"$'\x01'
     done
   done < "${spec}"
-  gate_numbered_lines "${out}" "${(@u)checked}" > "${work}/checked"
+  if ! gate_numbered_lines "${out}" "${(@u)checked}" > "${work}/checked"; then
+    record_failure "Secret gate: could not list the changed lines of ${live_name}"
+    return 1
+  fi
   while IFS= read -r ln; do
     valid[${ln}]=1
   done < <(gate_json_objects "${work}/checked")
   # A check that cannot run must not pass a line; the JSON check above only
   # lists, so one that fails leaves the lines to jq one by one.
-  gate_lines_holding "${spec}" "${work}/checked" > "${work}/holding" || return 1
+  if ! gate_lines_holding "${spec}" "${work}/checked" > "${work}/holding"; then
+    record_failure "Secret gate: could not check the changed lines of ${live_name}"
+    return 1
+  fi
   while IFS= read -r ln; do
     holding[${ln}]=1
   done < "${work}/holding"

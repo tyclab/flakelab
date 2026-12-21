@@ -19,3 +19,12 @@
 ## 4. Claude's beta names
 
 - [x] 4.1 Keep `interleaved-thinking-2025-05-14`, the one of the 22 beta names the pinned scanner reports, in `api-request` records' `.params.betas` of Claude transcripts (sync, full backup, review scrub), redacted everywhere else and in Codex and agy transcripts; `transcript-model-repair` leaves it off. Tests with the real scanner in `test-state-gate`, with the fake one in `test-nix-backup`. Correction: the brief expected `thinking-token-count-2026-05-13`, which is the keyword neighbour, not the name reported.
+
+## Review
+
+- A kept ID written with escapes in its verified field balanced a raw copy in a duplicate key that
+  the parse drops, so the line was spared whole (model IDs too, before this change). Spare now also
+  counts the decoded raw string tokens, and the structured pass picks such a line; test `dup-keys`.
+- A failed listing or check of the changed lines records its reason and holds the file; the awk
+  fault `holding` covers the check.
+- The tool-call count test fails when the spies count nothing.

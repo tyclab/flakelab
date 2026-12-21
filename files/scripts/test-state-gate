@@ -1213,6 +1213,19 @@ check    "the name survives in the verified fields only" "$(grep -o -F -- "${B}"
 check    "the scanner finds it there and nowhere else" "$(rescan_list "${SLUG_STATE}")" "1 ${B}"$'\n'"3 ${B}"
 contains "the local transcript is left alone"      "$(< "${LIVE}")" "token=${B}"
 
+print -r -- "a copy in a duplicate key jq drops is no verified field, nor is it balanced by an escaped one"
+fixture dup-keys
+{
+  print -r -- '{"type":"api-request","uuid":"q1","requestId":"rq1","params":{"betas":["'"${B//-/\\u002d}"'"]},"note":"token='"${B}"'","note":"x"}'
+  print -r -- '{"type":"assistant","uuid":"a1","requestId":"ra1","message":{"id":"ma1","role":"assistant","model":"'"${M//-/\\u002d}"'","content":[{"type":"text","text":"hi"}]},"note":"token='"${M}"'","note":"x"}'
+} > "${LIVE}"
+run_backup --state-only --force
+check    "the sync exits clean"                    "${RC}" "0"
+check    "no assignment of the beta name survives" "$(grep -c -F -- "token=${B}" "${PUSHED}")" "0"
+check    "no assignment of the model ID survives"  "$(grep -c -F -- "token=${M}" "${PUSHED}")" "0"
+check    "the escaped beta name is kept"           "$(betas_of q1 "${PUSHED}")" "[\"${B}\"]"
+check    "the escaped model ID is kept"            "$(models "${PUSHED}")" "${M}"
+
 print -r -- "a kept beta name beside a redacted secret and the model ID on one api-request line"
 fixture betas-same-line
 {
@@ -1328,6 +1341,7 @@ check    "200 lines: the sync exits clean"         "${RC}" "0"
 check    "every secret is redacted"                "$(grep -c -F -- "api_key=${PH}" "${PUSHED}")" "200"
 check    "every beta name kept"                    "$(grep -c -F -- "\"${B}\"" "${PUSHED}")" "200"
 large="$(sort "${BASE}/calls-200.log" | uniq -c | awk '{ print $2 "=" $1 }' | paste -sd' ')"
+contains "the spies counted the calls"            "${small}" "jq="
 check    "the same calls of each tool for ten times the lines" "${large}" "${small}"
 
 print -r -- ""

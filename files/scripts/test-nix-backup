@@ -196,11 +196,14 @@ chmod +x "${BASE}/bin/gitleaks"
 
 # An awk whose literal redaction pass (the one program that calls
 # redact(line, sec[i], ...)) fails without output (FAKE_AWK_MODE=empty) or
-# stops after the first record and still exits 0 (truncate); every other awk
-# runs as it is. First on PATH when FAKE_AWK is set.
+# stops after the first record and still exits 0 (truncate); the check of the
+# changed lines for a needle left (the program that fills nd[ln, cnt[ln]++])
+# fails (holding); every other awk runs as it is. First on PATH when FAKE_AWK
+# is set.
 mkdir -p "${BASE}/awk-fault"
 cat > "${BASE}/awk-fault/awk" <<AWKFAULT
 #!${commands[zsh]}
+[[ "\${FAKE_AWK_MODE:-}" == holding && "\$*" == *'nd[ln, cnt[ln]++]'* ]] && exit 2
 if [[ "\$*" == *'redact(line, sec[i]'* ]]; then
   case "\${FAKE_AWK_MODE:-}" in
     empty) exit 2 ;;
@@ -3416,8 +3419,8 @@ for fault in empty truncate; do
   check  "and the finding is still held"           "$(grep_c_held)" "1"
 done
 
-print -r -- "a literal pass that fails or stops early holds the synced copy back whole"
-for fault in empty truncate; do
+print -r -- "a literal pass that fails or stops early, or a check of its lines that fails, holds the synced copy back whole"
+for fault in empty truncate holding; do
   transcript_fixture "gate-awk-sync-${fault}"
   secret_transcript
   print -r -- '{"type":"user","text":"a second record"}' >> "${LIVE}"
