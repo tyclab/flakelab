@@ -227,19 +227,19 @@ in
     installT3Code = mkOption {
       type = types.bool;
       default = false;
-      description = "Install T3 Code's `t3` CLI and server (https://github.com/pingdotgg/t3code), pinned to a release in flake.nix, not nixpkgs' older `t3code`. Nothing starts `t3 serve`. With t3codeTelemetry off, shells export T3CODE_TELEMETRY_ENABLED=false. Independent of flakelab sessions and tycswap: its Claude and Codex providers run the `claude` and `codex` the server finds on PATH, flakelab's launchers included.";
+      description = "Install T3 Code's `t3` CLI and server (https://github.com/pingdotgg/t3code), pinned to a release in flake.nix, not nixpkgs' older `t3code`. Nothing starts `t3 serve`. Writes T3 Code's managed policy to /etc/t3code/policy.json (self-update off; telemetry off unless t3codeTelemetry), and with t3codeTelemetry off shells export T3CODE_TELEMETRY_ENABLED=false. Independent of flakelab sessions and tycswap: its Claude and Codex providers run the `claude` and `codex` the server finds on PATH, flakelab's launchers included.";
     };
 
     installT3CodeWindowsApp = mkOption {
       type = types.bool;
       default = false;
-      description = "wsl target only. Sync T3 Code's Windows x64 desktop app from the release installT3Code pins, taken out of its installer at build time, to %LOCALAPPDATA%\\Programs\\t3code-flakelab on flakelab update, with the Start menu entry T3 Code (flakelab). That entry starts the app with T3CODE_DISABLE_AUTO_UPDATE=true and, with t3codeTelemetry off, T3CODE_TELEMETRY_ENABLED=false; starting `T3 Code (Beta).exe` directly skips both. Nothing starts the app. Turning it off removes the files flakelab wrote and leaves T3 Code's own data.";
+      description = "wsl target only. Sync T3 Code's Windows x64 desktop app from the release installT3Code pins, taken out of its installer at build time, to %LOCALAPPDATA%\\Programs\\t3code-flakelab on flakelab update, with the Start menu entry T3 Code (flakelab). That entry starts the app with T3CODE_DISABLE_AUTO_UPDATE=true and, with t3codeTelemetry off, T3CODE_TELEMETRY_ENABLED=false. flakelab t3code-windows also keeps the managed policy of /etc/t3code/policy.json (written there too, for the app's WSL backend) at C:\\Program Files\\T3Code\\policy.json, which every start of the app reads; writing it asks for administrator rights, only at a terminal. Nothing starts the app. Turning it off removes the files and the policy flakelab wrote and leaves T3 Code's own data.";
     };
 
     t3codeTelemetry = mkOption {
       type = types.bool;
       default = false;
-      description = "Let T3 Code send its usage telemetry. false (the default) exports T3CODE_TELEMETRY_ENABLED=false in shells (installT3Code) and in the Windows Start menu entry (installT3CodeWindowsApp); true sets nothing, so upstream's default and a DO_NOT_TRACK=1, which T3 Code puts first, apply.";
+      description = "Let T3 Code send its usage telemetry. false (the default) sets `limits.telemetry = false` in T3 Code's managed policy and exports T3CODE_TELEMETRY_ENABLED=false in shells (installT3Code) and in the Windows Start menu entry (installT3CodeWindowsApp); true leaves both out, so upstream's default and a DO_NOT_TRACK=1, which T3 Code puts first, apply. Self-update stays off either way.";
     };
 
     # The tiering is the whole point, and it is easy to get backwards:

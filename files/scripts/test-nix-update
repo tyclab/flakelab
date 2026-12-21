@@ -1545,7 +1545,7 @@ check    "a tray failure does not skip T3 Code" "$(grep -cx 't3code-windows' "${
 FLAKELAB_TARGET=wsl T3CODE_FAILS=1 run_update "${d}"
 check    "a T3 Code sync failure does not fail the update" "${RC}" "0"
 contains "with its error first" "${OUT}" "t3code-windows: in use"
-contains "and the retry" "${OUT}" "the T3 Code Windows app was not synced: its error precedes this line — retry: flakelab t3code-windows"
+contains "and the retry" "${OUT}" "the T3 Code Windows app or its policy was not synced: its error precedes this line — retry: flakelab t3code-windows"
 
 print -r -- "another target, and checkout mode, leave the tray alone"
 : > "${TRAY_LOG}"

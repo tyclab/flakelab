@@ -121,11 +121,15 @@ installT3CodeWindowsApp = true; # the Windows app (wsl target only)
 
 After `flakelab update`, open **T3 Code (flakelab)** from Start. The entry
 starts the app with auto-update off, and with telemetry off unless
-`t3codeTelemetry = true`. Starting `T3 Code (Beta).exe` directly skips both
-settings. The shells export `T3CODE_TELEMETRY_ENABLED=false` while telemetry is
+`t3codeTelemetry = true`. T3 Code's managed policy turns off the same two for
+every start, also of `T3 Code (Beta).exe` directly: `/etc/t3code/policy.json`
+in the distro and `C:\Program Files\T3Code\policy.json` on Windows. Writing the
+Windows file at the first install or after a change asks for administrator
+rights once (UAC), only at a terminal; otherwise the run reports it as drift.
+The shells export `T3CODE_TELEMETRY_ENABLED=false` while telemetry is
 off. `flakelab t3code-windows --dry-run` reports drift. Close the app before an
 update replaces it. Turning `installT3CodeWindowsApp` off removes the files
-flakelab wrote and keeps T3 Code's data.
+and the policy flakelab wrote and keeps T3 Code's data.
 
 The app runs its server on Windows. To work in this distro, pick it under
 Settings → Sharing & access → WSL backend. The app then puts its own copy of

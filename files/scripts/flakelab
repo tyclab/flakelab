@@ -118,7 +118,7 @@ _desc=(
   test-provision  'end-to-end provisioning test in a throwaway distro (interop-wiping)'
   distro-name     'print this distro'\''s WSL name'
   tray            'the Windows tray for the tycswap dashboard, from the flake'\''s pin: sync (default) or status'
-  t3code-windows  'sync the pinned T3 Code Windows app and its Start menu entry; --dry-run reports drift'
+  t3code-windows  'sync the pinned T3 Code Windows app, its Start menu entry and managed policy; --dry-run reports drift'
   clone-repos     'plumbing: clone the repo list arriving on stdin'
   activate-hooks  'plumbing: install pre-commit hooks across a repos dir'
   stale-repos     'plumbing: report archived/deletion-scheduled clones still on disk'

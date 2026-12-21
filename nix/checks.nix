@@ -89,7 +89,11 @@ in
   # install check, the Windows app on a payload it does not recognise.
   inherit t3code;
   t3code-windows = t3codeWindows;
-  nix-t3code-windows = suiteCheckWith [ pkgs.python3 ] "nix-t3code-windows";
+  # pwsh runs the policy script's elevated part, which on Windows only an administrator runs.
+  nix-t3code-windows = suiteCheckWith [
+    pkgs.python3
+    pkgs.powershell
+  ] "nix-t3code-windows";
   # The pinned OpenSpec CLI builds from its upstream flake and ships the expected skill tree.
   openspec = openspecPkg;
   openspec-skills-source = openspecSkills;
@@ -2092,6 +2096,52 @@ in
         sys: lib.hasInfix "FLAKELAB_T3CODE_WINDOWS_PACKAGE=''\n" (wrapper sys "nix-t3code-windows");
       telemetryOptIn =
         sys: lib.hasInfix "FLAKELAB_T3CODE_TELEMETRY=1\n" (wrapper sys "nix-t3code-windows");
+      # T3 Code's managed policy: the /etc file, and the same store file handed to the
+      # Windows sync where the app is on.
+      policyFile = sys: sys.config.environment.etc."t3code/policy.json".source;
+      policy = sys: builtins.fromJSON (policyFile sys).text;
+      windowsPolicy =
+        sys:
+        lib.hasInfix "FLAKELAB_T3CODE_POLICY=${builtins.unsafeDiscardStringContext (policyFile sys).outPath}\n" (
+          wrapper sys "nix-t3code-windows"
+        );
+      noWindowsPolicy =
+        sys: lib.hasInfix "FLAKELAB_T3CODE_POLICY=''\n" (wrapper sys "nix-t3code-windows");
+      only = allowed: attrs: lib.subtractLists allowed (builtins.attrNames attrs) == [ ];
+      # T3 Code 0.1.17's ManagedPolicyDocument, decoded with excess keys refused: a key
+      # outside it, or a wrong type, keeps the app from starting.
+      schemaValid =
+        doc:
+        only [ "schemaVersion" "organization" "supportUrl" "settings" "limits" ] doc
+        && doc.schemaVersion == 1
+        && builtins.isString doc.organization
+        && lib.trim doc.organization != ""
+        && only [
+          "maxRuntimeMode"
+          "clients"
+          "connect"
+          "webhookTasks"
+          "telemetry"
+          "browserCookieImport"
+          "previewTunnel"
+          "worktreeLayoutCommands"
+          "linkedEnvironments"
+          "providers"
+          "updates"
+        ] doc.limits
+        && builtins.isBool (doc.limits.telemetry or false)
+        && only [ "mode" "feedUrl" "allowNightly" ] doc.limits.updates
+        && builtins.elem doc.limits.updates.mode [
+          "auto"
+          "off"
+        ];
+      # Self-update off always; telemetry off exactly while t3codeTelemetry is.
+      policyFor =
+        sys: telemetryOff:
+        schemaValid (policy sys)
+        && (policy sys).limits.updates == { mode = "off"; }
+        && ((policy sys).limits ? telemetry) == telemetryOff
+        && ((policy sys).limits.telemetry or false) == false;
       cli = withT3 wslSys { installT3Code = true; };
       desktop = withT3 wslSys { installT3CodeWindowsApp = true; };
       both = withT3 wslSys {
@@ -2125,8 +2175,16 @@ in
     assert hasT3 both && windowsPackage both && telemetryVar both == "false";
     assert hasT3 telemetry && telemetryVar telemetry == null && !(telemetryLine telemetry);
     assert telemetryOptIn telemetry;
+    # The managed policy: none while both are off; in /etc with either (the Windows app's
+    # WSL backend reads the distro's), and the same file for Windows where the app is on.
+    assert !(wslSys.config.environment.etc ? "t3code/policy.json") && noWindowsPolicy wslSys;
+    assert policyFor cli true && noWindowsPolicy cli;
+    assert policyFor desktop true && windowsPolicy desktop;
+    assert policyFor both true && windowsPolicy both;
+    assert policyFor telemetry false && windowsPolicy telemetry;
     # The CLI is fine on any target; the Windows app needs a Windows host.
     assert hasT3 vmCli && builtins.isString (drv vmCli);
+    assert policyFor vmCli true && noWindowsPolicy vmCli;
     assert !(builtins.tryEval (drv vmDesktop)).success;
     # The agent wrappers, tycswap, the PATH order and flakelab sessions stay as they were.
     assert others both == others wslSys && others telemetry == others wslSys;

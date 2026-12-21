@@ -20,6 +20,17 @@ in
 
   networking.hostName = lib.mkDefault config.flakelab.hostName;
 
+  # For every T3 Code server in this system: the t3 CLI's, and the Windows app's WSL
+  # backend, which runs here and reads this file, not the Windows one.
+  environment.etc."t3code/policy.json" =
+    lib.mkIf (config.flakelab.installT3Code || config.flakelab.installT3CodeWindowsApp)
+      {
+        source = import ./t3code-policy.nix {
+          inherit pkgs;
+          cfg = config.flakelab;
+        };
+      };
+
   # en_US stays available alongside the configured locale.
   i18n.defaultLocale = config.flakelab.locale;
   i18n.supportedLocales = [
