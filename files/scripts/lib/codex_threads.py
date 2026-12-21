@@ -3,11 +3,17 @@
 
 `flakelab sessions` (files/scripts/claude-sessions) calls this for what a Codex window
 cannot be told on its command line or asked afterwards: start a conversation on a model
-and a reasoning effort with a first prompt, read the state of conversations, and stop
-one before its window is closed.
+and a reasoning effort with a first prompt, read the state of conversations, wait for one,
+send it a message or compact it without a keystroke, and stop one before its window is
+closed.
 
     codex_threads.py start --cwd DIR [--model M] [--effort E] [--name N] [--trust]   # prompt on stdin
+    codex_threads.py ensure                                                          # the shared server runs
     codex_threads.py state [--deadline SECONDS] ID...
+    codex_threads.py shown [--deadline SECONDS] TITLE...
+    codex_threads.py wait [--timeout SECONDS] ID
+    codex_threads.py send ID                                                         # message on stdin
+    codex_threads.py compact ID
     codex_threads.py close-check [--after-stop] ID
     codex_threads.py stop ID
     codex_threads.py archive ID
@@ -27,6 +33,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import select
 import socket
 import subprocess
@@ -477,6 +484,47 @@ def projects_of(server, cwd):
     return config, projects
 
 
+def daemon_env():
+    """The environment `codex app-server daemon start` gets: the caller's, without the calling
+    agent's identity, so the shared server is nobody's child conversation."""
+    from session_common import clean_agent_env
+    env = clean_agent_env(providers=True)
+    for key in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE", "HC_SOCKET", "HC_SESSION"):
+        env.pop(key, None)
+    return env
+
+
+def connect_or_start():
+    """A connection to the shared server; on a box where none runs yet, Codex's own idempotent
+    daemon start first (never restart, which has other semantics), then one more try."""
+    try:
+        return Server()
+    except NoAnswer:
+        raise
+    except Refusal as first:
+        if "does not answer" not in str(first):
+            raise
+    try:
+        done = subprocess.run(["codex", "app-server", "daemon", "start"], env=daemon_env(),
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise Refusal(f"no shared Codex server ran, and `codex app-server daemon start` failed: {err}") from None
+    if done.returncode:
+        raise Refusal("no shared Codex server ran, and `codex app-server daemon start` failed: "
+                      + (done.stderr.strip().splitlines() or [f"exit {done.returncode}"])[-1])
+    return Server()
+
+
+def ensure(_args):
+    """The shared server a Codex window connects to (--remote): Codex's own idempotent daemon
+    start where none runs yet."""
+    server = connect_or_start()
+    try:
+        return {"server": server.version}
+    finally:
+        server.close()
+
+
 def decision(projects, key):
     """trusted, untrusted, or None: an entry without one of the two words decides nothing."""
     entry = projects.get(key)
@@ -496,7 +544,7 @@ def start(args):
     if not os.path.isdir(cwd):
         raise Usage(f"no such directory: {cwd}")
 
-    server = Server()
+    server = connect_or_start()
     # 1. Preflight: nothing is changed before model, effort and trust are settled.
     config, projects = projects_of(server, cwd)
     models = server.pages("model/list", {"includeHidden": True})
@@ -587,6 +635,144 @@ def state(args):
         row.update(state=state_of(server, thread), model=thread.get("model"), effort=thread.get("reasoningEffort"), name=thread.get("name"))
     server.close()
     return out
+
+
+# -- which conversation a window shows -----------------------------------------------------
+
+# A Codex TUI started with -c 'tui.terminal_title=["thread-id"]' titles its terminal with the id
+# of the conversation it shows, and changes it when the client switches to another: the whole id,
+# or its first 29 characters and "..." (the Herdr adapter, lib/herdr_codex.py, read it so).
+TITLE = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-(?:[0-9a-f]{12}|[0-9a-f]{5}\.\.\.))", re.I)
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def shown(args):
+    """The loaded conversation each terminal title names: the one whose id it is, or whose id
+    begins with its shortened form. Null for none or several, for a title that is no id, and for
+    every title when the loaded list is not answered by the deadline."""
+    deadline = Deadline(args.deadline) if args.deadline else None
+    out = [{"title": title, "session": None} for title in args.titles]
+    server = Server(deadline=deadline)
+    try:
+        loaded = [tid for tid in loaded_ids(server) if UUID.fullmatch(tid)]
+    except NoAnswer:
+        if deadline and deadline.over():
+            return out
+        raise
+    finally:
+        server.close()
+    for row in out:
+        match = TITLE.fullmatch(row["title"].strip())
+        if not match:
+            continue
+        want = match[1].lower()
+        if want.endswith("..."):
+            hits = {tid for tid in loaded if tid.lower().startswith(want[:-3])}
+        else:
+            hits = {tid for tid in loaded if tid.lower() == want}
+        if len(hits) == 1:
+            row["session"] = hits.pop()
+    return out
+
+
+# -- wait, messages, compaction ---------------------------------------------------------
+
+# What `flakelab sessions` reports for a Codex state, in the words it uses for every tool.
+REPORTED = {"idle": "idle", "working": "working", "approval": "blocked", "question": "blocked",
+            "unloaded": "exited", "error": "error"}
+
+
+def wait(args):
+    """Until the session is no longer working, or timeout seconds passed (state timeout). The
+    timeout bounds the connection and every call too: an answer that arrives after it is not
+    reported, the state then is timeout with the last state read before (native, or null)."""
+    deadline = Deadline(args.timeout) if args.timeout is not None else None
+    now = None
+    try:
+        server = Server(deadline=deadline)
+    except NoAnswer:
+        if deadline is not None and deadline.over():
+            return {"session": args.id, "state": "timeout", "native": None}
+        raise
+    try:
+        while True:
+            try:
+                now = state_of(server, read(server, args.id))
+            except RpcError as err:
+                if err.rpc_code == INVALID_REQUEST and args.id in str(err):
+                    return {"session": args.id, "state": "absent", "native": "missing"}
+                raise
+            except NoAnswer:
+                if deadline is not None and deadline.over():
+                    return {"session": args.id, "state": "timeout", "native": now}
+                raise
+            if now != "working":
+                return {"session": args.id, "state": REPORTED[now], "native": now}
+            if deadline is not None and deadline.over():
+                return {"session": args.id, "state": "timeout", "native": now}
+            time.sleep(1 if deadline is None else min(1.0, max(0.1, deadline.left())))
+    finally:
+        server.close()
+
+
+def running_turn(server, tid):
+    """The id of the one running turn, read right before a steer from every turn the server
+    lists, page by page; refused when not exactly one."""
+    turns = [turn for turn in server.pages("thread/turns/list", {"threadId": tid, "sortDirection": "desc"})
+             if isinstance(turn, dict) and turn.get("status") == "inProgress"]
+    if len(turns) != 1 or not isinstance(turns[0].get("id"), str):
+        raise Refusal(f"{tid} has {len(turns)} running turns; nothing was sent")
+    return turns[0]["id"]
+
+
+def send(args):
+    """A message as Codex's own input: a new turn while idle, added to the one running turn
+    (turn/steer with its id) while working. Once the request is on its way, only an error
+    answer says it did not arrive; it is never sent again."""
+    try:
+        text = sys.stdin.buffer.read().decode("utf-8")
+    except UnicodeDecodeError:
+        raise Usage("the message is not UTF-8") from None
+    if not text.strip():
+        raise Usage("the message is empty; nothing was sent")
+    server = Server()
+    try:
+        now = state_of(server, read(server, args.id))
+        params = {"threadId": args.id, "input": [{"type": "text", "text": text}]}
+        if now == "working":
+            method, params = "turn/steer", {**params, "expectedTurnId": running_turn(server, args.id)}
+        elif now == "idle":
+            method = "turn/start"
+        else:
+            raise Refusal(f"{args.id} {REASONS.get(now, 'is ' + now)}; nothing was sent")
+        try:
+            result = server.call(method, params)
+        except RpcError:
+            raise
+        except Refusal as err:
+            raise type(err)(f"{err}; the message may have arrived and is not sent again") from None
+    finally:
+        server.close()
+    found = result.get("turn")
+    turn = result.get("turnId") if method == "turn/steer" else (found.get("id") if isinstance(found, dict) else None)
+    if not isinstance(turn, str) or not turn:
+        # Answered without an error, so the server took the request; what it did is not said.
+        raise Refusal(f"{method}: the answer named no turn; the message may have arrived and is not sent again ({server.where()})")
+    return {"session": args.id, "state": now, "sent": "steer" if method == "turn/steer" else "turn", "turn": turn}
+
+
+def compact(args):
+    """Codex's own compaction of an idle conversation, asked only after a second idle look."""
+    server = Server()
+    try:
+        for _ in range(2):
+            now = state_of(server, read(server, args.id))
+            if now != "idle":
+                raise Refusal(f"{args.id} is {now}; compaction needs an idle session, nothing was sent")
+        server.call("thread/compact/start", {"threadId": args.id})
+    finally:
+        server.close()
+    return {"session": args.id, "compacting": True}
 
 
 # -- close ------------------------------------------------------------------------------
@@ -737,6 +923,21 @@ def main(argv=None):
     p.add_argument("--deadline", type=float)
     p.add_argument("ids", nargs="+", metavar="ID")
     p.set_defaults(run=state)
+    sub.add_parser("ensure").set_defaults(run=ensure)
+    p = sub.add_parser("shown")
+    p.add_argument("--deadline", type=float)
+    p.add_argument("titles", nargs="+", metavar="TITLE")
+    p.set_defaults(run=shown)
+    p = sub.add_parser("wait")
+    p.add_argument("--timeout", type=float)
+    p.add_argument("id", metavar="ID")
+    p.set_defaults(run=wait)
+    p = sub.add_parser("send")
+    p.add_argument("id", metavar="ID")
+    p.set_defaults(run=send)
+    p = sub.add_parser("compact")
+    p.add_argument("id", metavar="ID")
+    p.set_defaults(run=compact)
     p = sub.add_parser("close-check")
     p.add_argument("--after-stop", action="store_true")
     p.add_argument("id", metavar="ID")

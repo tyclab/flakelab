@@ -101,6 +101,15 @@ class SelectionTests(unittest.TestCase):
             self.assertFalse(selection.capture(PAYLOAD))
         self.assertEqual(list(selection._path(SID).parent.iterdir()), [])
 
+    def test_read_lists_each_selection_a_save_restores(self):
+        import contextlib
+        import io
+        self.assertTrue(selection.capture(PAYLOAD))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(selection.main(["read", SID, NEXT, "not-a-session"]), 0)
+        self.assertEqual(out.getvalue().splitlines(), [f"{SID}\x1fclaude-fable-5-2\x1fxhigh"])
+
 
 if __name__ == "__main__":
     unittest.main()

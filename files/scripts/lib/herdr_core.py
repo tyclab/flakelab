@@ -7,9 +7,8 @@ import socket
 import subprocess
 import tomllib
 
-
-class Refusal(Exception):
-    pass
+# Refusal lives in session_common so the tmux host needs no Herdr module; the Herdr modules import it here.
+from session_common import Refusal
 
 
 class RpcError(Refusal):

@@ -235,12 +235,18 @@ in
   claude-start = suiteCheckWith [ pkgs.python3 ] "claude-start";
   # One block of cases runs lib/codex_threads.py against its stand-in server.
   claude-sessions = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "claude-sessions";
-  claude-wake-parked = suiteCheckWith [ pkgs.jq pkgs.gawk ] "claude-wake-parked";
+  # The wake reads each Claude's registry row through lib/claude_inbox.py.
+  claude-wake-parked = suiteCheckWith [
+    pkgs.jq
+    pkgs.gawk
+    pkgs.python3
+  ] "claude-wake-parked";
   codex-threads = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "codex-threads";
   herdr-sessions = suiteCheckWith [
     (pkgs.python3.withPackages (ps: [ ps.pyte ]))
     pkgs.tmux
   ] "herdr-sessions";
+  session-map = suiteCheckWith [ pkgs.python3 ] "session-map";
   agy-lane = suiteCheckWith [ pkgs.python3 ] "agy-lane";
   herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";
   notify = suiteCheck "notify";
@@ -1025,9 +1031,14 @@ in
         echo '{"env":{"MY_VAR":"mine"}}' > "$settings"
         bash -euo pipefail ${entryEarlier}
         jq -e '.env | .MY_VAR == "mine" and .WHATSAPP_MCP_DIR == "/example/whatsapp-mcp-server" and .PLAYWRIGHT_MCP_EXTENSION == "true"' "$settings" > /dev/null
-        jq -e '.statusLine.command | test("/statusbar/\\*/ \\| sort -V \\| tail -1\\)statusline-command\\.sh\"$")' "$settings" > /dev/null
+        echo "the statusline keeps the session's model and effort selection, then runs the plugin"
+        jq -e '.statusLine | (.command | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$")) and (has("refreshInterval") | not)' "$settings" > /dev/null
+        script=$(jq -r '.statusLine.command' "$settings")
+        grep -q -e '-claude_selection\.py$' "$script"
+        grep -q 'statusline-command.sh"$' "$script"
+        if grep -q tycswap "$script"; then exit 1; fi
 
-        echo "with the auto-switch timer the statusline also feeds tycswap and refreshes every 15 s, and the hook and the observed tick journal their events; without it, the plugin alone again"
+        echo "with the auto-switch timer the statusline also feeds tycswap and refreshes every 15 s, and the hook and the observed tick journal their events; without it, the selection and the plugin again"
         bash -euo pipefail ${entryObserving}
         jq -e '.statusLine.command | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$")' "$settings" > /dev/null
         jq -e '.statusLine.refreshInterval == 15' "$settings" > /dev/null
@@ -1039,7 +1050,7 @@ in
         jq -e '[.hooks.Notification[].hooks[].command] | any(test("/bin/tycswap auto --once --json 2>&1 \\| /nix/store/[^/ ]+/bin/systemd-cat -t flakelab-tycswap-hook \\|\\| true$"))' "$settings" > /dev/null
         grep -q 'statusline-command.sh"$' "$script"
         bash -euo pipefail ${entryEarlier}
-        jq -e '.statusLine | (.command | test("statusline-command\\.sh\"$")) and (has("refreshInterval") | not)' "$settings" > /dev/null
+        jq -e '.statusLine | (.command | test("^/nix/store/[^/ ]+-flakelab-claude-statusline$")) and (has("refreshInterval") | not)' "$settings" > /dev/null
         bash -euo pipefail ${entryLater}
         jq -e --argjson b "$base" '.env | keys == ($b + ["MY_VAR"] | sort)' "$settings" > /dev/null
         jq -e 'has("statusLine") | not' "$settings" > /dev/null
@@ -2908,9 +2919,10 @@ in
     # A started session reports to tycswap wherever tycswap is installed.
     assert lib.hasInfix "/bin/tycswap start --started" (settingsOf self.nixosConfigurations.default);
     assert !(lib.hasInfix "--arg tycswapStarted" (settingsOf bad));
-    # The statusline is the plugin command itself: the retired tee was a store
-    # script whose text (and its accounts ingest) the activation never carried.
-    assert lib.hasInfix "statusline-command.sh" (settingsOf statusline);
+    # The statusline is the selection writer's script on every backend; the
+    # claude-settings check reads that it runs the plugin.
+    assert lib.hasInfix "--arg statusline /nix/store/" (settingsOf statusline);
+    assert lib.hasInfix "-flakelab-claude-statusline " (settingsOf statusline);
     assert !self.nixosConfigurations.default.config.programs.zsh.enableGlobalCompInit;
     pkgs.runCommandLocal "flakelab-check-tycswap-timer" { } ''
       follower=${lib.concatStringsSep " " (lib.toList (hmOf self.nixosConfigurations.default).systemd.user.services.flakelab-tycswap-log.Service.ExecStart)}
