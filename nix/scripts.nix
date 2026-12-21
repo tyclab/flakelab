@@ -179,11 +179,20 @@ rec {
   # use; the same package the user's shell has, so a view and the server agree.
   # ~/.local/bin holds the tools a --start window runs (the native installs of
   # Claude Code and Codex); the window gets this PATH, so a caller with
-  # no login environment (the dashboard's service) still starts them.
+  # no login environment (the dashboard's service) still starts them. The
+  # managed Claude launcher (nix/home/claude.nix) comes first: `claude` in a
+  # window is then tycswap's start, as in a login shell, not the native binary.
   # python3 runs lib/codex_threads.py (Codex lanes, the table's STATE) and git
   # tells it a lane folder's repository root, which Codex keys trust by.
+  # A caller without the login environment gets the placement broker too, so a
+  # detached Claude window can ask its placement on the phone (start_session).
   claude-sessions = pkgs.writeShellScriptBin "claude-sessions" ''
     export FLAKELAB_SESSIONS_BACKEND=${lib.escapeShellArg cfg.sessionsBackend}
+    ${lib.optionalString (cfg.installTycswap && cfg.questions.enable) ''
+      export TYCSWAP_PLACEMENT_BROKER="''${TYCSWAP_PLACEMENT_BROKER:-${
+        (import ./mcp-clients.nix { inherit pkgs cfg; }).servers.flakelab-questions.command
+      }}"
+    ''}
     ${lib.optionalString (cfg.stateRoot != null) ''
       export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}
     ''}
@@ -201,7 +210,7 @@ rec {
       ]
     }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}${
       lib.optionalString (cfg.sessionsBackend == "herdr") ":${pkgs.herdr-core}/bin"
-    }:$HOME/.local/bin:$PATH
+    }:$HOME/.local/share/flakelab/claude/bin:$HOME/.local/bin:$PATH
     exec ${zsh} ${s}/claude-sessions "$@"
   '';
 

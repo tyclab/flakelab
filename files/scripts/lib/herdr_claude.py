@@ -6,12 +6,11 @@ import os
 from pathlib import Path
 import re
 import socket
-import stat
 import struct
 import subprocess
 import time
-import uuid
 
+import claude_inbox
 import claude_selection
 from herdr_core import Refusal
 
@@ -22,45 +21,16 @@ FRAME_LIMIT = 16 << 20  # The released core's wire::MAX_PAYLOAD.
 
 
 def session_id(session):
-    value = session["session"] if isinstance(session, dict) else session
-    if not isinstance(value, str) or str(uuid.UUID(value)) != value:
-        raise Refusal("An exact native Claude UUID is required")
-    return value
+    return claude_inbox.session_id(session)
 
 
 def _process(row):
-    pid = row.get("pid")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        process = PROC / str(pid)
-        fields = (process / "stat").read_text().rsplit(") ", 1)[1].split()
-        executable = Path(os.readlink(process / "exe").removesuffix(" (deleted)"))
-        versioned = executable.parent == HOME / ".local/share/claude/versions"
-        installed = executable == (HOME / ".local/bin/claude").resolve()
-        return (process.stat().st_uid == os.getuid() and fields[0] != "Z"
-                and fields[19] == str(row.get("procStart"))
-                and (installed or (versioned and executable.name == row.get("version"))))
-    except (OSError, IndexError, ValueError):
-        return False
+    return claude_inbox.live(row, HOME, PROC)
 
 
 def registry(session):
     """Resolve one exact live native process; stale registry rows are not agents."""
-    sid = session_id(session)
-    found = []
-    for path in (HOME / ".claude/sessions").glob("*.json"):
-        try:
-            if path.stat().st_uid != os.getuid():
-                continue
-            row = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        if isinstance(row, dict) and row.get("sessionId") == sid and _process(row):
-            found.append(row)
-    if len(found) != 1:
-        raise Refusal(f"Expected one live native Claude for {sid}; found {len(found)}")
-    return found[0]
+    return claude_inbox.registry(session, [HOME / ".claude/sessions"], HOME, PROC)
 
 
 def current(terminal_info):
@@ -96,24 +66,7 @@ def _descendant(pid, ancestor):
     return False
 
 
-def _events(path):
-    """Read recent records backwards without loading a long conversation."""
-    with path.open("rb") as stream:
-        offset = stream.seek(0, 2)
-        partial = b""
-        while offset:
-            size = min(offset, 65536)
-            offset -= size
-            stream.seek(offset)
-            lines = (stream.read(size) + partial).split(b"\n")
-            partial = lines.pop(0) if offset else b""
-            for line in reversed(lines):
-                if line.strip():
-                    try:
-                        yield json.loads(line)
-                    except (UnicodeDecodeError, ValueError):
-                        # A native append can still be in flight or interrupted.
-                        continue
+_events = claude_inbox.events
 
 
 def _transcript(session):
@@ -125,36 +78,7 @@ def _transcript(session):
 def input_marker(session):
     """Last explicit human/peer input; restoration bookkeeping cannot unlock wake."""
     path = _transcript(session)
-    if path is None:
-        return None
-    for event in _events(path):
-        if (not isinstance(event, dict) or event.get("type") != "user"
-                or event.get("rowSource") not in (None, "user")
-                or any(event.get(flag) for flag in (
-                    "isSidechain", "isCompactSummary", "isVisibleInTranscriptOnly", "isReplay"))):
-            continue
-        origin = event.get("origin") or {}
-        kind = origin.get("kind") if isinstance(origin, dict) else None
-        if kind not in (None, "human", "peer") or event.get("turnOrigin") not in (None, "human", "peer"):
-            continue
-        if kind != "peer" and (event.get("isMeta") or event.get("promptSource") not in (None, "typed")):
-            continue
-        message = event.get("message")
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if isinstance(content, list):
-            if not any(isinstance(block, dict) and block.get("type") in ("text", "image", "document") for block in content):
-                continue
-        elif not isinstance(content, str) or not content.strip():
-            continue
-        marker = event.get("uuid")
-        try:
-            if isinstance(marker, str) and str(uuid.UUID(marker)) == marker:
-                return marker
-        except ValueError:
-            pass
-    return None
+    return None if path is None else claude_inbox.last_input(path)
 
 
 def metadata(session, *, native=None):
@@ -202,47 +126,13 @@ def observe(session, terminal_info):
 
 
 def _messagable(row, idle_only=False):
-    if row.get("status") not in (("idle",) if idle_only else ("idle", "busy", "shell")):
-        raise Refusal("No message sent while native Claude is " + str(row.get("status")))
+    claude_inbox.messagable(row, idle_only)
 
 
 def message(session, text, priority="next", *, idle_only=False, expected_native=None):
-    """Submit a peer message without auth impersonation or keyboard input."""
-    sid = session_id(session)
-    if not isinstance(text, str) or not text.strip() or priority not in ("next", "now"):
-        raise Refusal("A nonempty message and priority next or now are required")
-    native = registry(session)
-    if expected_native and (native["pid"], native["procStart"]) != (
-            expected_native["pid"], expected_native["procStart"]):
-        raise Refusal("Native Claude changed after the wake guard; no message sent")
-    _messagable(native, idle_only)
-    endpoint = Path(native.get("messagingSocketPath") or "")
-    try:
-        info = endpoint.lstat()
-        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
-            raise Refusal("Claude inbox is not a directly owned Unix socket")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(5)
-            connection.connect(str(endpoint))
-            peer_pid, peer_uid, _ = struct.unpack("3i", connection.getsockopt(
-                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
-            if (peer_pid, peer_uid) != (native["pid"], os.getuid()):
-                raise Refusal("Claude inbox peer identity changed; no message sent")
-            current = registry(session)
-            if (current["pid"], current["procStart"]) != (native["pid"], native["procStart"]):
-                raise Refusal("Native Claude changed before delivery; no message sent")
-            _messagable(current, idle_only)
-            frame = {"type": "user", "session_id": sid, "message": {"content": text},
-                     "from": "flakelab sessions", "priority": priority}
-            connection.sendall(json.dumps(frame).encode() + b"\n")
-            connection.shutdown(socket.SHUT_WR)
-            # The official inbox has no same-connection generic delivery receipt.
-            # Do not turn EOF, or an optional response, into an invented receipt.
-            while connection.recv(4096):
-                pass
-    except OSError as error:
-        raise Refusal(f"Claude inbox transport failed: {error}; outcome unknown, not retried") from None
-    return {"session": sid, "submitted": True, "delivery_acknowledged": False, "priority": priority}
+    """Submit a peer message without auth impersonation or keyboard input (claude_inbox)."""
+    return claude_inbox.message(session, text, priority, idle_only=idle_only,
+                                expected_native=expected_native, lookup=lambda value: registry(value))
 
 
 def _read_exact(stream, size):
