@@ -36,6 +36,48 @@ history_merge_ok() {
   merge_history_records < "${candidate}" | cmp -s - "${candidate}"
 }
 
+# Sync-client conflict copies and metadata litter, plus place_atomically's own
+# temps: excluded from mirrors, verification and restore. The merged history,
+# MEMORY.md and the decisions file read their conflict copies before removing them.
+SYNC_ARTIFACT_GLOBS=(
+  '*_Conflict'
+  '*_Conflict.*'
+  '*.sync-conflict-*'
+  '*conflicted copy*'
+  '.*.flakelab-tmp.*'
+  # Syncthing: its in-flight temps (Unix and Windows spelling) and its folder
+  # metadata — marker, version store, ignore file — none of which is state.
+  '.syncthing.*.tmp'
+  '~syncthing~*.tmp'
+  '.stfolder'
+  '.stversions'
+  '.stignore'
+  '@eaDir'
+  '.DS_Store'
+  'Thumbs.db'
+  'desktop.ini'
+)
+
+is_sync_artifact() {
+  local name="$1" g
+  for g in "${SYNC_ARTIFACT_GLOBS[@]}"; do
+    [[ "${name}" == ${~g} ]] && return 0
+  done
+  return 1
+}
+
+# find(1) arguments that prune every artifact name: `-name a -o -name b ...`
+# wrapped so the caller can `\( "${reply[@]}" \) -prune -o <real test>`.
+sync_artifact_find_args() {
+  reply=()
+  local g first=true
+  for g in "${SYNC_ARTIFACT_GLOBS[@]}"; do
+    ${first} || reply+=(-o)
+    reply+=(-name "${g}")
+    first=false
+  done
+}
+
 # Conflict copies a sync client left beside one file — the other machine's
 # write that lost the race. Two naming shapes exist: most clients append their
 # marker after the full name (MEMORY.md_<host>_<date>_Conflict), but Synology
@@ -1264,6 +1306,9 @@ backup_transcript_copies() {
 
   local held_file="${GATE_HELD_FILE}" candidate
   ${DRY_RUN} && held_file=""
+  # The verified .message.model is Claude Code's: kept in its transcripts only.
+  local GATE_KEEP_MODELS=false
+  [[ "${TX_KIND}" == claude ]] && GATE_KEEP_MODELS=true
   for (( i = 1; i <= ${#srcs}; i++ )); do
     # Named as its copy is: agy's transcripts share one file name.
     name="${dsts[i]:t}"
@@ -1331,6 +1376,38 @@ AGY_META_SHAPE='length == 1 and (.[0] | type == "object" and has("workspaces") a
   and (.workspaces | type == "array" and all(.[]; type == "string" and startswith("/")))
   and (.parent == null or (.parent | type == "string" and length == 36 and test($re))))'
 agy_meta_valid() { jq -e -s --arg re "${SIDE_UUID_RE}" "${AGY_META_SHAPE}" > /dev/null 2>&1 }
+
+# agy_meta_rows <db>: one "<id> <json>" line per conversation agy's list names
+# by a uuid, <json> its metadata as flakelab writes it, or `!` for a row that
+# cannot be read. Non-zero when the list cannot be read.
+agy_meta_rows() {
+  local rows
+  rows="$(sqlite3 -readonly -json -cmd '.timeout 5000' "$1" \
+    'SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries' 2> /dev/null)" \
+    || return 1
+  print -r -- "${rows:-[]}" | jq -r --arg re "${SIDE_UUID_RE}" '
+    .[] | (.conversation_id | strings | select(length == 36 and test($re))) as $id
+    | "\($id) \(try ({
+        workspaces: ((.workspace_uris // "") | if . == "" then [] else fromjson end
+          | if type == "array" then . else error("not a list") end
+          | [.[] | strings | select(startswith("file:///")) | ltrimstr("file://") | @urid]),
+        parent: ((.parent_conversation_id // "") | if . == "" then null elif length == 36 and test($re) then .
+          else error end)
+      } | tojson) catch "!")"' 2> /dev/null
+}
+
+# agy_meta_merge: the metadata agy's list gives now (the first JSON on stdin)
+# over the sidecar written before (the second), as one compact line: a list
+# that no longer names a workspace or a parent keeps the one already known.
+# Read from stdin, never from the command line: a workspace path can hold a
+# finding.
+agy_meta_merge() {
+  jq -c -n 'input as $new | input as $old | {
+    workspaces: (if ($new.workspaces | length) > 0 then $new.workspaces else ($old.workspaces // []) end),
+    parent: ($new.parent // $old.parent)
+  }' 2> /dev/null
+}
+
 write_agy_meta() {
   (( ${#TX_COPIED} )) || return 0
   local db="${TX_HOME:h}/conversation_summaries.db"
@@ -1347,24 +1424,15 @@ write_agy_meta() {
     record_failure "agy conversation metadata: sqlite3 or jq is not on PATH; none written this run"
     return 0
   fi
-  local rows lines
-  if ! rows="$(sqlite3 -readonly -json -cmd '.timeout 5000' "${db}" \
-    'SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries' 2> /dev/null)" \
-    || ! lines="$(print -r -- "${rows:-[]}" | jq -r --arg re "${SIDE_UUID_RE}" '
-      .[] | (.conversation_id | strings | select(length == 36 and test($re))) as $id
-      | "\($id) \(try ({
-          workspaces: ((.workspace_uris // "") | if . == "" then [] else fromjson end
-            | if type == "array" then . else error("not a list") end
-            | [.[] | strings | select(startswith("file:///")) | ltrimstr("file://") | @urid]),
-          parent: ((.parent_conversation_id // "") | if . == "" then null elif length == 36 and test($re) then .
-            else error end)
-        } | tojson) catch "!")"' 2> /dev/null)"; then
+  local lines
+  if ! lines="$(agy_meta_rows "${db}")"; then
     record_failure "Could not read agy's conversation list; no conversation metadata written this run"
     return 0
   fi
   local -A meta=()
   local line rel id json old dst tmp
-  local -i written=0
+  local -a w_dsts=() w_jsons=()
+  local -i written=0 i
   for line in "${(@f)lines}"; do
     [[ -n "${line}" ]] && meta[${line%% *}]="${line#* }"
   done
@@ -1388,32 +1456,141 @@ write_agy_meta() {
         continue
       fi
       [[ "${json}" == "${old}" ]] && continue
-      if ! agy_meta_valid <<< "${old}" || ! json="$(jq -cn --argjson new "${json}" --argjson old "${old}" '{
-        workspaces: (if ($new.workspaces | length) > 0 then $new.workspaces else ($old.workspaces // []) end),
-        parent: ($new.parent // $old.parent)
-      }' 2> /dev/null)"; then
+      if ! agy_meta_valid <<< "${old}" || ! json="$(print -r -- "${json}"$'\n'"${old}" | agy_meta_merge)"; then
         record_failure "agy conversation metadata is not flakelab's JSON, left as it is: ${dst}"
         continue
       fi
       [[ "${json}" == "${old}" ]] && continue
     fi
-    if ${DRY_RUN}; then
-      log_dry "Would write ${dst}"
-      written=$(( written + 1 ))
-      continue
-    fi
-    if ! tmp="$(mktemp)" || ! print -r -- "${json}" > "${tmp}" || ! place_atomically "${tmp}" "${dst}"; then
-      [[ -n "${tmp}" ]] && rm -f -- "${tmp}"
-      record_failure "Could not write agy conversation metadata: ${dst}"
-      continue
-    fi
-    rm -f -- "${tmp}"
-    chmod 600 "${dst}" 2> /dev/null || record_failure "Cannot set mode 600 on ${dst}"
-    written=$(( written + 1 ))
-    STATE_WROTE=true
+    w_dsts+=("${dst}")
+    w_jsons+=("${json}")
   done
+  # The workspace paths are the operator's folder names, and they reach the
+  # state root like a transcript: through the gate, in one scan. A file with a
+  # finding not ruled `allow` is not written (the one already there stays);
+  # its paths cannot be redacted without breaking them.
+  if (( ${#w_dsts} )); then
+    gate_guard || return 0
+    local stage findings fp start end rule desc match secret decoded rec staged
+    local -i hits
+    if ! stage="$(mktemp -d)" || ! findings="$(mktemp)"; then
+      rm -rf "${stage}" "${findings}"
+      record_failure "Secret gate: could not create work files for the agy metadata scan; none written this run"
+      return 0
+    fi
+    for (( i = 1; i <= ${#w_dsts}; i++ )); do
+      if ! mkdir -p "${stage}/in/${i}" || ! print -r -- "${w_jsons[i]}" > "${stage}/in/${i}/${w_dsts[i]:t}"; then
+        rm -rf "${stage}" "${findings}"
+        record_failure "Secret gate: could not stage agy metadata for scanning; none written this run"
+        return 0
+      fi
+    done
+    if ! gate_scan "${stage}/in" "${findings}"; then
+      rm -rf "${stage}" "${findings}"
+      record_failure "Secret gate scan failed (gitleaks); agy conversation metadata NOT written to ${STATE_ROOT} this run"
+      return 0
+    fi
+    gate_decisions_load
+    for (( i = 1; i <= ${#w_dsts}; i++ )); do
+      dst="${w_dsts[i]}"
+      staged="${stage}/in/${i}/${dst:t}"
+      if ! gate_findings_load "${findings}" "${staged}"; then
+        record_failure "Secret gate: could not read the scanner's findings for ${dst:t}; not written"
+        continue
+      fi
+      hits=0
+      for rec in "${GATE_RECS[@]}"; do
+        IFS=$'\x01' read -r start end rule desc match secret decoded <<< "${rec}"
+        if ! fp="$(gate_fingerprint "${rule}" "${secret}")" || [[ "$(gate_decision "${fp}")" != allow ]]; then
+          hits=$(( hits + 1 ))
+        fi
+      done
+      if (( hits > 0 )); then
+        log_warn "Secret gate: agy conversation metadata ${dst:t} holds ${hits} finding(s); not written to the state root"
+        continue
+      fi
+      # A dry run names what the gate lets through, and writes nothing.
+      if ${DRY_RUN}; then
+        log_dry "Would write ${dst}"
+        written=$(( written + 1 ))
+        continue
+      fi
+      tmp=""
+      if ! tmp="$(mktemp)" || ! cp -- "${staged}" "${tmp}" || ! place_atomically "${tmp}" "${dst}"; then
+        [[ -n "${tmp}" ]] && rm -f -- "${tmp}"
+        record_failure "Could not write agy conversation metadata: ${dst}"
+        continue
+      fi
+      rm -f -- "${tmp}"
+      chmod 600 "${dst}" 2> /dev/null || record_failure "Cannot set mode 600 on ${dst}"
+      written=$(( written + 1 ))
+      STATE_WROTE=true
+    done
+    rm -rf "${stage}" "${findings}"
+  fi
   (( written > 0 )) && log_info "agy conversation metadata: ${written} written"
   return 0
+}
+
+# ---------------------------------------------------------------------------
+# Replacing a file a writer may append to
+# ---------------------------------------------------------------------------
+
+# exchange_digest <file>: its sha256, read from stdin.
+exchange_digest() {
+  local s
+  s="$(sha256sum < "$1")" || return 1
+  s="${s%% *}"
+  [[ "${s}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  print -r -- "${s}"
+}
+
+# exchange_prepare <src> <dest>: a copy of <src> beside <dest>, named
+# .<name>.flakelab-tmp.XXXXXX (no sync takes it), checked and synced to disk;
+# REPLY names it. Non-zero, nothing left behind, when it cannot be made.
+exchange_prepare() {
+  local src="$1" dest="$2" swap
+  REPLY=""
+  swap="$(mktemp "${dest:h}/.${dest:t}.flakelab-tmp.XXXXXX")" || return 1
+  if ! cp -- "${src}" "${swap}" || ! cmp -s -- "${src}" "${swap}" || ! sync -- "${swap}"; then
+    rm -f -- "${swap}"
+    return 1
+  fi
+  REPLY="${swap}"
+}
+
+# exchange_swap <swap> <dest> <expect> <ours>: the prepared <swap> (sha256
+# <ours>) in place of <dest>, which must be the regular file with sha256
+# <expect>, by one atomic exchange in <dest>'s folder (renameat2
+# RENAME_EXCHANGE, GNU mv --exchange). What comes out must be <expect>: a
+# writer that appended in between gets its file swapped back. Nothing is
+# deleted here; what <swap> holds afterwards is the caller's to keep or drop.
+#   0  placed; <swap> holds what <dest> was
+#   2  left alone: <dest> was another file or became one before the exchange,
+#      and <swap> holds ours
+#   3  left alone, but a second write landed on ours before the swap back:
+#      <dest> holds the first writer's version, <swap> the second's
+#   1  failed; REPLY says what is where
+exchange_swap() {
+  local swap="$1" dest="$2" expect="$3" ours="$4" got
+  REPLY=""
+  if [[ -L "${dest}" || ! -f "${dest}" ]] || [[ "$(exchange_digest "${dest}")" != "${expect}" ]]; then
+    return 2
+  fi
+  if ! mv --exchange -T -- "${swap}" "${dest}"; then
+    REPLY="the exchange failed; ${dest} is as it was and ${swap} holds the new copy"
+    return 1
+  fi
+  got="$(exchange_digest "${swap}")" || got=""
+  [[ "${got}" == "${expect}" ]] && return 0
+  if ! mv --exchange -T -- "${swap}" "${dest}"; then
+    REPLY="${dest} holds the new copy and ${swap} what the exchange took out, a write that came in between"
+    return 1
+  fi
+  got="$(exchange_digest "${swap}")" || got=""
+  [[ "${got}" == "${ours}" ]] && return 2
+  REPLY="${dest} holds a write that came in before the exchange and ${swap} one that came in before the swap back"
+  return 3
 }
 
 # ---------------------------------------------------------------------------
@@ -1448,8 +1625,9 @@ side_file_rel() {
 # reported secret is replaced literally with [REDACTED:<rule>], longest first so
 # a shorter variant cannot leave the tail of a longer one behind. A file with a
 # secret that cannot be found literally (the scanner reported it across a line
-# break) is held back and recorded in side_held_file. The local file is never
-# modified.
+# break, or decoded it from an encoded run, even one whose secret is literal
+# elsewhere in the file) is held back and recorded in side_held_file. The local
+# file is never modified.
 backup_side_files() {
   local f rel line held_file
   local -a srcs=() rels=()
@@ -1495,27 +1673,48 @@ backup_side_files() {
     return 0
   fi
 
-  local staged candidate content dst start end rule desc match secret k clear
-  local -a secrets=() rules=() by_len=()
+  local staged candidate content dst start end rule desc match secret decoded k clear rec forms found
+  local -a secrets=() rules=() by_len=() cands=() known=()
   for (( i = 1; i <= ${#srcs}; i++ )); do
     staged="${stage}/in/${i}/${srcs[i]:t}"
     candidate="${staged}"
     secrets=()
     rules=()
-    while IFS=$'\x01' read -r start end rule desc match secret; do
+    clear=true
+    if ! gate_findings_load "${findings}" "${staged}"; then
+      rm -rf "${stage}" "${findings}"
+      record_failure "Secret gate: could not read the scanner's findings; session side files NOT written to ${STATE_ROOT} this run"
+      return 0
+    fi
+    for rec in "${GATE_RECS[@]}"; do
+      IFS=$'\x01' read -r start end rule desc match secret decoded <<< "${rec}"
       [[ -n "${start}" ]] || continue
       [[ -n "${secret}" ]] || secret="${match}"
       secrets+=("${secret}")
       rules+=("${rule}")
-    done < <(gate_findings_for_file "${findings}" "${staged}")
+      [[ "${decoded}" == 0 ]] || clear=false
+    done
     if (( ${#secrets} > 0 )); then
       # $(cat; print x): a command substitution strips trailing newlines, the x keeps them.
       content="$(cat "${staged}"; print -n x)"
       content="${content%x}"
-      clear=true
+      : > "${stage}/forms"
       for secret in "${secrets[@]}"; do
         [[ -n "${secret}" && "${content}" == *"${secret}"* ]] || clear=false
+        if [[ -n "${secret}" ]]; then
+          if forms="$(gate_encoded_forms "${secret}")"; then
+            [[ -z "${forms}" ]] || print -r -- "${forms}" >> "${stage}/forms"
+          else
+            clear=false
+          fi
+        fi
       done
+      # An encoded copy the scanner left unreported beside the literal one,
+      # in any case; a search that fails clears nothing.
+      if ${clear}; then
+        found="$(gate_form_matches "${staged}" "${stage}/forms")" || found="?"
+        [[ -z "${found}" ]] || clear=false
+      fi
       if ${clear}; then
         by_len=()
         for (( j = 1; j <= ${#secrets}; j++ )); do
@@ -1529,22 +1728,61 @@ backup_side_files() {
           [[ "${content}" == *"${secret}"* ]] && clear=false
         done
       fi
-      if ! ${clear}; then
-        if ensure_dir "${held_file:h}" && print -r -- "${rels[i]}" >> "${held_file}"; then
-          log_warn "Secret gate: session side file ${rels[i]} held back — its secret cannot be matched literally, so it stays on this box"
-        else
-          record_failure "Could not record the held side file ${rels[i]}"
+      if ${clear}; then
+        candidate="${stage}/out.${i}"
+        if ! print -rn -- "${content}" > "${candidate}" || ! gate_put_values "${stage}/secrets" "${secrets[@]}"; then
+          record_failure "Secret gate: could not write the redacted copy of ${rels[i]}"
+          continue
         fi
+        # An escaped copy (JSON \u escapes) that no literal replacement reaches.
+        gate_json_holds "${candidate}" "${stage}/secrets" && clear=false
+      fi
+      if ! ${clear}; then
+        side_file_hold "${rels[i]}" "${held_file}"
         kept=$(( kept + 1 ))
         continue
       fi
-      candidate="${stage}/out.${i}"
-      if ! print -rn -- "${content}" > "${candidate}"; then
-        record_failure "Secret gate: could not write the redacted copy of ${rels[i]}"
+      # Scanned once more below, with the secrets found in it.
+      if ! mkdir -p "${stage}/check/${i}" || ! cp "${candidate}" "${stage}/check/${i}/${srcs[i]:t}"; then
+        record_failure "Secret gate: could not stage the redacted copy of ${rels[i]} for scanning"
         continue
       fi
-      redacted=$(( redacted + 1 ))
+      for (( j = 1; j <= ${#secrets}; j++ )); do
+        known+=("${secrets[j]}" "${rules[j]}")
+      done
     fi
+    cands[i]="${candidate}"
+  done
+  # The redacted copies, scanned again with one literal rule per secret found
+  # in them: the scanner's decoders find an encoded copy of one in any case,
+  # partly escaped or nested, and its file stays on this box with anything
+  # else the scan still reports.
+  if (( ${#known} )); then
+    if ! gate_put_values "${stage}/known" "${known[@]}" \
+      || ! gate_known_config "${stage}/known" "${stage}/known.toml" \
+      || ! gate_scan "${stage}/check" "${stage}/check.json" "${stage}/known.toml"; then
+      rm -rf "${stage}" "${findings}"
+      record_failure "Secret gate scan failed (gitleaks); session side files NOT written to ${STATE_ROOT} this run"
+      return 0
+    fi
+    for (( i = 1; i <= ${#srcs}; i++ )); do
+      staged="${stage}/check/${i}/${srcs[i]:t}"
+      [[ -n "${cands[i]:-}" && -f "${staged}" ]] || continue
+      if ! gate_findings_load "${stage}/check.json" "${staged}"; then
+        rm -rf "${stage}" "${findings}"
+        record_failure "Secret gate: could not read the scanner's findings; session side files NOT written to ${STATE_ROOT} this run"
+        return 0
+      fi
+      (( ${#GATE_RECS} )) || continue
+      side_file_hold "${rels[i]}" "${held_file}"
+      kept=$(( kept + 1 ))
+      cands[i]=""
+    done
+  fi
+  for (( i = 1; i <= ${#srcs}; i++ )); do
+    candidate="${cands[i]:-}"
+    [[ -n "${candidate}" ]] || continue
+    [[ "${candidate}" == "${stage}/out."* ]] && redacted=$(( redacted + 1 ))
     dst="${STATE_ROOT}/claude/projects/${rels[i]}"
     ensure_dir "${dst:h}"
     if ! place_atomically "${candidate}" "${dst}"; then
@@ -1558,6 +1796,15 @@ backup_side_files() {
   (( pushed > 0 )) && STATE_WROTE=true
   log_info "Session side files: ${pushed} pushed (${redacted} redacted), ${kept} held on this box"
   return 0
+}
+
+# A side file the gate could not clear: named in <held-file>, it stays on this box.
+side_file_hold() {
+  if ensure_dir "${2:h}" && print -r -- "$1" >> "$2"; then
+    log_warn "Secret gate: session side file $1 held back — its secret cannot be matched literally, so it stays on this box"
+  else
+    record_failure "Could not record the held side file $1"
+  fi
 }
 
 # Pull leg: every side file the state root has and this box lacks. Its bytes
