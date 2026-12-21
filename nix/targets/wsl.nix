@@ -60,9 +60,6 @@ in
         fi
       '';
 
-  # Retire the desktop entry and icon installed by earlier flakelab releases.
-  system.activationScripts.flakelab-herdr-launcher.text = "${pkgs.coreutils}/bin/rm -f /usr/share/applications/herdr-app.desktop /usr/share/icons/hicolor/scalable/apps/herdr-app.svg";
-
   # Binding X0 itself pins the old socket when weston restarts. WSL already
   # mounts its directory unless a separate /tmp mount hides it.
   systemd.suppressedSystemUnits = lib.optionals (

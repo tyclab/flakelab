@@ -18,8 +18,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 LANE_DIR = Path(__file__).resolve().parent.parent
-DATA_PH = "__HERDR_DATA__"
-APP_PH = "/*__APP_JS__*/"
+# The page `flakelab web` serves (files/config/web, FLAKELAB_WEB_STATIC as web.py reads it): its empty
+# data element, which the page fills from the API, and its script tag take the snapshot and the app.
+WEB_DIR = Path(os.environ.get("FLAKELAB_WEB_STATIC") or LANE_DIR.parent / "config" / "web")
+DATA_TAG = '<script id="agents-data" type="application/json" data-api="/api/agents"></script>'
+APP_TAG = '<script src="/agents.js"></script>'
 _CACHE = contextvars.ContextVar("_agent_explorer_cache", default=None)
 AGY_EDIT_TOOLS = {
     "write_file": "Path",
@@ -537,7 +540,7 @@ def extract_session(sid, transcript, map_node, home):
     running = map_node.get("running") is True
     helper_ids = {h["id"] for h in (map_node.get("helpers") or [])
                   if isinstance(h, dict) and isinstance(h.get("id"), str)}
-    helpers_known = "helpers" in map_node  # absent (Windows-hosted): the live signal is unknown
+    helpers_known = "helpers" in map_node  # absent: the map does not say which tasks run
 
     def live(task_id):
         """Running session and the task is alive per the map, or the map cannot say."""
@@ -1571,26 +1574,17 @@ class BuildError(Exception):
 
 
 def render_html(data, template, app_js):
-    for ph in (DATA_PH, APP_PH):
-        n = template.count(ph)
+    """The served page as a snapshot: the data element holds the data (and asks no API), the app is inline."""
+    for tag in (DATA_TAG, APP_TAG):
+        n = template.count(tag)
         if n != 1:
-            raise BuildError("template must contain %s exactly once (found %d)" % (ph, n))
+            raise BuildError("template must contain %s exactly once (found %d)" % (tag, n))
     if "</script" in app_js.lower():
         raise BuildError("app.js must not contain '</script'")
-    payload = dump_data(data)
-    pieces = []
-    rest = template
-    while rest:
-        i, j = rest.find(DATA_PH), rest.find(APP_PH)
-        cands = [(k, ph) for k, ph in ((i, DATA_PH), (j, APP_PH)) if k >= 0]
-        if not cands:
-            pieces.append(rest)
-            break
-        k, ph = min(cands)
-        pieces.append(rest[:k])
-        pieces.append(payload if ph == DATA_PH else app_js)
-        rest = rest[k + len(ph):]
-    return "".join(pieces)
+    payload = '<script id="agents-data" type="application/json">%s</script>' % dump_data(data)
+    # The data first: the app's text may end in what reads as the data element once its tag closes it,
+    # and the escaped data holds no "<" to read as the script tag.
+    return template.replace(DATA_TAG, payload).replace(APP_TAG, "<script>%s</script>" % app_js)
 
 
 def write_private(path, text):
@@ -1642,9 +1636,9 @@ def main(argv=None):
     ap.add_argument("--agy-dir", help="Antigravity brain dir (default: ~/.gemini/antigravity-cli/brain)")
     ap.add_argument("--session", action="append", default=[], help="only this session id (prefix ok); repeatable")
     ap.add_argument("--now", help="snapshot time, ISO-8601 or epoch ms (default: map generated)")
-    ap.add_argument("--out", default=str(LANE_DIR / "page" / "herdr-agent-explorer.html"))
-    ap.add_argument("--template", default=str(LANE_DIR / "config" / "web" / "agents.html"))
-    ap.add_argument("--app-js", default=str(LANE_DIR / "config" / "web" / "agents.js"))
+    ap.add_argument("--out", default=str(LANE_DIR / "page" / "agent-explorer.html"))
+    ap.add_argument("--template", default=str(WEB_DIR / "agents.html"))
+    ap.add_argument("--app-js", default=str(WEB_DIR / "agents.js"))
     args = ap.parse_args(argv)
     try:
         map_data = load_map(args.map_file)

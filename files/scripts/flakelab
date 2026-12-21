@@ -44,7 +44,6 @@ _order=(
   test-provision
   distro-name
   tray
-  herdr-windows
   t3code-windows
   clone-repos
   activate-hooks
@@ -70,7 +69,6 @@ _bin=(
   test-provision  test-provision-nix
   distro-name     get_current_wsl_distro_name
   tray            nix-tycswap-tray
-  herdr-windows   nix-herdr-windows
   t3code-windows  nix-t3code-windows
   clone-repos     clone-repos
   activate-hooks  activate-hooks
@@ -97,7 +95,6 @@ _file=(
   test-provision  test-provision-nix
   distro-name     get_current_wsl_distro_name
   tray            nix-tycswap-tray
-  herdr-windows   nix-herdr-windows
   t3code-windows  nix-t3code-windows
   clone-repos     clone-repos
   activate-hooks  activate-hooks
@@ -110,7 +107,7 @@ _desc=(
   update-all      'update, then re-run the clone sweep (GitLab groups, GitHub owners, repos)'
   doctor          'diagnose this distro and print what to run next'
   backup          'back up home-dir data to the backup root (--restore to read it back)'
-  sessions        'running agents in the configured tmux or Herdr host; --start, --attach, --save and --open'
+  sessions        'the running agent sessions; --start/--attach host one in tmux, --save before a restart, --open after'
   notify          'a push (ntfy, a JSON webhook) when a session waits on you; the Claude, Codex and agy hooks call it'
   web             'the dashboard in a browser: the tycswap logins, sessions, switch and start; token-protected'
   mcp             'MCP accounts shared by Claude and Codex: connect, login, status, import-codex'
@@ -121,7 +118,6 @@ _desc=(
   test-provision  'end-to-end provisioning test in a throwaway distro (interop-wiping)'
   distro-name     'print this distro'\''s WSL name'
   tray            'the Windows tray for the tycswap dashboard, from the flake'\''s pin: sync (default) or status'
-  herdr-windows   'sync the pinned Windows Herdr frontend; --dry-run reports drift'
   t3code-windows  'sync the pinned T3 Code Windows app and its Start menu entry; --dry-run reports drift'
   clone-repos     'plumbing: clone the repo list arriving on stdin'
   activate-hooks  'plumbing: install pre-commit hooks across a repos dir'
@@ -137,7 +133,6 @@ _targets=(
   test-provision  wsl
   distro-name     wsl
   tray            wsl
-  herdr-windows   wsl
   t3code-windows  wsl
 )
 

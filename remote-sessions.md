@@ -3,19 +3,17 @@
 How to keep an agent session (Claude Code, Codex, agy) running on this box and reach
 it from another window, another machine or a phone.
 
-| Need                              | Answer                                                                                                               |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| a session outlives its terminal   | `flakelab sessions --start <tool> [dir]`: a window of the `agents` tmux session, or a Herdr terminal on a Herdr host |
-| a flaky link, a changing address  | mosh over SSH (`flakelab.mosh.enable` on the VM)                                                                     |
-| a box without a public address    | the WireGuard tunnel                                                                                                 |
-| know that a session waits for you | the question tool or `flakelab notify`, below                                                                        |
-| logins and sessions in a browser  | `flakelab web`, below                                                                                                |
+| Need                              | Answer                                                                                     |
+| --------------------------------- | ------------------------------------------------------------------------------------------ |
+| a session outlives its terminal   | tmux: `flakelab sessions --start <tool> [dir]` puts it in a window of the `agents` session |
+| a flaky link, a changing address  | mosh over SSH (`flakelab.mosh.enable` on the VM)                                           |
+| a box without a public address    | the WireGuard tunnel                                                                       |
+| know that a session waits for you | the question tool or `flakelab notify`, below                                              |
+| logins and sessions in a browser  | `flakelab web`, below                                                                      |
 
 ## Sessions
 
-A box hosts sessions in tmux, or in Herdr with `sessionsBackend = "herdr"`.
-`flakelab sessions --help` lists the commands that work on its host. The daily
-ones, on either:
+`flakelab sessions --help` lists the commands. The daily ones:
 
 ```bash
 flakelab sessions                       # the running sessions
@@ -25,9 +23,9 @@ flakelab sessions --save                # before a restart
 flakelab sessions --open                # afterwards
 ```
 
-- On tmux, the server keeps the environment of the shell that started it, and
-  every later window inherits it. A server started from a shell without
-  `secrets.env` or the SSH agent lacks them until it is restarted.
+- The tmux server keeps the environment of the shell that started it, and every
+  later window inherits it. A server started from a shell without `secrets.env`
+  or the SSH agent lacks them until it is restarted.
 - Sessions started with the plain aliases (`c`, `cc`, `codex`) run without tmux
   and end with their terminal.
 - With a state root, `flakelab sessions --recent` also lists sessions another

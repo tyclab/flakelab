@@ -10,8 +10,6 @@
   system,
   tycswap,
   tycswapWindows,
-  herdrCore,
-  herdrWindows,
   t3code,
   t3codeWindows,
   openspecPkg,
@@ -86,10 +84,6 @@ in
   # a stale hash fails here, not on a box's `flakelab update`.
   inherit tycswap;
   tycswap-windows = tycswapWindows;
-  # The pinned hc fetches under its hash and answers with the pinned version.
-  herdr-core = herdrCore;
-  herdr-windows = herdrWindows;
-  nix-herdr-windows = suiteCheckWith [ pkgs.python3 ] "nix-herdr-windows";
   # The pinned T3 Code builds, passed in from flake.nix: bare `pkgs.t3code` here is
   # nixpkgs' own, a much older release. Each fails on a stale hash, the CLI on its
   # install check, the Windows app on a payload it does not recognise.
@@ -250,13 +244,8 @@ in
     pkgs.python3
   ] "claude-wake-parked";
   codex-threads = suiteCheckWith [ pkgs.python3 pkgs.tmux ] "codex-threads";
-  herdr-sessions = suiteCheckWith [
-    (pkgs.python3.withPackages (ps: [ ps.pyte ]))
-    pkgs.tmux
-  ] "herdr-sessions";
   session-map = suiteCheckWith [ pkgs.python3 ] "session-map";
   agy-lane = suiteCheckWith [ pkgs.python3 ] "agy-lane";
-  herdr-config = suiteCheckWith [ (pkgs.python3.withPackages (ps: [ ps.tomlkit ])) ] "herdr-config";
   notify = suiteCheck "notify";
   questions = suiteCheckWith [ pkgs.python3 ] "questions";
   # Both managed blocks against a fixture home: text outside the markers survives
@@ -417,7 +406,6 @@ in
               flakelab.agy.instructions = true;
               flakelab.agy.lanePath = [ "/fixture/plugin/bin" ];
               flakelab.claudeMdExtra = "FIXTURE_AGY_EXTRA_RULE";
-              flakelab.installHerdrCore = true;
             }
           ];
         }).config.home-manager.users.${fixture.config.flakelab.username};
@@ -523,9 +511,6 @@ in
         }
         grep -q '^Ask decisions with your built-in `ask_question` dialog' ${
           agyBothHm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
-        }
-        grep -q 'ANTIGRAVITY_CONVERSATION_ID' ${
-          agyBothHm.xdg.configFile."systemd/user/hc-serve-.service.d/10-flakelab-environment.conf".source
         }
         grep -q 'FIXTURE_AGY_ONLY_RULE' ${
           agyOnlyHm.home.file.".gemini/config/plugins/flakelab/rules/AGENTS.md".source
@@ -1752,6 +1737,84 @@ in
       touch $out
     '';
 
+  # Herdr is gone. An overlay that still sets one of its options fails evaluation, as a
+  # userData key and through the modules escape hatch, and the flake exports no
+  # herdr-core. With the dashboard and agy on, neither system's build graph names a
+  # Herdr store path (herdr-core, herdr-app, herdr-app-windows, Herdr's files or a
+  # flakelab unit or wrapper of Herdr's). The graph is every derivation the system's
+  # closure can come from, and the store paths those name are every source and output
+  # in it: the builder walks the .drv files, which are in the sandbox as the closure of
+  # the top one, so neither system is built.
+  no-herdr =
+    let
+      removed = {
+        sessionsBackend = "tmux";
+        installHerdrCore = false;
+        installHerdrWindowsApp = false;
+        herdrPrograms = { };
+      };
+      viaUserData =
+        userData: (builtins.tryEval (builtins.seq (mkSystem (import ./users // userData)) null)).success;
+      viaModule =
+        flakelab:
+        (builtins.tryEval (
+          builtins.seq
+            (self.nixosConfigurations.default.extendModules {
+              modules = [ { inherit flakelab; } ];
+            }).config
+            null
+        )).success;
+      drvOf =
+        system:
+        builtins.unsafeDiscardOutputDependency
+          (system.extendModules {
+            modules = [
+              {
+                flakelab.web.enable = nixpkgs.lib.mkForce true;
+                flakelab.agy.enable = nixpkgs.lib.mkForce true;
+              }
+            ];
+          }).config.system.build.toplevel.drvPath;
+    in
+    assert viaUserData { };
+    assert viaModule { };
+    assert builtins.all (name: !(viaUserData { ${name} = removed.${name}; })) (
+      builtins.attrNames removed
+    );
+    assert builtins.all (name: !(viaModule { ${name} = removed.${name}; })) (
+      builtins.attrNames removed
+    );
+    assert !(self.packages.${system} ? herdr-core);
+    pkgs.runCommandLocal "flakelab-check-no-herdr" { } ''
+      for g in wsl:${drvOf self.nixosConfigurations.default} vm:${drvOf self.nixosConfigurations.proxmox-vm}; do
+        name=''${g%%:*}
+        echo "''${g#*:}" > frontier
+        : > seen
+        while [ -s frontier ]; do
+          sort -u -o seen seen frontier
+          # A derivation that cannot be read fails the walk (cat); grep's 1 is only "no match".
+          xargs cat < frontier > text
+          { grep -oE '/nix/store/[0-9a-z]{32}-[^"]+\.drv' text || [ $? -eq 1 ]; } | sort -u | comm -23 - seen > next
+          mv next frontier
+        done
+        for unit in claude-sessions flakelab-web.service; do
+          grep -qE "^/nix/store/[0-9a-z]{32}-$unit\.drv$" seen || {
+            echo "$name: $unit is not in the graph" >&2
+            exit 1
+          }
+        done
+        xargs cat < seen > text
+        { grep -oiE '/nix/store/[0-9a-z]{32}-[-+._?=0-9a-z]*herdr[-+._?=0-9a-z]*' text || [ $? -eq 1 ]; } > herdr
+        if [ -s herdr ]; then
+          sort -u herdr
+          echo "$name: Herdr is in the graph" >&2
+          exit 1
+        fi
+        echo "$name: $(wc -l < seen) derivations, no Herdr"
+      done
+      touch "$out"
+    '';
+
   # The target seam: the two systems must differ exactly as nix/targets/ says,
   # and both must still evaluate.
   targets =
@@ -1760,46 +1823,6 @@ in
       vm = self.nixosConfigurations.proxmox-vm.config;
       hasPkg =
         cfg: name: builtins.any (p: (p.pname or p.name or "") == name) cfg.environment.systemPackages;
-      hmHasPkg =
-        cfg: name:
-        builtins.any (
-          p: (p.pname or "") == name
-        ) cfg.home-manager.users.${cfg.flakelab.username}.home.packages;
-      withHerdrWindows =
-        options:
-        (self.nixosConfigurations.default.extendModules {
-          modules = [
-            {
-              flakelab = {
-                installHerdrCore = true;
-                installHerdrWindowsApp = true;
-              }
-              // options;
-            }
-          ];
-        }).config;
-      herdrAgyOff = withHerdrWindows {
-        sessionsBackend = "herdr";
-        herdrPrograms.agy = [ "custom-agy" ];
-      };
-      # Native starts override bare overlay commands for enabled agents.
-      herdrWindowsOn = withHerdrWindows {
-        sessionsBackend = "herdr";
-        agy.enable = true;
-        herdrPrograms = {
-          other-agent = [
-            "other-agent"
-            "--flag"
-          ];
-          codex = [ "mine" ];
-          agy = [ "agy" ];
-        };
-      };
-      # Without Herdr as the session host the overlay's agents are the only entries.
-      herdrProgramsOnly = withHerdrWindows {
-        agy.enable = true;
-        herdrPrograms.other-agent = [ "other-agent" ];
-      };
       webOn =
         system: bind:
         (system.extendModules {
@@ -1907,34 +1930,6 @@ in
       !(builtins.elem webOnLoopback.flakelab.web.port webOnLoopback.networking.firewall.allowedTCPPorts);
     assert
       !(builtins.elem webOnTunnelWsl.flakelab.web.port webOnTunnelWsl.networking.firewall.allowedTCPPorts);
-    assert hmHasPkg herdrWindowsOn "herdr-core" && !(hmHasPkg herdrWindowsOn "herdr-app");
-    assert !(hmHasPkg wsl "herdr-core");
-    # Upgrades must still retire the old Linux app's WSLg files.
-    assert nixpkgs.lib.hasPrefix "${pkgs.coreutils}/bin/rm -f /usr/share/applications/herdr-app.desktop"
-      herdrWindowsOn.system.activationScripts.flakelab-herdr-launcher.text;
-    assert !(vm.system.activationScripts ? flakelab-herdr-launcher);
-    assert nixpkgs.lib.hasInfix ''"agy":["custom-agy"]''
-      herdrAgyOff.home-manager.users.${herdrAgyOff.flakelab.username}.home.activation.herdrSettings.data;
-    assert nixpkgs.lib.hasInfix ''"agy":["flakelab","sessions","--here","agy"]''
-      herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
-    assert nixpkgs.lib.hasInfix ''"--here","claude"''
-      herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
-    assert nixpkgs.lib.hasInfix ''"other-agent":["other-agent","--flag"]''
-      herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
-    assert nixpkgs.lib.hasInfix ''"codex":["flakelab","sessions","--here","codex"]''
-      herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.home.activation.herdrSettings.data;
-    assert nixpkgs.lib.hasInfix "'{\"other-agent\":[\"other-agent\"]}'"
-      herdrProgramsOnly.home-manager.users.${herdrProgramsOnly.flakelab.username}.home.activation.herdrSettings.data;
-    # Herdr as the session host with an app: the Session Map mod is a store link, which the
-    # Windows app's mirror carries; without Herdr as the host there is no map.
-    assert
-      herdrWindowsOn.home-manager.users.${herdrWindowsOn.flakelab.username}.xdg.configFile
-        ? "herdr-app/mods/session-map";
-    assert
-      !(
-        herdrProgramsOnly.home-manager.users.${herdrProgramsOnly.flakelab.username}.xdg.configFile
-          ? "herdr-app/mods/session-map"
-      );
     # WSL links /etc/localtime to /usr/share/zoneinfo/<Windows zone>, which NixOS
     # keeps under /etc/zoneinfo; a time.timeZone the overlay sets wins.
     assert wsl.time.timeZone == null;

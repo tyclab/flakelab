@@ -20,10 +20,6 @@ check()    { [[ "$2" == "$3" ]] && ok "$1" || { bad "$1"; print -r -u2 -- "     
 contains() { [[ "$2" == *"$3"* ]] && ok "$1" || { bad "$1"; print -r -u2 -- "       missing: $3"; print -r -u2 -- "       in: $2" } }
 excludes() { [[ "$2" != *"$3"* ]] && ok "$1" || bad "$1 (unexpected: $3)" }
 
-# Nothing here may reach a live session host: an agent's Herdr shell exports the herdr backend
-# and its terminal's HC_* variables.
-unset FLAKELAB_SESSIONS_BACKEND
-unset -m 'HC_*'
 BASE="$(mktemp -d)"
 SERVER_PID=""
 trap '[[ -n "${SERVER_PID}" ]] && kill "${SERVER_PID}" 2>/dev/null; rm -rf "${BASE}"' EXIT
@@ -54,9 +50,9 @@ case "$1" in
   --map)
     # With REAL_MAP on, the real claude-sessions --map reads a fake /proc and a tmux stand-in.
     if [[ -e "${REAL_MAP}/on" ]]; then
-      FLAKELAB_SESSIONS_BACKEND=tmux FLAKELAB_PROC_ROOT="${REAL_MAP}/proc" PATH="${REAL_MAP}/bin:${PATH}" exec "${REAL_SESSIONS}" "$@"
+      FLAKELAB_PROC_ROOT="${REAL_MAP}/proc" PATH="${REAL_MAP}/bin:${PATH}" exec "${REAL_SESSIONS}" "$@"
     fi
-    print -r -- '{"version":1,"generated":1796929393,"nodes":[{"id":"herdr:t1","tool":"claude","session":"11111111-2222-3333-4444-555555555555","name":"work","status":"working","running":true,"cwd":"/w"}],"edges":[]}' ;;
+    print -r -- '{"version":1,"generated":1796929393,"nodes":[{"id":"claude:11111111-2222-3333-4444-555555555555","tool":"claude","session":"11111111-2222-3333-4444-555555555555","name":"work","status":"working","running":true,"cwd":"/w"}],"edges":[]}' ;;
   --start) print -r -- "started $2 in $3" ;;
   *) exit 2 ;;
 esac
@@ -416,7 +412,7 @@ print(sorted((name[e["from"]], name[e["to"]], e["kind"], e["count"], e["steer"])
 contains "both tmux lanes are fleet nodes" "$FLEET" "['codex 601:codex', 'real-lane:claude']"
 contains "the Codex lane started the Claude lane" "$FLEET" "('codex 601', 'real-lane', 'started', None, None)"
 contains "and sent it two messages, one a steer, counted without their text" "$FLEET" "('codex 601', 'real-lane', 'message', 2, 1)"
-FLAKELAB_PROC_ROOT="${REAL_MAP}/proc" PATH="${REAL_MAP}/bin:${PATH}" FLAKELAB_SESSIONS_BACKEND=tmux python3 -c '
+FLAKELAB_PROC_ROOT="${REAL_MAP}/proc" PATH="${REAL_MAP}/bin:${PATH}" python3 -c '
 import runpy, sys
 sys.argv = ["session_map.py", "--json"]
 sys.path.insert(0, sys.argv[0] and "'"${SCRIPT_DIR}/lib"'")
@@ -426,8 +422,8 @@ except SystemExit:
     pass
 print("herdr modules:", sorted(m for m in sys.modules if m.startswith("herdr")), file=sys.stderr)
 ' >"${BASE}/map.json" 2>"${BASE}/map.err"
-contains "the tmux host map imports no Herdr module" "$(<"${BASE}/map.err")" "herdr modules: []"
-contains "and says Herdr is off" "$(<"${BASE}/map.json")" '"herdr": "off"'
+contains "the map imports no Herdr module" "$(<"${BASE}/map.err")" "herdr modules: []"
+excludes "and names no Herdr" "$(<"${BASE}/map.json")" '"herdr'
 rm -f "${REAL_MAP:?}/on"
 
 kill "${SERVER_PID}" 2>/dev/null; wait "${SERVER_PID}" 2>/dev/null; SERVER_PID=""
