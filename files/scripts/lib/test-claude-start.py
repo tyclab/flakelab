@@ -17,6 +17,9 @@ import unittest
 
 
 SCRIPTS = Path(__file__).resolve().parent.parent
+# The entry that follows updates, and the helper of an earlier generation.
+QUESTIONS = ".local/share/flakelab/questions/bin/flakelab-questions"
+EARLIER_QUESTIONS = f"/nix/store/{'0' * 32}-flakelab-questions/bin/flakelab-questions"
 RECORDER = """
 import json
 import os
@@ -88,13 +91,14 @@ class LauncherFixture(unittest.TestCase):
             "PWD": str(Path.cwd()),
         }
 
-    def render_launcher(self, picker, tycswap=None):
+    def render_launcher(self, picker, tycswap=None, questions=True):
         source = (SCRIPTS / "claude-start-launcher").read_text()
         source = source.replace("#!/usr/bin/env bash", f"#!{shutil.which('bash')}")
         source = source.replace("@realpath@", shutil.which("realpath"))
         source = source.replace("@python@", sys.executable)
         source = source.replace("@tycswap@", str(self.tycswap) if tycswap is None else tycswap)
         source = source.replace("@printConfig@", str(self.root / "print.json"))
+        source = source.replace("@questions@", f"$HOME/{QUESTIONS}" if questions else "")
         self.launcher.write_text(source.replace("@picker@", str(picker)))
 
     def write_recorder(self, target, tool):
@@ -218,6 +222,35 @@ class ClaudeStartTests(LauncherFixture):
         self.assertEqual(result.returncode, 127, result.stderr)
         self.assertIn(str(self.tycswap), result.stderr)
         self.assert_tools([])
+
+    def helpers_handed_on(self):
+        """TYCSWAP_PLACEMENT_BROKER as tycswap and then the native client get it."""
+        self.calls_file.unlink(missing_ok=True)
+        result = self.run_launcher("--resume", "a b")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [call["env"].get("TYCSWAP_PLACEMENT_BROKER")
+                for call in self.assert_tools(["tycswap", "claude"])]
+
+    def test_an_earlier_question_helper_in_the_store_becomes_the_folder_entry(self):
+        self.env["TYCSWAP_PLACEMENT_BROKER"] = EARLIER_QUESTIONS
+        self.assertEqual(self.helpers_handed_on(), [str(self.home / QUESTIONS)] * 2)
+
+    def test_a_callers_own_question_helper_is_kept(self):
+        for own in ("/fixture/questions", str(self.home / QUESTIONS), "",
+                    f"/nix/store/{'0' * 32}-other/bin/flakelab-questions",
+                    f"/nix/store/{'0' * 32}-my-flakelab-questions/bin/flakelab-questions",
+                    f"/fixture{EARLIER_QUESTIONS}", f"{EARLIER_QUESTIONS}-own"):
+            with self.subTest(own=own):
+                self.env["TYCSWAP_PLACEMENT_BROKER"] = own
+                self.assertEqual(self.helpers_handed_on(), [own] * 2)
+
+    def test_no_question_helper_named_stays_none(self):
+        self.assertEqual(self.helpers_handed_on(), [None] * 2)
+
+    def test_without_the_helper_installed_no_value_is_changed(self):
+        self.render_launcher(SCRIPTS / "lib/claude-model-picker.py", questions=False)
+        self.env["TYCSWAP_PLACEMENT_BROKER"] = EARLIER_QUESTIONS
+        self.assertEqual(self.helpers_handed_on(), [EARLIER_QUESTIONS] * 2)
 
     def test_not_installed_executes_native_once_where_path_names_a_tycswap(self):
         self.without_tycswap()

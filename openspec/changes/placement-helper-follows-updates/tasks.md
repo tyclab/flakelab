@@ -2,8 +2,8 @@
 
 ## 1. The launcher
 
-- [ ] 1.1 Tests first in the launcher's suite (`files/scripts/lib/test-claude-start.py`), one per scenario "A session from before an update", "A caller's own helper" and "No helper named": what the tycswap stand-in gets in `TYCSWAP_PLACEMENT_BROKER`; verify the first fails on the code before
-- [ ] 1.2 The launcher replaces a value that names a `flakelab-questions` in the store with the rendered folder entry and exports it; `nix/home/claude.nix` renders the entry's path, empty where tycswap or the questions are off; verify 1.1 passes and the suite's other tests pass unchanged
+- [x] 1.1 Tests first in the launcher's suite (`files/scripts/lib/test-claude-start.py`), one per scenario "A session from before an update", "A caller's own helper" and "No helper named": what the tycswap stand-in gets in `TYCSWAP_PLACEMENT_BROKER`; verify the first fails on the code before
+- [x] 1.2 The launcher replaces a value that names a `flakelab-questions` in the store with the rendered folder entry and exports it; `nix/home/claude.nix` renders the entry's path, empty where tycswap or the questions are off; verify 1.1 passes and the suite's other tests pass unchanged
 
 ## 2. The folder and who names it
 

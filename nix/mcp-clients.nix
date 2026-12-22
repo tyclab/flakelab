@@ -178,6 +178,12 @@ assert lib.assertMsg (
   !(cfg.mcpBrowsers.headless && cfg.mcpShared.servers ? playwright-headless)
 ) "mcpShared.servers: playwright-headless is the name mcpBrowsers.headless registers";
 {
+  # Where tycswap finds the question helper (TYCSWAP_PLACEMENT_BROKER), under the home; empty
+  # without tycswap or the questions. nix/home/tycswap.nix links the installed helper there: a
+  # process that outlives updates keeps the value, and a store path would be an old helper's.
+  placementHelper = lib.optionalString (
+    (cfg.installTycswap or false) && (cfg.questions.enable or false)
+  ) ".local/share/flakelab/questions/bin/flakelab-questions";
   inherit
     launcher
     windowsChromePath
