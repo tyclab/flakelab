@@ -7,7 +7,10 @@ See proposal.md for the motivation. Today:
 - `nix/scripts.nix` builds the sessions wrapper with `${pkgs.tycswap}/bin` on its PATH. The
   sessions script calls no tycswap itself; `new_window` hands the wrapper's PATH to each window
   (`-e PATH=...`), because the tmux server may have been started by a service with a short PATH
-  (commit b662be90f), and a server started by the wrapper inherits it.
+  (commit b662be90f), and a server started by the wrapper inherits it. The same PATH reaches a
+  tool that `--here` or `--resume` runs in the caller's terminal, and Codex's shared server where
+  the sessions command is what starts it (`lib/codex_threads.py` `connect_or_start`). The wrapper
+  appends the caller's PATH after its own entries.
 - `files/scripts/claude-start-launcher` is rendered into a stable folder that is first on the
   session PATH and is rendered anew by every update. It tests `command -v tycswap` and runs
   `exec tycswap start ...`; its model picker runs `tycswap start --next show`. All three go
@@ -27,8 +30,10 @@ See proposal.md for the motivation. Today:
 
 - Changing the PATH of sessions and tmux servers that already run. Their environment cannot be
   changed from outside; they follow once they restart.
-- The dashboard service's pinned tycswap. Activation does not restart that service on purpose,
-  and `flakelab doctor` reports it.
+- The pinned tycswap of flakelab's dashboard service (`flakelab-web`). Activation does not restart
+  that service on purpose, and `flakelab doctor` reports it. Until it restarts it also starts
+  sessions with the sessions wrapper of its own generation. tycswap's own dashboard
+  (`flakelab-tycswap-app`) names a store path too, and activation restarts it when that changes.
 - The pinned PATH of wrappers that run anew each time.
 
 ## Decisions
@@ -42,9 +47,10 @@ See proposal.md for the motivation. Today:
 2. **A folder under the home that holds one entry, `tycswap`, linked to the installed program,**
    rendered by the same generation that installs tycswap, beside the launcher folders
    (`~/.local/share/flakelab/...`). The sessions wrapper puts this folder on its PATH where the
-   store path stood, at the same position. Alternatives: the user's profile folder; rejected, it
-   holds every installed program and would change which `claude`, `git` and others a window
-   finds. Dropping tycswap from the window's PATH; rejected, a window started from a service
+   store path stood, at the same position. The caller's entries behind it stay as they are, also an
+   old store path of tycswap: the folder is found first. Alternatives: the user's profile folder;
+   rejected, it holds every installed program and would change which `claude`, `git` and others a
+   window finds. Dropping tycswap from the window's PATH; rejected, a window started from a service
    would find no `tycswap`.
 3. **Nothing rewrites a running tmux server's environment.** A step of the update that edits the
    server's PATH would be a second mechanism for a state that ends with the server.
@@ -52,8 +58,8 @@ See proposal.md for the motivation. Today:
 ## Risks / Trade-offs
 
 - [The folder's link is missing or dangling, for example between two activation steps] → the
-  launcher does not depend on it (decision 1); a window then finds no `tycswap` until the
-  activation is done, as for any other managed file.
+  launcher does not depend on it (decision 1); a window then finds the `tycswap` of the caller's
+  PATH, or none, until the activation is done, as for any other managed file.
 - [A session started before this change] → `tycswap` typed in it stays old until it restarts;
   named in the CHANGELOG and in `known-issues.md`.
 - [`Preserve per-command pinned PATHs` in AGENTS.md] → the wrapper's other pinned tools stay.

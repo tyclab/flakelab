@@ -38,13 +38,19 @@ Source: owner, 2026-12-22: choice "Build it" for sessions and tmux windows that 
 
 Where tycswap is installed, the PATH that the sessions command hands to a window, and to the tmux
 server it starts, SHALL name tycswap through a folder under the user's home whose `tycswap` is
-the installed one after every update. That PATH SHALL name no store path of tycswap.
+the installed one after every update. The sessions command SHALL put no store path of tycswap on
+that PATH, and the folder SHALL stand before the entries of the caller's own PATH.
 Source: owner, 2026-12-22: choice "Build it"; the folder is the lead's design.
 
 #### Scenario: A window started by the sessions command
 
 - **WHEN** the sessions command starts a window, from a terminal or from a service whose PATH names no tycswap
-- **THEN** `tycswap` resolves in that window to the folder's entry, and the window's PATH holds no store path of tycswap
+- **THEN** `tycswap` resolves in that window to the folder's entry, and the sessions command added no store path of tycswap to the window's PATH
+
+#### Scenario: The caller's PATH names an older tycswap
+
+- **WHEN** the sessions command starts a window from a session whose PATH names the store path of an older tycswap
+- **THEN** `tycswap` resolves in that window to the folder's entry
 
 #### Scenario: An update while the session runs
 
