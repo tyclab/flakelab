@@ -27,8 +27,11 @@
 
 **Non-Goals:**
 
-- `tycswap start` typed directly in a shell from before this change. It keeps the old value until
-  the shell ends.
+- `tycswap start` typed directly in a session from before this change, also in a new shell
+  there: `hm-session-vars.sh` returns early where `__HM_SESS_VARS_SOURCED` is inherited. It keeps
+  the old value until the session restarts.
+- A Claude Code session that already runs: a question tycswap asks from inside it reads that
+  process's value (tycswap `internal/cli/sessionask_linux.go`).
 - A doctor finding for an old value.
 - The helper as MCP server or as hook, which settings files name by store path.
 

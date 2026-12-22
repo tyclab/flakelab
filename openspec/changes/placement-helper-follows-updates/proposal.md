@@ -40,7 +40,9 @@ None.
 - `nix/home` (the folder's entry, the login environment), `nix/scripts.nix` (the sessions
   command's wrapper), `files/scripts/claude-start-launcher` with its rendering in
   `nix/home/claude.nix`, their suites and flake checks, `CHANGELOG.md`, `known-issues.md`.
-- Stays old until it ends: `tycswap start` typed directly, not through `claude`, in a shell from
-  before this change.
+- Stays old until its session restarts, each from before this change: `tycswap start` typed
+  directly, not through `claude`, also in a new shell there, since home-manager's session variables
+  are read once per session; and a question that tycswap asks from inside a Claude Code session
+  that already runs, which reads that process's value.
 - Not changed: the helper as MCP server and as hook, which the Claude, Codex and agy settings name
   by store path and every update renders anew; what the helper does.
