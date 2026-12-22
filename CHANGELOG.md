@@ -89,6 +89,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Changed
 
+- Pin tycswap and its Windows tray to v0.42.0. The dashboard's "Best candidate", "next pick" and "Next best" rank and label only accounts the scheduled auto-switch run would take. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.42.0))
 - Pin tycswap and its Windows tray to v0.41.0. **Breaking:** `tycswap remove` is refused while a session uses one of the account's logins, and what named the account goes with it. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.41.0))
 - Pin tycswap and its Windows tray to v0.40.0. **Breaking:** A login whose browser sign-in has reached its end date is no longer chosen for anything new. One in use keeps serving, new sessions included, until the server rejects it. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.40.0))
 - Pin tycswap and its Windows tray to v0.39.0. **Breaking:** A rejected login is one state that every surface reads the same way, and each login of an account is judged by itself. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.39.0))
