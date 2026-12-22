@@ -17,6 +17,12 @@ See proposal.md for the motivation. Today:
   through PATH.
 - The hooks in the Claude settings name tycswap by its store path and are rendered anew by every
   update, so they always run the installed one.
+- `.zshenv` is rendered by every update and read by every zsh that starts, also in an old session
+  and by an agent's shell tool. It already puts the launcher's folder first.
+- The dashboard's wrapper names tycswap by its store path, and activation never restarts the
+  dashboard. The doctor compares the path of the dashboard's `web.py`, which an update that moves
+  tycswap alone does not change.
+- The doctor finds tycswap through the caller's PATH.
 - tycswap's package holds one program, `tycswap`.
 
 ## Goals / Non-Goals
@@ -24,17 +30,21 @@ See proposal.md for the motivation. Today:
 **Goals:**
 
 - A `claude` call runs the installed tycswap right after an update, whatever the session's PATH.
-- A session started after this change follows later updates for `tycswap` typed in it.
+- A session started after this change follows later updates for `tycswap` typed in it, and so does
+  every new zsh in an older session.
+- The dashboard follows updates without a restart.
+- The doctor checks with the installed tycswap and names a caller's older one.
 
 **Non-Goals:**
 
-- Changing the PATH of sessions and tmux servers that already run. Their environment cannot be
-  changed from outside; they follow once they restart.
-- The pinned tycswap of flakelab's dashboard service (`flakelab-web`). Activation does not restart
-  that service on purpose, and `flakelab doctor` reports it. Until it restarts it also starts
-  sessions with the sessions wrapper of its own generation. tycswap's own dashboard
-  (`flakelab-tycswap-app`) names a store path too, and activation restarts it when that changes.
+- Changing the PATH of processes that already run: a shell, a tmux server, Codex's shared server, a
+  dashboard from before this change. They follow once they restart.
+- The sessions command of flakelab's dashboard service (`flakelab-web`). Activation does not restart
+  that service on purpose, and until it restarts it starts sessions with the sessions wrapper of its
+  own generation. tycswap's own dashboard (`flakelab-tycswap-app`) names a store path, and
+  activation restarts it when that changes.
 - The pinned PATH of wrappers that run anew each time.
+- The placement broker, whose store path an old session hands on (`TYCSWAP_PLACEMENT_BROKER`).
 
 ## Decisions
 
@@ -54,13 +64,24 @@ See proposal.md for the motivation. Today:
    would find no `tycswap`.
 3. **Nothing rewrites a running tmux server's environment.** A step of the update that edits the
    server's PATH would be a second mechanism for a state that ends with the server.
+4. **`.zshenv` puts the folder before the inherited PATH, behind the launcher's folder.** This
+   reaches the shells an old session or tmux server still starts. A shell that already runs and one
+   that is not zsh do not read it.
+5. **The dashboard gets the folder's entry instead of the store path.** Where tycswap is not
+   installed it keeps the package's path. Alternative: the doctor compares the running dashboard's
+   tycswap with the installed one; rejected, it would report what then needs a restart by hand.
+6. **The doctor's wrapper names the installed tycswap by its store path, and the `flakelab` wrapper
+   hands over what the caller's PATH resolves.** The doctor's own wrapper runs behind the router,
+   a zsh, whose `.zshenv` has already put the folder first (decision 4); the caller's PATH is
+   intact only in the `flakelab` wrapper. The doctor compares the two as resolved paths, so the
+   folder's link and the profile's count as the installed one.
 
 ## Risks / Trade-offs
 
 - [The folder's link is missing or dangling, for example between two activation steps] → the
   launcher does not depend on it (decision 1); a window then finds the `tycswap` of the caller's
   PATH, or none, until the activation is done, as for any other managed file.
-- [A session started before this change] → `tycswap` typed in it stays old until it restarts;
-  named in the CHANGELOG and in `known-issues.md`.
+- [A shell from before this change, or one that is not zsh in a session from before it] → `tycswap`
+  typed in it stays old; the doctor warns there, and `known-issues.md` names it.
 - [`Preserve per-command pinned PATHs` in AGENTS.md] → the wrapper's other pinned tools stay.
   tycswap is the exception on purpose: it writes a store that newer versions also write.

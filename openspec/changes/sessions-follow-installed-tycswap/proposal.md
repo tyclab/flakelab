@@ -21,12 +21,21 @@ started, a new window still ran the launcher's `tycswap start` from the old rele
   session started after this change resolves `tycswap` to the installed version after every later
   update, without a restart. What the caller's own PATH names stays behind that folder, also an
   old store path of tycswap where the caller is a session from before this change.
+- `.zshenv` puts the same folder before the PATH a zsh inherits. So a new zsh, also an agent's
+  shell tool, finds the installed tycswap in a session or on a tmux server from before an update.
+- flakelab's dashboard (`flakelab-web`) runs tycswap through the folder, where it kept the store
+  path of its start. Measured on the same workstation: a dashboard that ran since before five
+  tycswap releases read the account list and switched with the old one, and `flakelab doctor`
+  reported nothing, because it compares the dashboard's own code only.
+- `flakelab doctor` checks with the installed tycswap, where it ran the one on the caller's PATH,
+  and warns where that is another one.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `tycswap-in-sessions`: which tycswap a session's `claude` and `tycswap` calls run.
+- `tycswap-in-sessions`: which tycswap a session's `claude` and `tycswap` calls, the dashboard and
+  the doctor run.
 
 ### Modified Capabilities
 
@@ -35,13 +44,14 @@ None.
 ## Impact
 
 - `files/scripts/claude-start-launcher`, `files/scripts/lib/claude-model-picker.py`,
-  `nix/home/claude.nix`, `nix/home/tycswap.nix` (the folder), `nix/scripts.nix` (the sessions
-  wrapper), their suites and checks, `CHANGELOG.md`, `known-issues.md`, the docs that describe the
-  launcher and the wrapper's PATH.
-- Not changed: sessions that run when this change is installed keep their PATH, so `tycswap`
-  typed in them stays the old one until they restart (their `claude` calls are right at once); a
-  tmux server that runs keeps its PATH for windows opened without the sessions command; flakelab's
-  dashboard service (`flakelab-web`), which activation never restarts and `flakelab doctor`
-  reports: it runs the tycswap and the sessions command of its own generation until it restarts;
-  tycswap's own dashboard service, which activation restarts when its tycswap changes; the wrappers
-  that run anew each time (the wake after an auto-switch tick, the clone step); the hooks.
+  `nix/home/claude.nix`, `nix/home/tycswap.nix` (the folder and `.zshenv`), `nix/scripts.nix` (the
+  wrappers of the sessions command, the dashboard and the doctor), `nix/cli.nix` and
+  `files/scripts/nix-doctor`, their suites and checks, `CHANGELOG.md`, `known-issues.md`, the docs
+  that describe the launcher and the wrapper's PATH.
+- Stays old until it ends, each from before this change: `tycswap` typed in a shell that already
+  runs, or in a shell that is not zsh in a running session; what a tmux server or Codex's shared
+  server starts without a zsh; the dashboard.
+- Not changed: the sessions command that the dashboard runs, which is its own generation's until it
+  restarts (`flakelab doctor` reports a dashboard that runs older code); tycswap's own dashboard
+  service, which activation restarts when its tycswap changes; the wrappers that run anew each time
+  (the wake after an auto-switch tick, the clone step); the hooks.

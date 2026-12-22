@@ -467,19 +467,25 @@ pull request's head is the same tree, tested on an up-to-date branch.
 ## `tycswap` in an old session is an old version
 
 `flakelab sessions` used to put tycswap's store path on the PATH of its windows
-and of the tmux server it started, and a running process keeps its PATH. In a
-session from before the change, `command -v tycswap` prints a path like
-`/nix/store/…-tycswap-<version>/bin/tycswap`, whatever is installed now.
+and of the tmux server it started, and a running process keeps its PATH. There,
+`command -v tycswap` can print a path like
+`/nix/store/…-tycswap-<version>/bin/tycswap`, whatever is installed now, and
+`flakelab doctor` warns that this shell's tycswap is not the installed one.
 
-- `claude` is right at once, there too: its launcher runs the installed tycswap.
-- `tycswap` typed in that session follows once the session restarts. Until then
-  `~/.local/share/flakelab/tycswap/bin/tycswap` is the installed one.
-- A tmux server from before the change hands its old PATH to every window opened
-  without `flakelab sessions`, until the server ends with its last session.
-  Windows that `flakelab sessions --start` opens there are right.
-- The dashboard (`flakelab-web`) starts sessions with the sessions command of its
-  own generation, so restart it too when `flakelab doctor` says that it runs a
-  previous one (`remote-sessions.md` says what to look at first).
+`claude` is right at once, and so is `tycswap` in every new zsh, an agent's shell
+tool included. These stay old:
+
+- A shell from before the change: open a new one, or call
+  `~/.local/share/flakelab/tycswap/bin/tycswap`, which is the installed one.
+- A shell that is not zsh, in a session from before the change, until the session
+  restarts.
+- A tmux server or Codex's shared server from before the change, for what it
+  starts without a zsh, until it restarts. Windows that `flakelab sessions --start`
+  opens on that tmux server are right.
+- A dashboard (`flakelab-web`) from before the change: it reads the accounts and
+  switches with the tycswap of its start. Restart it when `flakelab doctor` says
+  that it runs a previous generation's code (`remote-sessions.md` says what to
+  look at first).
 
 ## A question dialog shows three lines, or nothing
 
