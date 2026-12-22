@@ -14,7 +14,7 @@
 ## 3. Verify
 
 - [x] 3.1 `nix fmt`, `make lint`, `files/scripts/test-claude-start`, the flake checks `claude-start-launcher`, `claude-start`, `sessions-tycswap-path`, `claude-sessions` and the new one, `openspec validate --all --strict`
-- [ ] 3.2 A reviewer who did not build reads the diff against each scenario; the pull request lists the findings and what became of each
+- [x] 3.2 A reviewer who did not build reads the diff against each scenario; the pull request lists the findings and what became of each
 
 ## 4. After verify and review
 
