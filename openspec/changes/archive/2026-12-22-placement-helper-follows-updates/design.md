@@ -9,9 +9,10 @@
   for a detached one, sets `TYCSWAP_NO_PROMPT=1`.
 - tycswap reads the variable in `tycswap start` and in the session it starts; the Claude process
   inherits it from the launcher.
-- An environment value lives as long as its process. Measured 2026-12-22: a session from 00:24
-  named a helper path of an earlier generation after two updates; the sessions command handed it
-  to each lane.
+- An environment value lives as long as its process, and the sessions command hands it to each
+  lane. Read 2026-12-22: a session from 00:24 still named the helper by the store path of its
+  start after several updates. That path was the installed helper's too, since the helper had not
+  changed since 2026-12-19; so the fault had no effect there yet.
 - `nix-store --gc --print-roots` lists such a path as a root while a process names it, so the
   garbage collector does not remove it under a running session.
 - `sessions-follow-installed-tycswap` solved the same for tycswap itself: the launcher runs the
