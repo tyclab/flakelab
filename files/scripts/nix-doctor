@@ -61,7 +61,8 @@ while (( $# > 0 )); do
       echo "sandbox, which only a real agy session proves runs a command,"
       echo "a Windows sshd_config that cannot be read,"
       echo "no GitHub token for nix, or one not rendered or out of date,"
-      echo "run-time overrides of the auto-switch settings, Claude plugins installed,"
+      echo "run-time overrides of the auto-switch settings, a tycswap on the caller's PATH"
+      echo "that is not the installed one, Claude plugins installed,"
       echo "a claude in ~/.npm-global/bin that shadows the native one (reported, never"
       echo "removed), with installT3Code a t3 in ~/.local/bin, the Windows T3 Code app"
       echo "out of sync (flakelab t3code-windows --dry-run), the Claude update blockers, a local flakelab checkout that is"
@@ -743,8 +744,9 @@ if installs agy; then
   _check_agy
 fi
 
-# Switcher — tycswap, the account switcher: the binary, its store's modes, the
-# roster as tycswap reads it, the retired engine's store, the timer.
+# Switcher — tycswap, the account switcher: the installed binary and whether the
+# caller's shell resolves it, its store's modes, the roster as tycswap reads it,
+# the retired engine's store, the timer.
 log_head "Switcher"
 TYCSWAP_STORE="${FLAKELAB_TYCSWAP_STORE:-${XDG_DATA_HOME:-${HOME}/.local/share}/tycswap}"
 OLD_ACCT_STORE="${HOME}/.local/state/flakelab/accounts"
@@ -752,12 +754,18 @@ if [[ -z "${FLAKELAB_INSTALL_TYCSWAP:-}" ]]; then
   log_ok "note: not run through the wrapper; the switcher is not checked"
 elif [[ "${FLAKELAB_INSTALL_TYCSWAP}" != true ]]; then
   log_ok "no switcher installed by this overlay (installTycswap = false)"
-# Either name: the release before the rename ships the binary as cswap.
-elif ! _cs_bin="$(command -v tycswap 2> /dev/null || command -v cswap 2> /dev/null)"; then
+# What the caller's PATH resolves is nix/cli.nix's word: this process's PATH has the
+# tycswap folder from .zshenv already.
+elif [[ -z "${FLAKELAB_CALLER_TYCSWAP:-}" ]]; then
   log_fail "tycswap not on PATH"
   log_hint "flakelab update installs it (installTycswap)"
 else
+  _cs_bin="${FLAKELAB_TYCSWAP}"
   log_ok "$("${_cs_bin}" --version 2> /dev/null | tail -n 1)"
+  if [[ "${FLAKELAB_CALLER_TYCSWAP:A}" != "${_cs_bin:A}" ]]; then
+    log_warn "this shell's tycswap is not the installed one: $("${FLAKELAB_CALLER_TYCSWAP}" --version 2> /dev/null | tail -n 1) (${FLAKELAB_CALLER_TYCSWAP})"
+    log_hint "a new terminal shell finds the installed one, an agent's shell tool once its session restarts; claude starts with it here too"
+  fi
   if [[ ! -d "${TYCSWAP_STORE}" ]]; then
     log_ok "no stored logins (tycswap add starts the store)"
     # Read-only: the old path may belong to another switcher; migrate copies, never moves.

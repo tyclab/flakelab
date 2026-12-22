@@ -39,9 +39,12 @@ let
 
   # No PATH export: each subcommand's own wrapper stays the only thing that sets it.
   # FLAKELAB_TARGET lets the router gate the WSL-only verbs; unset means no gate.
+  # FLAKELAB_CALLER_TYCSWAP is the tycswap (cswap before its rename) that the caller's PATH
+  # names, for the doctor: the router's zsh already has the installed one first, from .zshenv.
   flakelab = pkgs.writeShellScriptBin "flakelab" ''
     export FLAKELAB_DISPATCH_DIR=${dispatchDir}/bin
     export FLAKELAB_TARGET=${cfg.target}
+    export FLAKELAB_CALLER_TYCSWAP="$(type -P tycswap || type -P cswap)"
     exec ${zsh} ${s}/flakelab "$@"
   '';
 

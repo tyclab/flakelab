@@ -3034,8 +3034,15 @@ in
       noTycswap = hmOf (ext {
         installTycswap = false;
       });
+      # The launcher without tycswap: the print questions alone render it.
+      questionsOnly = hmOf (ext {
+        installTycswap = false;
+        questions.enable = true;
+        questions.nativeDialogs = true;
+      });
       key = ".local/share/flakelab/claude/bin/claude";
       dir = "$HOME/.local/share/flakelab/claude/bin";
+      tycswapDir = "$HOME/.local/share/flakelab/tycswap/bin";
       launcher = hm.home.file.${key};
     in
     assert launcher.executable;
@@ -3047,6 +3054,7 @@ in
     assert !(lib.elem dir noTycswap.home.sessionPath);
     assert !(lib.hasInfix dir noClaude.programs.zsh.envExtra);
     assert !(lib.hasInfix dir noTycswap.programs.zsh.envExtra);
+    assert !(lib.hasInfix tycswapDir noTycswap.programs.zsh.envExtra);
     assert lib.hasInfix "claude-model-prompt.zsh" hm.programs.zsh.initContent;
     assert !(lib.hasInfix "claude-model-prompt.zsh" noClaude.programs.zsh.initContent);
     assert !(lib.hasInfix "claude-model-prompt.zsh" noTycswap.programs.zsh.initContent);
@@ -3067,14 +3075,231 @@ in
         printf '%s' ${lib.escapeShellArg hm.programs.zsh.envExtra} > zshenv
         got=$(PATH="$HOME/.local/bin:$PATH" zsh -fc '. ./zshenv; command -v claude')
         test "$got" = "$HOME/${key}"
+        # A zsh in a session from before an update inherits an older tycswap first.
+        mkdir -p older "${tycswapDir}"
+        ln -s ${lib.getExe tycswap} "${tycswapDir}/tycswap"
+        touch older/tycswap
+        chmod +x older/tycswap
+        diff <(printf '%s\n' "${dir}" "${tycswapDir}/tycswap" "$HOME/${key}") \
+          <(PATH="$PWD/older:$HOME/.local/bin:$PATH" zsh -fc '. ./zshenv; print -r -- $path[1]; command -v tycswap claude')
+        printf '%s' ${lib.escapeShellArg noTycswap.programs.zsh.envExtra} > zshenv
+        test "$(PATH="$PWD/older:$PATH" zsh -fc '. ./zshenv; command -v tycswap')" = "$PWD/older/tycswap"
         grep -q '^# tycswap-start-launcher$' "$got"
         test "$(head -n1 "$got")" = '#!${pkgs.bash}/bin/bash'
         grep -q '${pkgs.coreutils}/bin/realpath' "$got"
+        grep -qxF '  exec "${lib.getExe tycswap}" start -- "$@"' "$got"
+        grep -qxF 'if [[ -n "" ]]; then' ${questionsOnly.home.file.${key}.source}
+        if grep -q '/bin/tycswap' ${questionsOnly.home.file.${key}.source}; then exit 1; fi
+        export FLAKELAB_TEST_TYCSWAP=${lib.getExe tycswap}
         FLAKELAB_TEST_CLAUDE_LAUNCHER="$got" python3 ${self}/files/scripts/lib/test-claude-start.py \
+          ClaudeStartTests.test_another_tycswap_first_on_path_is_not_run \
+          ClaudeStartTests.test_no_tycswap_on_path_starts_through_the_installed_one \
+          PickerTests.test_next_start_is_read_and_a_choice_started_with_the_installed_tycswap \
           PickerTests.test_one_key_or_enter_selects_once_and_rereads_the_configured_model \
           PickerTests.test_resume_asks_and_hands_the_choice_to_tycswap_start
         touch "$out"
       '';
+
+  # The PATH `flakelab sessions` gives a window and the tmux server it starts: the pinned
+  # tools in their order, tycswap through the folder under the home, then the caller's.
+  # The real wrapper starts a real window on a server of its own; the stand-in Claude
+  # says what it resolves there, and again once the folder's link names a newer tycswap.
+  sessions-tycswap-path =
+    let
+      inherit (nixpkgs) lib;
+      ext = module: self.nixosConfigurations.default.extendModules { modules = [ module ]; };
+      fake =
+        version:
+        pkgs.writeShellScriptBin "tycswap" ''
+          echo "tycswap ${version}"
+        '';
+      noTycswap = ext { flakelab.installTycswap = false; };
+      newer = ext { nixpkgs.overlays = lib.mkAfter [ (_final: _prev: { tycswap = fake "99.0.0"; }) ]; };
+      filesOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username}.home.file;
+      sessionsOf =
+        sys:
+        (import ./scripts.nix {
+          inherit (sys) pkgs;
+          cfg = sys.config.flakelab;
+        }).claude-sessions;
+      key = ".local/share/flakelab/tycswap/bin/tycswap";
+      pinned = lib.makeBinPath [
+        pkgs.zsh
+        pkgs.coreutils
+        pkgs.procps
+        pkgs.gnugrep
+        pkgs.gawk
+        pkgs.jq
+        pkgs.tmux
+        pkgs.python3
+        pkgs.git
+      ];
+    in
+    assert (filesOf self.nixosConfigurations.default).${key}.source == lib.getExe tycswap;
+    assert !(filesOf noTycswap ? ${key});
+    pkgs.runCommandLocal "flakelab-check-sessions-tycswap-path" { nativeBuildInputs = [ pkgs.tmux ]; }
+      ''
+        export HOME="$TMPDIR/home"
+        claude="$HOME/.local/share/flakelab/claude/bin/claude"
+        mkdir -p "$HOME/${builtins.dirOf key}" "$(dirname "$claude")"
+        ln -s ${(filesOf self.nixosConfigurations.default).${key}.source} "$HOME/${key}"
+        cat > "$claude" <<'EOF'
+        #!${pkgs.runtimeShell}
+        { printf '%s\n' "$PATH"; command -v tycswap && tycswap --version; } > start.part
+        mv start.part start
+        until [ -e updated ]; do sleep 0.1; done
+        tycswap --version > after.part
+        mv after.part after
+        EOF
+        chmod +x "$claude"
+        trap 'for dir in "$TMPDIR"/*/tmux-*; do tmux -S "$dir/default" kill-server 2>/dev/null || true; done' EXIT
+
+        # window <name> <sessions wrapper> <caller's PATH>: a window, on the tmux server of that name.
+        window() {
+          mkdir -p "$TMPDIR/$1"
+          env -i HOME="$HOME" LC_ALL=C.UTF-8 SHELL=${pkgs.runtimeShell} TMUX_TMPDIR="$TMPDIR/$1" PATH="$3" \
+            "$2/bin/claude-sessions" --start claude "$TMPDIR/$1" --detach
+          appears "$TMPDIR/$1/start"
+          TMUX_TMPDIR="$TMPDIR/$1" tmux show-environment -g PATH > "$TMPDIR/$1/server"
+        }
+        appears() {
+          for _ in $(seq 100); do [ ! -e "$1" ] || return 0; sleep 0.1; done
+          echo "no $1 within 10 s" >&2
+          return 1
+        }
+        # gets <name> <PATH> [<tycswap> <version>]: what the window was given; serves <name> <PATH>: and its server.
+        gets() { diff <(printf '%s\n' "''${@:2}") "$TMPDIR/$1/start"; }
+        serves() { diff <(printf 'PATH=%s\n' "$2") "$TMPDIR/$1/server"; }
+
+        service=${pkgs.coreutils}/bin
+        terminal=$HOME/.npm-global/bin:${tycswap}/bin:$service
+        older=${fake "0.1.0"}/bin:$service
+        launcher="$HOME/.local/share/flakelab/claude/bin:$HOME/.local/bin"
+        for caller in service terminal older; do
+          window "$caller" ${sessionsOf self.nixosConfigurations.default} "''${!caller}"
+          path="${pinned}:$HOME/${builtins.dirOf key}:$launcher:''${!caller}"
+          gets "$caller" "$path" "$HOME/${key}" "$(${lib.getExe tycswap} --version)"
+          serves "$caller" "$path"
+        done
+        window none ${sessionsOf noTycswap} "$service"
+        gets none "${pinned}:$launcher:$service"
+        serves none "${pinned}:$launcher:$service"
+
+        # A further window on a server that runs since before an update.
+        mkdir "$TMPDIR/running"
+        env -i HOME="$HOME" LC_ALL=C.UTF-8 SHELL=${pkgs.runtimeShell} TMUX_TMPDIR="$TMPDIR/running" PATH="$older" \
+          ${lib.getExe pkgs.tmux} new-session -d -s agents
+        window running ${sessionsOf self.nixosConfigurations.default} "$service"
+        gets running "${pinned}:$HOME/${builtins.dirOf key}:$launcher:$service" \
+          "$HOME/${key}" "$(${lib.getExe tycswap} --version)"
+        serves running "$older"
+
+        ln -sfn ${(filesOf newer).${key}.source} "$HOME/${key}"
+        for caller in service terminal older running; do
+          touch "$TMPDIR/$caller/updated"
+          appears "$TMPDIR/$caller/after"
+          test "$(cat "$TMPDIR/$caller/after")" = "tycswap 99.0.0"
+        done
+        touch "$TMPDIR/none/updated"
+        touch "$out"
+      '';
+
+  # The dashboard outlives updates: the real wrapper's running server runs the tycswap
+  # that the folder's link names, for the account list and for a switch, also once the
+  # link names a newer one. Without tycswap installed it runs the package's.
+  dashboard-tycswap-path =
+    let
+      inherit (nixpkgs) lib;
+      webOf =
+        sys:
+        (import ./scripts.nix {
+          inherit (sys) pkgs;
+          cfg = sys.config.flakelab;
+        }).web;
+      web = "${webOf self.nixosConfigurations.default}/bin/web";
+      noTycswap = self.nixosConfigurations.default.extendModules {
+        modules = [ { flakelab.installTycswap = false; } ];
+      };
+      fake =
+        version:
+        pkgs.writeShellScript "tycswap" ''
+          printf '{"ran":"%s %s"}' ${version} "$*"
+        '';
+    in
+    pkgs.runCommandLocal "flakelab-check-dashboard-tycswap-path"
+      {
+        nativeBuildInputs = [
+          pkgs.curl
+          pkgs.jq
+        ];
+      }
+      ''
+        grep -qxF 'export FLAKELAB_WEB_TYCSWAP=${lib.getExe tycswap}' ${webOf noTycswap}/bin/web
+        if grep -qF '${tycswap}' ${web}; then exit 1; fi
+        export HOME="$TMPDIR/home"
+        folder="$HOME/.local/share/flakelab/tycswap/bin"
+        mkdir -p "$folder"
+        ln -s ${fake "1.0.0"} "$folder/tycswap"
+        ${web} &
+        trap 'kill %1' EXIT
+        curl -sS --retry 50 --retry-delay 1 --retry-connrefused http://127.0.0.1:8321/api/health
+        api() { curl -sS -H "Authorization: Bearer $(cat "$HOME/.local/state/flakelab/web/token")" "''${@:2}" "http://127.0.0.1:8321/api/$1"; }
+        runs() {
+          test "$(api state | jq -r .accounts.ran)" = "$1 list --json"
+          test "$(api switch -d '{"entry":"2"}' | jq -r '.call.stdout | fromjson.ran')" = "$1 switch 2"
+        }
+        runs 1.0.0
+        ln -sfn ${fake "2.0.0"} "$folder/tycswap"
+        runs 2.0.0
+        touch "$out"
+      '';
+
+  # `flakelab doctor` through the real command and the rendered .zshenv, which puts the
+  # tycswap folder on the router's PATH: the installed tycswap is checked, and the one the
+  # caller's PATH names is told apart from it.
+  doctor-tycswap-path =
+    let
+      inherit (nixpkgs) lib;
+      sys = self.nixosConfigurations.default;
+      hm = sys.config.home-manager.users.${sys.config.flakelab.username};
+      cli =
+        (import ./cli.nix {
+          inherit (sys) pkgs;
+          cfg = sys.config.flakelab;
+        }).flakelab;
+      key = ".local/share/flakelab/tycswap/bin/tycswap";
+      fake =
+        name:
+        pkgs.writeShellScriptBin name ''
+          echo "${name} 0.1.0"
+        '';
+    in
+    pkgs.runCommandLocal "flakelab-check-doctor-tycswap-path" { } ''
+      export HOME="$TMPDIR/home"
+      mkdir -p "$HOME/${builtins.dirOf key}"
+      ln -s ${hm.home.file.${key}.source} "$HOME/${key}"
+      printf '%s' ${lib.escapeShellArg hm.programs.zsh.envExtra} > "$HOME/.zshenv"
+      version="[ OK ] $(${lib.getExe tycswap} --version)"
+      warning="[WARN] this shell's tycswap is not the installed one:"
+      # doctor <name> <folder on the caller's PATH>: the Switcher section, in the file <name>.
+      doctor() {
+        env -i HOME="$HOME" PATH="$2:${pkgs.coreutils}/bin" ${cli}/bin/flakelab doctor > "$1.all" 2>&1 < /dev/null || true
+        awk '/^==> /{on = $0 == "==> Switcher"} on' "$1.all" > "$1"
+      }
+      doctor older ${fake "tycswap"}/bin &
+      doctor oldname ${fake "cswap"}/bin &
+      doctor folder "$HOME/${builtins.dirOf key}" &
+      doctor profile ${tycswap}/bin &
+      doctor none ${pkgs.coreutils}/bin &
+      wait
+      head -n 20 older oldname folder profile none
+      for case in older oldname folder profile; do grep -qF "$version" "$case"; done
+      grep -qF "$warning tycswap 0.1.0 (${fake "tycswap"}/bin/tycswap)" older
+      grep -qF "$warning cswap 0.1.0 (${fake "cswap"}/bin/cswap)" oldname
+      if grep -F "$warning" folder profile; then exit 1; fi
+      grep -qF '[FAIL] tycswap not on PATH' none
+      touch "$out"
+    '';
 
   # The auto-switch timer is tycswap's `tycswap auto --once` on a user timer,
   # present only when an interval is set and the binary is installed; the

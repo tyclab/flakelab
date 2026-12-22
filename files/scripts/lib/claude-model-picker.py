@@ -88,8 +88,8 @@ def choose(terminal, resume):
     return f"model {model}" if from_settings else "default"
 
 
-def start_choice(resume):
-    request = subprocess.run(["tycswap", "start", "--next", "show"], stdout=subprocess.PIPE,
+def start_choice(tycswap, resume):
+    request = subprocess.run([tycswap, "start", "--next", "show"], stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL)
     if request.returncode == 0 and request.stdout in (b"none\n", b"none"):
         with os.fdopen(3, "w") as terminal:
@@ -99,6 +99,6 @@ def start_choice(resume):
 
 if __name__ == "__main__":
     try:
-        print(start_choice(sys.argv[1:] == ["resume"]))
+        print(start_choice(sys.argv[1], sys.argv[2:] == ["resume"]))
     except KeyboardInterrupt:
         print("cancel")

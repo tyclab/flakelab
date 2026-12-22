@@ -464,6 +464,32 @@ one held for approval (#450's got none): auto-merge merges with the token that
 armed it, the workflow's `GITHUB_TOKEN`, and its push starts no workflow. The
 pull request's head is the same tree, tested on an up-to-date branch.
 
+## `tycswap` in an old session is an old version
+
+`flakelab sessions` used to put tycswap's store path on the PATH of its windows
+and of the tmux server it started, and a running process keeps its PATH. There,
+`command -v tycswap` can print a path like
+`/nix/store/…-tycswap-<version>/bin/tycswap`, whatever is installed now, and
+`flakelab doctor` warns that this shell's tycswap is not the installed one.
+
+`claude` is right at once, and so is `tycswap` in every new zsh that keeps the PATH
+`.zshenv` gave it. These stay old:
+
+- A shell from before the change: open a new one, or call
+  `~/.local/share/flakelab/tycswap/bin/tycswap`, which is the installed one.
+- A shell that is not zsh, in a session from before the change, until the session
+  restarts.
+- The shell tool of a Claude Code session from before the change: every call sets
+  the PATH recorded at the session's start (`~/.claude/shell-snapshots/`) after
+  `.zshenv` has run, until the session restarts.
+- A tmux server or Codex's shared server from before the change, for what it
+  starts without a zsh, until it restarts. Windows that `flakelab sessions --start`
+  opens on that tmux server are right.
+- A dashboard (`flakelab-web`) from before the change: it reads the accounts and
+  switches with the tycswap of its start. Restart it when `flakelab doctor` says
+  that it runs a previous generation's code (`remote-sessions.md` says what to
+  look at first).
+
 ## A question dialog shows three lines, or nothing
 
 Measured 2026-12-10 with a test server, Claude Code 2.1.341 and agy 1.5.28.

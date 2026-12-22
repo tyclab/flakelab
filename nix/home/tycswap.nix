@@ -7,6 +7,7 @@
 }:
 let
   cfg = osConfig.flakelab;
+  binDir = ".local/share/flakelab/tycswap/bin";
   # Timer: one `tycswap auto --once` per interval. A tick does nothing while tycswap's own
   # `autoswitch.enabled` is off (tray, dashboard, `tycswap auto on|off`), so the timer schedules and
   # the user decides; the activation only seeds "on" where no choice exists yet.
@@ -59,19 +60,31 @@ in
     }
   ];
 
+  # What a process that outlives updates runs tycswap through, a session window and the dashboard
+  # (nix/scripts.nix): this link follows every update where a store path would not.
+  home.file."${binDir}/tycswap" = lib.mkIf cfg.installTycswap {
+    source = lib.getExe pkgs.tycswap;
+  };
+
   home.sessionVariables = lib.mkIf spendArchiveEnabled { TYCSWAP_SPEND_ARCHIVE_DIR = cfg.stateRoot; };
   # .zshenv on every start: a shell whose parent sourced the session variables before this
   # activation skips them, and one started from an old tmux server or shell inherits a value, so
-  # where the archive is off it is dropped.
+  # where the archive is off it is dropped. The PATH such a shell inherits can name an older
+  # tycswap, so the folder goes before it, behind the claude launcher's (claude.nix, mkAfter).
   programs.zsh.envExtra =
-    if spendArchiveEnabled then
-      ''
-        export TYCSWAP_SPEND_ARCHIVE_DIR=${lib.escapeShellArg cfg.stateRoot}
-      ''
-    else
-      ''
-        unset TYCSWAP_SPEND_ARCHIVE_DIR
-      '';
+    lib.optionalString cfg.installTycswap ''
+      export PATH="$HOME/${binDir}:$PATH"
+    ''
+    + (
+      if spendArchiveEnabled then
+        ''
+          export TYCSWAP_SPEND_ARCHIVE_DIR=${lib.escapeShellArg cfg.stateRoot}
+        ''
+      else
+        ''
+          unset TYCSWAP_SPEND_ARCHIVE_DIR
+        ''
+    );
 
   systemd.user.services =
     lib.optionalAttrs cfg.installTycswap {

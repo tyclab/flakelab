@@ -409,7 +409,7 @@ in
             "${pkgs.python3}/bin/python3"
             "${../../files/scripts/lib/claude-model-picker.py}"
             printConfig
-            (lib.boolToString cfg.installTycswap)
+            (lib.optionalString cfg.installTycswap (lib.getExe pkgs.tycswap))
           ]
           (builtins.readFile ../../files/scripts/claude-start-launcher);
     };
