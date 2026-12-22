@@ -472,13 +472,16 @@ and of the tmux server it started, and a running process keeps its PATH. There,
 `/nix/store/…-tycswap-<version>/bin/tycswap`, whatever is installed now, and
 `flakelab doctor` warns that this shell's tycswap is not the installed one.
 
-`claude` is right at once, and so is `tycswap` in every new zsh, an agent's shell
-tool included. These stay old:
+`claude` is right at once, and so is `tycswap` in every new zsh that keeps the PATH
+`.zshenv` gave it. These stay old:
 
 - A shell from before the change: open a new one, or call
   `~/.local/share/flakelab/tycswap/bin/tycswap`, which is the installed one.
 - A shell that is not zsh, in a session from before the change, until the session
   restarts.
+- The shell tool of a Claude Code session from before the change: every call sets
+  the PATH recorded at the session's start (`~/.claude/shell-snapshots/`) after
+  `.zshenv` has run, until the session restarts.
 - A tmux server or Codex's shared server from before the change, for what it
   starts without a zsh, until it restarts. Windows that `flakelab sessions --start`
   opens on that tmux server are right.

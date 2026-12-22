@@ -61,7 +61,8 @@ while (( $# > 0 )); do
       echo "sandbox, which only a real agy session proves runs a command,"
       echo "a Windows sshd_config that cannot be read,"
       echo "no GitHub token for nix, or one not rendered or out of date,"
-      echo "run-time overrides of the auto-switch settings, Claude plugins installed,"
+      echo "run-time overrides of the auto-switch settings, a tycswap on the caller's PATH"
+      echo "that is not the installed one, Claude plugins installed,"
       echo "a claude in ~/.npm-global/bin that shadows the native one (reported, never"
       echo "removed), with installT3Code a t3 in ~/.local/bin, the Windows T3 Code app"
       echo "out of sync (flakelab t3code-windows --dry-run), the Claude update blockers, a local flakelab checkout that is"
@@ -763,7 +764,7 @@ else
   log_ok "$("${_cs_bin}" --version 2> /dev/null | tail -n 1)"
   if [[ "${FLAKELAB_CALLER_TYCSWAP:A}" != "${_cs_bin:A}" ]]; then
     log_warn "this shell's tycswap is not the installed one: $("${FLAKELAB_CALLER_TYCSWAP}" --version 2> /dev/null | tail -n 1) (${FLAKELAB_CALLER_TYCSWAP})"
-    log_hint "a new shell finds the installed one, and claude starts with it here too"
+    log_hint "a new terminal shell finds the installed one, an agent's shell tool once its session restarts; claude starts with it here too"
   fi
   if [[ ! -d "${TYCSWAP_STORE}" ]]; then
     log_ok "no stored logins (tycswap add starts the store)"

@@ -17,8 +17,10 @@ See proposal.md for the motivation. Today:
   through PATH.
 - The hooks in the Claude settings name tycswap by its store path and are rendered anew by every
   update, so they always run the installed one.
-- `.zshenv` is rendered by every update and read by every zsh that starts, also in an old session
-  and by an agent's shell tool. It already puts the launcher's folder first.
+- `.zshenv` is rendered by every update and read by every zsh that starts, also in an old session.
+  It already puts the launcher's folder first. Claude Code's shell tool reads it too and then sets
+  the PATH recorded at its session's start (`~/.claude/shell-snapshots/`), so `.zshenv` does not
+  reach it (verification, 2026-12-22).
 - The dashboard's wrapper names tycswap by its store path, and activation never restarts the
   dashboard. The doctor compares the path of the dashboard's `web.py`, which an update that moves
   tycswap alone does not change.
@@ -38,7 +40,8 @@ See proposal.md for the motivation. Today:
 **Non-Goals:**
 
 - Changing the PATH of processes that already run: a shell, a tmux server, Codex's shared server, a
-  dashboard from before this change. They follow once they restart.
+  dashboard from before this change, and the PATH a Claude Code session recorded for its shell
+  tool. They follow once they restart.
 - The sessions command of flakelab's dashboard service (`flakelab-web`). Activation does not restart
   that service on purpose, and until it restarts it starts sessions with the sessions wrapper of its
   own generation. tycswap's own dashboard (`flakelab-tycswap-app`) names a store path, and
@@ -80,7 +83,8 @@ See proposal.md for the motivation. Today:
 
 - [The folder's link is missing or dangling, for example between two activation steps] → the
   launcher does not depend on it (decision 1); a window then finds the `tycswap` of the caller's
-  PATH, or none, until the activation is done, as for any other managed file.
+  PATH, or none, and the dashboard's account list and switch fail, until the activation is done,
+  as for any other managed file.
 - [A shell from before this change, or one that is not zsh in a session from before it] → `tycswap`
   typed in it stays old; the doctor warns there, and `known-issues.md` names it.
 - [`Preserve per-command pinned PATHs` in AGENTS.md] → the wrapper's other pinned tools stay.

@@ -620,7 +620,7 @@ contains "the version line is the installed one's" "${out}" "[ OK ] tycswap v0.3
 contains "the roster is read with it"              "${out}" "[ OK ] 0 stored login(s); active: none"
 check    "the older one says its version and nothing else" "$(<"${BASE}/older/calls")" "--version"
 contains "a warning names what the shell resolves" "${out}" "[WARN] this shell's tycswap is not the installed one: tycswap v0.1.0 (${BASE}/older/tycswap)"
-contains "and what is right"                       "${out}" "a new shell finds the installed one, and claude starts with it here too"
+contains "and what is right"                       "${out}" "a new terminal shell finds the installed one, an agent's shell tool once its session restarts; claude starts with it here too"
 
 print -r -- "switcher: a shell that resolves the installed one"
 ln -s "${TOOLS}/tycswap" "${BASE}/folder/tycswap"

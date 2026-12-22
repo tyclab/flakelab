@@ -2,8 +2,8 @@
 
 ## Purpose
 
-Which tycswap the `claude` and `tycswap` calls of a session run, so that one account store is not
-read and written by two versions after an update.
+Which tycswap a session's `claude` and `tycswap` calls, the dashboard and the doctor run, so that
+one account store is not read and written by two versions after an update.
 
 ## ADDED Requirements
 
@@ -109,7 +109,7 @@ Source: lead, 2026-12-22, from the review of this change: the doctor ran the ses
 #### Scenario: The doctor in a shell from before an update
 
 - **WHEN** `flakelab doctor` runs in a shell whose PATH names an older tycswap first
-- **THEN** the version line and the store checks come from the installed tycswap, and a warning names the version the shell resolves and says that a new shell finds the installed one
+- **THEN** the version line and the store checks come from the installed tycswap, and a warning names the version the shell resolves and says that a new terminal shell finds the installed one
 
 #### Scenario: The caller's PATH resolves the installed one
 
