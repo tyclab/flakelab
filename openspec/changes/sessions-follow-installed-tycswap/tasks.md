@@ -9,7 +9,7 @@
 
 - [x] 2.1 Tests first: the sessions suite (`files/scripts/test-claude-sessions`) or a flake check, one per scenario of "A session window resolves tycswap through a folder that follows updates": the PATH a window gets, from a terminal, from a caller without tycswap on PATH and from one that names an older tycswap, an update while the session runs, and the not-installed case; the folder's link names the installed program
 - [x] 2.2 The folder with its one link, rendered where the launcher folders are; the sessions wrapper's PATH names it where the store path stood; verify 2.1 passes and the wrapper's other pinned tools and their order are unchanged
-- [ ] 2.3 The CHANGELOG entry, the docs that describe the launcher and the wrapper's PATH (`docs/agents/cli-development.md`, README or `remote-sessions.md` where they name it), and `known-issues.md` for sessions started before this change; verify with `make lint`
+- [x] 2.3 The CHANGELOG entry, the docs that describe the launcher and the wrapper's PATH (`docs/agents/cli-development.md`, README or `remote-sessions.md` where they name it), and `known-issues.md` for sessions started before this change; verify with `make lint`
 
 ## 3. Verify
 

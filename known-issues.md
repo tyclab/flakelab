@@ -464,6 +464,23 @@ one held for approval (#450's got none): auto-merge merges with the token that
 armed it, the workflow's `GITHUB_TOKEN`, and its push starts no workflow. The
 pull request's head is the same tree, tested on an up-to-date branch.
 
+## `tycswap` in an old session is an old version
+
+`flakelab sessions` used to put tycswap's store path on the PATH of its windows
+and of the tmux server it started, and a running process keeps its PATH. In a
+session from before the change, `command -v tycswap` prints a path like
+`/nix/store/…-tycswap-<version>/bin/tycswap`, whatever is installed now.
+
+- `claude` is right at once, there too: its launcher runs the installed tycswap.
+- `tycswap` typed in that session follows once the session restarts. Until then
+  `~/.local/share/flakelab/tycswap/bin/tycswap` is the installed one.
+- A tmux server from before the change hands its old PATH to every window opened
+  without `flakelab sessions`, until the server ends with its last session.
+  Windows that `flakelab sessions --start` opens there are right.
+- The dashboard (`flakelab-web`) starts sessions with the sessions command of its
+  own generation, so restart it too when `flakelab doctor` says that it runs a
+  previous one (`remote-sessions.md` says what to look at first).
+
 ## A question dialog shows three lines, or nothing
 
 Measured 2026-12-10 with a test server, Claude Code 2.1.341 and agy 1.5.28.

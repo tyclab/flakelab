@@ -171,6 +171,13 @@ rules and the measured behaviour the code does not show.
 - `nix/home/claude.nix` puts a launcher ahead of native Claude on PATH that
   runs `tycswap start -- <real claude>` once; a nonzero start never retries.
   Never alias `claude` to `tycswap start -- claude`. Suite: `test-claude-start`.
+- A session outlives updates, so flakelab gives it no store path of tycswap to
+  keep and starts none from its PATH: the launcher and its model picker run the
+  path rendered into the launcher, and the sessions wrapper's PATH, which every
+  window and a tmux server it starts keep, names
+  `~/.local/share/flakelab/tycswap/bin` (`nix/home/tycswap.nix`), whose one link
+  every update renews. Wrappers that run anew each time keep the store path.
+  Flake checks `claude-start-launcher` and `sessions-tycswap-path`.
 - Only `claude` typed alone at an interactive zsh prompt, or with a resume or
   continue flag and neither `--model` nor print mode, asks for the model
   (`lib/claude-model-prompt.zsh` marks the line, `lib/claude-model-picker.py`
