@@ -3254,6 +3254,53 @@ in
         touch "$out"
       '';
 
+  # `flakelab doctor` through the real command and the rendered .zshenv, which puts the
+  # tycswap folder on the router's PATH: the installed tycswap is checked, and the one the
+  # caller's PATH names is told apart from it.
+  doctor-tycswap-path =
+    let
+      inherit (nixpkgs) lib;
+      sys = self.nixosConfigurations.default;
+      hm = sys.config.home-manager.users.${sys.config.flakelab.username};
+      cli =
+        (import ./cli.nix {
+          inherit (sys) pkgs;
+          cfg = sys.config.flakelab;
+        }).flakelab;
+      key = ".local/share/flakelab/tycswap/bin/tycswap";
+      fake =
+        name:
+        pkgs.writeShellScriptBin name ''
+          echo "${name} 0.1.0"
+        '';
+    in
+    pkgs.runCommandLocal "flakelab-check-doctor-tycswap-path" { } ''
+      export HOME="$TMPDIR/home"
+      mkdir -p "$HOME/${builtins.dirOf key}"
+      ln -s ${hm.home.file.${key}.source} "$HOME/${key}"
+      printf '%s' ${lib.escapeShellArg hm.programs.zsh.envExtra} > "$HOME/.zshenv"
+      version="[ OK ] $(${lib.getExe tycswap} --version)"
+      warning="[WARN] this shell's tycswap is not the installed one:"
+      # doctor <name> <folder on the caller's PATH>: the Switcher section, in the file <name>.
+      doctor() {
+        env -i HOME="$HOME" PATH="$2:${pkgs.coreutils}/bin" ${cli}/bin/flakelab doctor > "$1.all" 2>&1 < /dev/null || true
+        awk '/^==> /{on = $0 == "==> Switcher"} on' "$1.all" > "$1"
+      }
+      doctor older ${fake "tycswap"}/bin &
+      doctor oldname ${fake "cswap"}/bin &
+      doctor folder "$HOME/${builtins.dirOf key}" &
+      doctor profile ${tycswap}/bin &
+      doctor none ${pkgs.coreutils}/bin &
+      wait
+      head -n 20 older oldname folder profile none
+      for case in older oldname folder profile; do grep -qF "$version" "$case"; done
+      grep -qF "$warning tycswap 0.1.0 (${fake "tycswap"}/bin/tycswap)" older
+      grep -qF "$warning cswap 0.1.0 (${fake "cswap"}/bin/cswap)" oldname
+      if grep -F "$warning" folder profile; then exit 1; fi
+      grep -qF '[FAIL] tycswap not on PATH' none
+      touch "$out"
+    '';
+
   # The auto-switch timer is tycswap's `tycswap auto --once` on a user timer,
   # present only when an interval is set and the binary is installed; the
   # quota hook follows the same switch. The global compinit stays off

@@ -595,6 +595,9 @@ rec {
     }
     export FLAKELAB_AGY_AGENT_DEFAULTS=${lib.boolToString cfg.agy.agentDefaults}
     export FLAKELAB_INSTALL_TYCSWAP=${lib.boolToString cfg.installTycswap}
+    ${lib.optionalString cfg.installTycswap ''
+      export FLAKELAB_TYCSWAP=${lib.getExe pkgs.tycswap}
+    ''}
     export FLAKELAB_INSTALL_T3CODE=${lib.boolToString cfg.installT3Code}
     export FLAKELAB_TYCSWAP_AUTOSWITCH=${lib.boolToString (cfg.tycswapAutoSwitchInterval != null)}
     ${trayEnv}

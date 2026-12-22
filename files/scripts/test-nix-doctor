@@ -119,13 +119,14 @@ claude_section() {
 }
 
 # switcher_section [<systemctl exit status>] [VAR=value...]: the doctor's Switcher
-# section with tycswap stubbed on PATH (FAKE_TYCSWAP_LIST its list --json answer,
+# section with tycswap stubbed, installed and on PATH (FAKE_TYCSWAP_LIST its list --json answer,
 # FAKE_TYCSWAP_ERR a failure); with a numeric first argument, under a systemctl
 # that exits as given.
 switcher_section() {
   local tools="${TOOLS}"
   if [[ "${1:-}" == <-> ]]; then stub systemctl "$1"; ln -sf "${TOOLS}/tycswap" "${UMT}/tycswap"; tools="${UMT}"; shift; fi
-  section Switcher PATH="${tools}" HOME="${BASE}/home" FLAKELAB_TARGET=other FLAKELAB_INSTALL_TYCSWAP=true "$@"
+  section Switcher PATH="${tools}" HOME="${BASE}/home" FLAKELAB_TARGET=other FLAKELAB_INSTALL_TYCSWAP=true \
+    FLAKELAB_TYCSWAP="${TOOLS}/tycswap" FLAKELAB_CALLER_TYCSWAP="${TOOLS}/tycswap" "$@"
 }
 cat > "${TOOLS}/tycswap" <<'STUB'
 #!/usr/bin/env zsh
@@ -138,8 +139,6 @@ case "$1" in
 esac
 STUB
 chmod +x "${TOOLS}/tycswap"
-NOTYCSWAP="${BASE}/notycswap"; mkdir -p "${NOTYCSWAP}"
-for f in "${TOOLS}"/*(N); do [[ "${f:t}" == tycswap ]] || ln -s "${f}" "${NOTYCSWAP}/${f:t}"; done
 
 # cgroup_section <target> [<PID 1 cgroup line> [<PID 1 comm>]]: the doctor's "systemd
 # cgroup" section against the fake tree under ${CGT}, the record at ${CGREC} and the
@@ -606,19 +605,31 @@ contains "says so" "$(section Switcher PATH="${TOOLS}" HOME="${BASE}/home" FLAKE
 print -r -- "switcher: the wrapper variable absent (a checkout run)"
 contains "is a note, not a verdict" "$(section Switcher PATH="${TOOLS}" HOME="${BASE}/home" FLAKELAB_TARGET=other)" "[ OK ] note: not run through the wrapper; the switcher is not checked"
 
-print -r -- "switcher: the binary under its old name"
-OLDNAME="${BASE}/oldname"; mkdir -p "${OLDNAME}"
-for f in "${NOTYCSWAP}"/*(N); do ln -s "${f}" "${OLDNAME}/${f:t}"; done
-print -rl -- '#!/usr/bin/env zsh' 'case "$1" in --version) print -r -- "cswap 0.2.0" ;; list) print -r -- "{\"schemaVersion\":1,\"activeAccountNumber\":null,\"accounts\":[]}" ;; *) exit 2 ;; esac' > "${OLDNAME}/cswap"
-chmod +x "${OLDNAME}/cswap"
-out="$(section Switcher PATH="${OLDNAME}" HOME="${BASE}/home" FLAKELAB_TARGET=other FLAKELAB_INSTALL_TYCSWAP=true)"
-contains "is found"                "${out}" "[ OK ] cswap 0.2.0"
-lacks    "and not reported missing" "${out}" "not on PATH"
-
-print -r -- "switcher: installed but not on PATH"
-out="$(section Switcher PATH="${NOTYCSWAP}" HOME="${BASE}/home" FLAKELAB_TARGET=other FLAKELAB_INSTALL_TYCSWAP=true)"
+print -r -- "switcher: installed but not on the caller's PATH"
+out="$(switcher_section FLAKELAB_CALLER_TYCSWAP=)"
 contains "fails"          "${out}" "[FAIL] tycswap not on PATH"
 contains "with the fix"   "${out}" "flakelab update installs it"
+
+print -r -- "switcher: a shell from before an update"
+mkdir -p "${BASE}/older" "${BASE}/home/.local/share/tycswap" "${BASE}/folder"
+chmod 700 "${BASE}/home/.local/share/tycswap"
+print -rl -- '#!/bin/sh' "echo \"\$1\" >> ${BASE}/older/calls" 'echo "tycswap v0.1.0"' > "${BASE}/older/tycswap"
+chmod +x "${BASE}/older/tycswap"
+out="$(switcher_section PATH="${BASE}/older:${TOOLS}" FLAKELAB_CALLER_TYCSWAP="${BASE}/older/tycswap")"
+contains "the version line is the installed one's" "${out}" "[ OK ] tycswap v0.3.0"
+contains "the roster is read with it"              "${out}" "[ OK ] 0 stored login(s); active: none"
+check    "the older one says its version and nothing else" "$(<"${BASE}/older/calls")" "--version"
+contains "a warning names what the shell resolves" "${out}" "[WARN] this shell's tycswap is not the installed one: tycswap v0.1.0 (${BASE}/older/tycswap)"
+contains "and what is right"                       "${out}" "a new shell finds the installed one, and claude starts with it here too"
+
+print -r -- "switcher: a shell that resolves the installed one"
+ln -s "${TOOLS}/tycswap" "${BASE}/folder/tycswap"
+for caller in "${TOOLS}/tycswap" "${BASE}/folder/tycswap"; do
+  out="$(switcher_section FLAKELAB_CALLER_TYCSWAP="${caller}")"
+  contains "prints the version line: ${caller:h:t}" "${out}" "[ OK ] tycswap v0.3.0"
+  lacks    "and no warning: ${caller:h:t}"          "${out}" "[WARN]"
+done
+rm -r "${BASE}/home/.local/share/tycswap"
 
 print -r -- "switcher: no store"
 out="$(switcher_section)"
@@ -712,7 +723,7 @@ contains "without an interval it is a note" "${out}" "[ OK ] note: no auto-switc
 # A systemctl that answers list-timers with FAKE_TIMERS: the scheduled branch.
 print -rl -- '#!/bin/sh' 'case "$*" in *list-timers*) printf "%s\n" "${FAKE_TIMERS:-}" ;; esac' 'exit 0' > "${UMT}/systemctl"
 chmod +x "${UMT}/systemctl"; ln -sf "${TOOLS}/tycswap" "${UMT}/tycswap"
-out="$(section Switcher PATH="${UMT}" HOME="${BASE}/home" FLAKELAB_TARGET=other FLAKELAB_INSTALL_TYCSWAP=true FLAKELAB_TYCSWAP_AUTOSWITCH=true FAKE_TIMERS='flakelab-tycswap-autoswitch.timer  loaded active waiting')"
+out="$(switcher_section PATH="${UMT}" FLAKELAB_TYCSWAP_AUTOSWITCH=true FAKE_TIMERS='flakelab-tycswap-autoswitch.timer  loaded active waiting')"
 contains "a scheduled timer passes" "${out}" "[ OK ] auto-switch timer scheduled (flakelab-tycswap-autoswitch.timer)"
 
 # The Windows tray: nix-tycswap-tray stubbed on PATH answers status with
@@ -777,7 +788,7 @@ for tray_output in '' 'tray: running: pid 7'; do
   contains "a failed status cannot disappear behind empty or OK output" "${out}" "[WARN] tray status failed (exit 7)"
   check "the status failure is counted once" "$(print -r -- "${out}" | grep -c '\[WARN\]')" "1"
 done
-out="$(section Switcher PATH="${NOTRAY}" HOME="${BASE}/home" FLAKELAB_TARGET=wsl FLAKELAB_INSTALL_TYCSWAP=true FLAKELAB_TYCSWAP_APP_PORT=7337)"
+out="$(switcher_section PATH="${NOTRAY}" FLAKELAB_TARGET=wsl FLAKELAB_TYCSWAP_APP_PORT=7337)"
 contains "no nix-tycswap-tray on PATH warns"          "${out}" "[WARN] tycswapAppPort is set, but nix-tycswap-tray is not on PATH"
 out="$(switcher_section FLAKELAB_TYCSWAP_APP_PORT=7337 FAKE_TRAY_OUT='tray: off: start the tray (none running)' FAKE_TRAY_RC=1)"
 contains "another target is a note"                   "${out}" "[ OK ] note: tycswapAppPort is set, but only the wsl target has a Windows tray"
