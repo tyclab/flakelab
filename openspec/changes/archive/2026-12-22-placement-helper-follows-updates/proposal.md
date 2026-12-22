@@ -8,10 +8,11 @@ the login environment and the sessions command set it to the helper's store path
 process keeps its environment, and the sessions command hands the caller's value on to every
 window. So after `flakelab update` a session from before it, and every lane it opens, still asks
 through the helper of its start. This is the fault of `sessions-follow-installed-tycswap`, one
-variable further; that change's review named it. Measured on a WSL workstation: a session from
-before two updates named a helper path that the installed generation no longer has. The garbage
-collector keeps such a path while a process names it (`nix-store --gc --print-roots` lists it), so
-nothing fails; the helper is only old.
+variable further; that change's review named it. It shows at the first update that changes the
+helper. On the WSL workstation it was read on, every generation from 2026-12-19 to 2026-12-22
+installed the same helper, so no session there asked through an earlier one in those days. The
+garbage collector keeps such a path while a process names it (`nix-store --gc --print-roots`
+lists it), so nothing fails then; the helper is only old.
 
 ## What Changes
 
