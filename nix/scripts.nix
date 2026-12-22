@@ -262,11 +262,17 @@ rec {
     exec ${zsh} ${s}/notify "$@"
   '';
 
-  # The dashboard: python3 from the store, the page from the store, the two
-  # commands it shells out to by their wrappers so their pinned PATHs hold.
+  # The dashboard: python3 from the store, the page from the store, the sessions
+  # command by its wrapper so its pinned PATH holds. It outlives updates, so it runs
+  # tycswap through the folder that follows them (nix/home/tycswap.nix).
   web = pkgs.writeShellScriptBin "web" ''
     export FLAKELAB_WEB_STATIC=${../files/config/web}
-    export FLAKELAB_WEB_TYCSWAP=${lib.getExe pkgs.tycswap}
+    export FLAKELAB_WEB_TYCSWAP=${
+      if cfg.installTycswap then
+        ''"$HOME/.local/share/flakelab/tycswap/bin/tycswap"''
+      else
+        lib.getExe pkgs.tycswap
+    }
     export FLAKELAB_WEB_SESSIONS=${claude-sessions}/bin/claude-sessions
     export PATH=${
       bin [
