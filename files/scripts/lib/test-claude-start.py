@@ -430,6 +430,18 @@ class PickerTests(LauncherFixture):
                 self.assertNotIn(b"Enter", rest)
                 self.assert_calls([QUERY, invocation], native_args)
 
+    def test_every_call_of_a_typed_start_gets_the_folder_entry_for_an_earlier_helper(self):
+        self.command(f"export TYCSWAP_PLACEMENT_BROKER={EARLIER_QUESTIONS}")
+        for key, invocation in ((b"m", ["start", "--mythos"]),
+                                (b"f", self.normal_start("--model", "fable"))):
+            with self.subTest(key=key):
+                self.calls_file.unlink(missing_ok=True)
+                self.choose("opus", key)
+                self.assertEqual(
+                    [(call["tool"], call["env"].get("TYCSWAP_PLACEMENT_BROKER")) for call in self.calls()],
+                    [(tool, str(self.home / QUESTIONS)) for tool in ("tycswap", "tycswap", "claude")])
+                self.assert_calls([QUERY, invocation], invocation[3:])
+
     def test_unconfigured_default_keeps_all_three_options(self):
         self.settings.unlink()
         line, _ = self.choose("Claude default", b"\r")
