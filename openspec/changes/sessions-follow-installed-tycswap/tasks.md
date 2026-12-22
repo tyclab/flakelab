@@ -14,7 +14,7 @@
 ## 3. Verify
 
 - [x] 3.1 `nix fmt`, `make lint`, the offline suites of the touched scripts, the flake checks that cover the launcher and the sessions wrapper, `openspec validate --all --strict`
-- [ ] 3.2 A reviewer who did not build reads the diff against each scenario; the pull request lists the findings and what became of each
+- [x] 3.2 A reviewer who did not build reads the diff against each scenario; the pull request lists the findings and what became of each
 
 ## 4. After the review
 
