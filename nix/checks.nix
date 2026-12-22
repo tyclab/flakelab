@@ -3040,6 +3040,9 @@ in
         questions.enable = true;
         questions.nativeDialogs = true;
       });
+      asking = hmOf (ext {
+        questions.enable = true;
+      });
       key = ".local/share/flakelab/claude/bin/claude";
       dir = "$HOME/.local/share/flakelab/claude/bin";
       tycswapDir = "$HOME/.local/share/flakelab/tycswap/bin";
@@ -3084,6 +3087,26 @@ in
           <(PATH="$PWD/older:$HOME/.local/bin:$PATH" zsh -fc '. ./zshenv; print -r -- $path[1]; command -v tycswap claude')
         printf '%s' ${lib.escapeShellArg noTycswap.programs.zsh.envExtra} > zshenv
         test "$(PATH="$PWD/older:$PATH" zsh -fc '. ./zshenv; command -v tycswap')" = "$PWD/older/tycswap"
+        # Such a session's TYCSWAP_PLACEMENT_BROKER names an earlier question helper too.
+        entry="$HOME/.local/share/flakelab/questions/bin/flakelab-questions"
+        earlier=/nix/store/${lib.fixedWidthString 32 "0" ""}-flakelab-questions/bin/flakelab-questions
+        # broker <expected> [<inherited value>]: what a zsh has after ./zshenv, and hands to its children.
+        broker() {
+          diff <(printf '%s\n' "$1") \
+            <(env "''${@:2}" zsh -fc '. ./zshenv; python3 -c "import os; print(os.environ.get(\"TYCSWAP_PLACEMENT_BROKER\", \"none\"))"')
+        }
+        printf '%s' ${lib.escapeShellArg asking.programs.zsh.envExtra} > zshenv
+        broker "$entry" TYCSWAP_PLACEMENT_BROKER="$earlier"
+        for own in "$entry" /fixture/questions "" "/fixture$earlier" "$earlier-own"; do
+          broker "$own" TYCSWAP_PLACEMENT_BROKER="$own"
+        done
+        broker none
+        # Without the questions, and without tycswap, no value is changed.
+        for zshenv in ${lib.escapeShellArg hm.programs.zsh.envExtra} ${lib.escapeShellArg questionsOnly.programs.zsh.envExtra}; do
+          printf '%s' "$zshenv" > zshenv
+          if grep -E 'PLACEMENT|placement|flakelab-questions' zshenv; then exit 1; fi
+          broker "$earlier" TYCSWAP_PLACEMENT_BROKER="$earlier"
+        done
         grep -q '^# tycswap-start-launcher$' "$got"
         test "$(head -n1 "$got")" = '#!${pkgs.bash}/bin/bash'
         grep -q '${pkgs.coreutils}/bin/realpath' "$got"
@@ -3273,7 +3296,7 @@ in
         }
         # window <name> <box> <sessions wrapper> <expected> [<caller's variable>]
         window() {
-          mkdir "$TMPDIR/$1"
+          mkdir -p "$TMPDIR/$1"
           env -i HOME="$TMPDIR/$2" LC_ALL=C.UTF-8 SHELL=${pkgs.runtimeShell} TMUX_TMPDIR="$TMPDIR/$1" \
             PATH=${pkgs.coreutils}/bin "''${@:5}" "$3" --start claude "$TMPDIR/$1" --detach
           appears "$TMPDIR/$1/start"
@@ -3287,11 +3310,17 @@ in
         window session on ${sessionsOf on} "$entry" TYCSWAP_PLACEMENT_BROKER="$entry"
         window earlier on ${sessionsOf on} "$entry" TYCSWAP_PLACEMENT_BROKER="$earlier"
         window own on ${sessionsOf on} /fixture/questions TYCSWAP_PLACEMENT_BROKER=/fixture/questions
+        # A server that already runs without the variable: only the sessions command hands it on.
+        mkdir "$TMPDIR/running"
+        env -i HOME="$TMPDIR/on" LC_ALL=C.UTF-8 SHELL=${pkgs.runtimeShell} TMUX_TMPDIR="$TMPDIR/running" \
+          PATH=${pkgs.coreutils}/bin ${lib.getExe pkgs.tmux} new-session -d -s agents
+        window running on ${sessionsOf on} "$entry"
+        if TMUX_TMPDIR="$TMPDIR/running" tmux show-environment -g TYCSWAP_PLACEMENT_BROKER; then exit 1; fi
         window none off ${sessionsOf off} none
         window kept off ${sessionsOf off} "$earlier" TYCSWAP_PLACEMENT_BROKER="$earlier"
 
         ln -sfn ${newer} "$entry"
-        for name in service session earlier; do
+        for name in service session earlier running; do
           touch "$TMPDIR/$name/updated"
           appears "$TMPDIR/$name/after"
           test "$(cat "$TMPDIR/$name/after")" = newer

@@ -67,9 +67,8 @@ fi
 export -n FLAKELAB_CLAUDE_PROMPT_PID
 # A session keeps the helper of its start, and hands it to the lanes it opens. The entry
 # and not this generation's store path: the session started here outlives updates too.
-if [[ -n "@questions@" &&
-      ${TYCSWAP_PLACEMENT_BROKER:-} =~ ^/nix/store/[0-9a-z]{32}-flakelab-questions/bin/flakelab-questions$ ]]; then
-  export TYCSWAP_PLACEMENT_BROKER="@questions@"
+if [[ -n "@questions@" ]]; then
+  . "@placement@" "@questions@"
 fi
 if [[ -n "@tycswap@" ]]; then
   if [[ ${FLAKELAB_CLAUDE_PROMPT_PID:-} == "$PPID" && -t 0 && -t 1 && -t 2 &&

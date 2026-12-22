@@ -98,6 +98,7 @@ class LauncherFixture(unittest.TestCase):
         source = source.replace("@python@", sys.executable)
         source = source.replace("@tycswap@", str(self.tycswap) if tycswap is None else tycswap)
         source = source.replace("@printConfig@", str(self.root / "print.json"))
+        source = source.replace("@placement@", str(SCRIPTS / "lib/placement-helper.sh"))
         source = source.replace("@questions@", f"$HOME/{QUESTIONS}" if questions else "")
         self.launcher.write_text(source.replace("@picker@", str(picker)))
 

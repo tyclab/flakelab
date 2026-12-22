@@ -409,6 +409,7 @@ in
             "@picker@"
             "@printConfig@"
             "@tycswap@"
+            "@placement@"
             "@questions@"
           ]
           [
@@ -418,6 +419,7 @@ in
             "${../../files/scripts/lib/claude-model-picker.py}"
             printConfig
             (lib.optionalString cfg.installTycswap (lib.getExe pkgs.tycswap))
+            "${../../files/scripts/lib/placement-helper.sh}"
             (lib.optionalString (sharedMcp.placementHelper != "") "$HOME/${sharedMcp.placementHelper}")
           ]
           (builtins.readFile ../../files/scripts/claude-start-launcher);

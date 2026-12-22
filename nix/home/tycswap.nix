@@ -76,9 +76,13 @@ in
   # activation skips them, and one started from an old tmux server or shell inherits a value, so
   # where the archive is off it is dropped. The PATH such a shell inherits can name an older
   # tycswap, so the folder goes before it, behind the claude launcher's (claude.nix, mkAfter).
+  # An earlier question helper in TYCSWAP_PLACEMENT_BROKER is replaced as the launcher does it.
   programs.zsh.envExtra =
     lib.optionalString cfg.installTycswap ''
       export PATH="$HOME/${binDir}:$PATH"
+    ''
+    + lib.optionalString (placementHelper != "") ''
+      source ${../../files/scripts/lib/placement-helper.sh} "$HOME/${placementHelper}"
     ''
     + (
       if spendArchiveEnabled then
