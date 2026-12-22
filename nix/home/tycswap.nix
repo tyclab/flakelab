@@ -23,6 +23,7 @@ let
     && cfg.stateTranscripts;
   inherit (flakelab) neverRestartedByActivation;
   scripts = import ../scripts.nix { inherit pkgs cfg; };
+  inherit (import ../mcp-clients.nix { inherit pkgs cfg; }) placementHelper servers;
   # A Claude session that hit a limit parks until its reset and never re-reads the login, so a
   # switch alone leaves it waiting: after every tick, parked sessions on room are told to go on.
   wake = on && cfg.installClaude;
@@ -64,6 +65,10 @@ in
   # (nix/scripts.nix): this link follows every update where a store path would not.
   home.file."${binDir}/tycswap" = lib.mkIf cfg.installTycswap {
     source = lib.getExe pkgs.tycswap;
+  };
+  # The question helper beside it, for what keeps TYCSWAP_PLACEMENT_BROKER past an update.
+  home.file.${placementHelper} = lib.mkIf (placementHelper != "") {
+    source = servers.flakelab-questions.command;
   };
 
   home.sessionVariables = lib.mkIf spendArchiveEnabled { TYCSWAP_SPEND_ARCHIVE_DIR = cfg.stateRoot; };
