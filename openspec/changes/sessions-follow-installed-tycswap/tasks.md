@@ -2,8 +2,8 @@
 
 ## 1. The launcher
 
-- [ ] 1.1 Tests first in the launcher's suite (`files/scripts/lib/test-claude-start.py`), one per scenario of "The start launcher runs the installed tycswap": an older fake tycswap first on PATH is not run, no tycswap on PATH still starts through the installed one, the model question's next-start read, and the not-installed case; the first three fail on the code before
-- [ ] 1.2 The launcher and its model picker run the rendered path; `nix/home/claude.nix` renders it; verify 1.1 passes, and that the rendered launcher of a configuration with tycswap names its store path and the one without names none (a check in `nix/checks.nix`)
+- [x] 1.1 Tests first in the launcher's suite (`files/scripts/lib/test-claude-start.py`), one per scenario of "The start launcher runs the installed tycswap": an older fake tycswap first on PATH is not run, no tycswap on PATH still starts through the installed one, the model question's next-start read, and the not-installed case; the first three fail on the code before
+- [x] 1.2 The launcher and its model picker run the rendered path; `nix/home/claude.nix` renders it; verify 1.1 passes, and that the rendered launcher of a configuration with tycswap names its store path and the one without names none (a check in `nix/checks.nix`)
 
 ## 2. The window's PATH
 

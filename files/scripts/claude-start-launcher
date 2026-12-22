@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tycswap-start-launcher
-# Rendered by claude.nix with a pinned interpreter and realpath. Keep the
-# installer's ~/.local/bin/claude link intact, including across self-updates.
+# Rendered by claude.nix with a pinned interpreter and realpath, and the path of
+# the tycswap it installs (empty without one): a session's PATH can hold an older
+# one. Keep the installer's ~/.local/bin/claude link intact, including across self-updates.
 
 set -- "$("@realpath@" -e -- "$HOME/.local/bin/claude" 2>/dev/null)" "$@"
 if [[ -z "$1" || ! -x "$1" || -d "$1" ]]; then
@@ -16,7 +17,7 @@ fi
 model_choice() {
   local answer
   # fd 3 carries the prompt. A failing picker gets one launcher diagnostic.
-  if answer=$("@python@" -I "@picker@" "$@" 3>&2 2>/dev/null); then
+  if answer=$("@python@" -I "@picker@" "@tycswap@" "$@" 3>&2 2>/dev/null); then
     printf '%s' "$answer"
   elif [[ ${1:-} == resume ]]; then
     printf '%s\n' 'claude: model picker failed; resuming without a model choice.' >&2
@@ -62,7 +63,7 @@ fi
 
 # Keep the preexec marker in this shell only, including for the query.
 export -n FLAKELAB_CLAUDE_PROMPT_PID
-if @tycswap@ && command -v tycswap >/dev/null 2>&1; then
+if [[ -x "@tycswap@" ]]; then
   if [[ ${FLAKELAB_CLAUDE_PROMPT_PID:-} == "$PPID" && -t 0 && -t 1 && -t 2 &&
         ! -v CI && ! -v CLAUDECODE && ! -v CODEX_THREAD_ID &&
         ! -v TYCSWAP_NO_PROMPT && ! -v FLAKELAB_NO_PROMPT ]]; then
@@ -70,7 +71,7 @@ if @tycswap@ && command -v tycswap >/dev/null 2>&1; then
       # The answer goes in $2: a variable could be one exported to the child.
       set -- "$1" "$(model_choice)"
       case $2 in
-        mythos) exec tycswap start --mythos ;;
+        mythos) exec "@tycswap@" start --mythos ;;
         fable | opus) set -- "$1" --model "$2" ;;
         "model "?*) set -- "$1" --model "${2#model }" ;;
         cancel) exit 130 ;;
@@ -86,6 +87,6 @@ if @tycswap@ && command -v tycswap >/dev/null 2>&1; then
       esac
     fi
   fi
-  exec tycswap start -- "$@"
+  exec "@tycswap@" start -- "$@"
 fi
 exec "$@"

@@ -58,7 +58,9 @@ class LauncherFixture(unittest.TestCase):
         self.native = self.home / ".local/bin/claude"
         self.launcher = self.home / ".local/share/flakelab/claude/bin/claude"
         self.bin = self.root / "bin"
-        for folder in (self.native.parent, self.launcher.parent, self.bin):
+        # The tycswap the launcher is rendered with, on no PATH.
+        self.tycswap = self.root / "generation/bin/tycswap"
+        for folder in (self.native.parent, self.launcher.parent, self.bin, self.tycswap.parent):
             folder.mkdir(parents=True)
         for name in ("xdg-open", "wslview"):
             stub = self.bin / name
@@ -67,12 +69,15 @@ class LauncherFixture(unittest.TestCase):
         # Like claude.nix, pin tools without changing the child's PATH.
         packaged = os.environ.get("FLAKELAB_TEST_CLAUDE_LAUNCHER")
         if packaged:
-            shutil.copyfile(packaged, self.launcher)
+            source = Path(packaged).read_text()
+            rendered = os.environ["FLAKELAB_TEST_TYCSWAP"]
+            self.assertIn(rendered, source)
+            self.launcher.write_text(source.replace(rendered, str(self.tycswap)))
         else:
             self.render_launcher(SCRIPTS / "lib/claude-model-picker.py")
         self.launcher.chmod(0o755)
         self.write_recorder(self.native, "claude")
-        self.write_recorder(self.bin / "tycswap", "tycswap")
+        self.write_recorder(self.tycswap, "tycswap")
         self.calls_file = self.root / "calls.jsonl"
         self.env = {
             "HOME": str(self.home),
@@ -83,17 +88,28 @@ class LauncherFixture(unittest.TestCase):
             "PWD": str(Path.cwd()),
         }
 
-    def render_launcher(self, picker):
+    def render_launcher(self, picker, tycswap=None):
         source = (SCRIPTS / "claude-start-launcher").read_text()
         source = source.replace("#!/usr/bin/env bash", f"#!{shutil.which('bash')}")
         source = source.replace("@realpath@", shutil.which("realpath"))
         source = source.replace("@python@", sys.executable)
-        source = source.replace("@tycswap@", "true").replace("@printConfig@", str(self.root / "print.json"))
+        source = source.replace("@tycswap@", str(self.tycswap) if tycswap is None else tycswap)
+        source = source.replace("@printConfig@", str(self.root / "print.json"))
         self.launcher.write_text(source.replace("@picker@", str(picker)))
 
     def write_recorder(self, target, tool):
         target.write_text(f"#!{sys.executable}\nTOOL = {tool!r}\n" + RECORDER)
         target.chmod(0o755)
+
+    def older_tycswap_on_path(self):
+        self.write_recorder(self.bin / "tycswap", "older tycswap")
+        self.assertEqual(shutil.which("tycswap", path=self.env["PATH"]), str(self.bin / "tycswap"))
+
+    def without_tycswap(self):
+        """The launcher of a flake that installs no tycswap, where PATH still names one."""
+        self.render_launcher(SCRIPTS / "lib/claude-model-picker.py", tycswap="")
+        self.tycswap.unlink()
+        self.older_tycswap_on_path()
 
     def run_launcher(self, *args):
         return subprocess.run(["claude", *args], env=self.env, capture_output=True, text=True)
@@ -180,8 +196,23 @@ class ClaudeStartTests(LauncherFixture):
         self.assertEqual(result.returncode, 73, result.stderr)
         self.assert_tools(["tycswap"])
 
-    def test_missing_tycswap_executes_native_once(self):
-        (self.bin / "tycswap").unlink()
+    def test_another_tycswap_first_on_path_is_not_run(self):
+        self.older_tycswap_on_path()
+        result = self.run_launcher("--resume", "a b")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tycswap, native = self.assert_tools(["tycswap", "claude"])
+        self.assertEqual(tycswap["argv"], ["start", "--", str(self.native), "--resume", "a b"])
+        self.assertEqual(native["argv"], ["--resume", "a b"])
+
+    def test_no_tycswap_on_path_starts_through_the_installed_one(self):
+        self.assertIsNone(shutil.which("tycswap", path=self.env["PATH"]))
+        result = self.run_launcher("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tycswap, _ = self.assert_tools(["tycswap", "claude"])
+        self.assertEqual(tycswap["argv"], ["start", "--", str(self.native), "--version"])
+
+    def test_not_installed_executes_native_once_where_path_names_a_tycswap(self):
+        self.without_tycswap()
         self.env["CHILD_EXIT"] = "42"
         expected_environment = self.direct_environment()
         result = self.run_launcher("", "a b")
@@ -595,8 +626,20 @@ class PickerTests(LauncherFixture):
             self.assert_calls([self.normal_start("-r")], ["-r"])
             self.command(remove)
 
-    def test_bare_without_tycswap_starts_native_once(self):
-        (self.bin / "tycswap").unlink()
+    def test_next_start_is_read_and_a_choice_started_with_the_installed_tycswap(self):
+        self.older_tycswap_on_path()
+        self.assertIn(str(self.bin / "tycswap").encode(), self.command("command -v tycswap"))
+        self.choose("opus", b"m")
+        self.assert_calls([QUERY, ["start", "--mythos"]], [])
+        self.choose("opus", b"f")
+        self.assert_calls([QUERY, self.normal_start("--model", "fable")], ["--model", "fable"])
+        self.assertEqual(self.resume_prompt("claude -r"), RESUME_PROMPT)
+        os.write(self.fd, b"o")
+        self.wait_for(SHELL_PROMPT)
+        self.assert_calls([QUERY, self.normal_start("-r", "--model", "opus")], ["-r", "--model", "opus"])
+
+    def test_not_installed_starts_native_once_without_a_question(self):
+        self.without_tycswap()
         self.assertEqual(self.command("claude"), b"claude\r\n" + SHELL_PROMPT)
         self.assert_calls([], [])
         self.assertEqual(self.command("claude -r"), b"claude -r\r\n" + SHELL_PROMPT)

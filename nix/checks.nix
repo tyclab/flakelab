@@ -3034,6 +3034,12 @@ in
       noTycswap = hmOf (ext {
         installTycswap = false;
       });
+      # The launcher without tycswap: the print questions alone render it.
+      questionsOnly = hmOf (ext {
+        installTycswap = false;
+        questions.enable = true;
+        questions.nativeDialogs = true;
+      });
       key = ".local/share/flakelab/claude/bin/claude";
       dir = "$HOME/.local/share/flakelab/claude/bin";
       launcher = hm.home.file.${key};
@@ -3070,7 +3076,14 @@ in
         grep -q '^# tycswap-start-launcher$' "$got"
         test "$(head -n1 "$got")" = '#!${pkgs.bash}/bin/bash'
         grep -q '${pkgs.coreutils}/bin/realpath' "$got"
+        grep -qxF '  exec "${lib.getExe tycswap}" start -- "$@"' "$got"
+        grep -qxF 'if [[ -x "" ]]; then' ${questionsOnly.home.file.${key}.source}
+        if grep -q '/bin/tycswap' ${questionsOnly.home.file.${key}.source}; then exit 1; fi
+        export FLAKELAB_TEST_TYCSWAP=${lib.getExe tycswap}
         FLAKELAB_TEST_CLAUDE_LAUNCHER="$got" python3 ${self}/files/scripts/lib/test-claude-start.py \
+          ClaudeStartTests.test_another_tycswap_first_on_path_is_not_run \
+          ClaudeStartTests.test_no_tycswap_on_path_starts_through_the_installed_one \
+          PickerTests.test_next_start_is_read_and_a_choice_started_with_the_installed_tycswap \
           PickerTests.test_one_key_or_enter_selects_once_and_rereads_the_configured_model \
           PickerTests.test_resume_asks_and_hands_the_choice_to_tycswap_start
         touch "$out"
