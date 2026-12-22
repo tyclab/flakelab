@@ -28,6 +28,7 @@ let
   };
   zsh = "${pkgs.zsh}/bin/zsh";
   bin = lib.makeBinPath;
+  inherit (import ./mcp-clients.nix { inherit pkgs cfg; }) placementHelper;
   # Backups must land somewhere that survives distro re-provisioning.
   # Beside repoPath, never under it: every `nix` command given the overlay copies
   # the whole directory into the world-readable store, .gitignore or not, and the
@@ -187,12 +188,11 @@ rec {
   # python3 runs lib/codex_threads.py (Codex lanes, the table's STATE) and git
   # tells it a lane folder's repository root, which Codex keys trust by.
   # A caller without the login environment gets the placement broker too, so a
-  # detached Claude window can ask its placement on the phone (start_session).
+  # detached Claude window can ask its placement on the phone (start_session),
+  # through its folder too, for the same reason.
   claude-sessions = pkgs.writeShellScriptBin "claude-sessions" ''
-    ${lib.optionalString (cfg.installTycswap && cfg.questions.enable) ''
-      export TYCSWAP_PLACEMENT_BROKER="''${TYCSWAP_PLACEMENT_BROKER:-${
-        (import ./mcp-clients.nix { inherit pkgs cfg; }).servers.flakelab-questions.command
-      }}"
+    ${lib.optionalString (placementHelper != "") ''
+      export TYCSWAP_PLACEMENT_BROKER="''${TYCSWAP_PLACEMENT_BROKER:-$HOME/${placementHelper}}"
     ''}
     ${lib.optionalString (cfg.stateRoot != null) ''
       export FLAKELAB_STATE_ROOT=${lib.escapeShellArg cfg.stateRoot}

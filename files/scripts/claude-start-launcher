@@ -3,6 +3,8 @@
 # Rendered by claude.nix with a pinned interpreter and realpath, and the path of
 # the tycswap it installs (empty without one): a session's PATH can hold an older
 # one. Keep the installer's ~/.local/bin/claude link intact, including across self-updates.
+# Also rendered: the question helper's folder entry, which every update renews (empty
+# without tycswap or the questions).
 
 set -- "$("@realpath@" -e -- "$HOME/.local/bin/claude" 2>/dev/null)" "$@"
 if [[ -z "$1" || ! -x "$1" || -d "$1" ]]; then
@@ -63,6 +65,11 @@ fi
 
 # Keep the preexec marker in this shell only, including for the query.
 export -n FLAKELAB_CLAUDE_PROMPT_PID
+# A session keeps the helper of its start, and hands it to the lanes it opens. The entry
+# and not this generation's store path: the session started here outlives updates too.
+if [[ -n "@questions@" ]]; then
+  . "@placement@" "@questions@"
+fi
 if [[ -n "@tycswap@" ]]; then
   if [[ ${FLAKELAB_CLAUDE_PROMPT_PID:-} == "$PPID" && -t 0 && -t 1 && -t 2 &&
         ! -v CI && ! -v CLAUDECODE && ! -v CODEX_THREAD_ID &&

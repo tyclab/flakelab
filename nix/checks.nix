@@ -3040,6 +3040,9 @@ in
         questions.enable = true;
         questions.nativeDialogs = true;
       });
+      asking = hmOf (ext {
+        questions.enable = true;
+      });
       key = ".local/share/flakelab/claude/bin/claude";
       dir = "$HOME/.local/share/flakelab/claude/bin";
       tycswapDir = "$HOME/.local/share/flakelab/tycswap/bin";
@@ -3084,6 +3087,26 @@ in
           <(PATH="$PWD/older:$HOME/.local/bin:$PATH" zsh -fc '. ./zshenv; print -r -- $path[1]; command -v tycswap claude')
         printf '%s' ${lib.escapeShellArg noTycswap.programs.zsh.envExtra} > zshenv
         test "$(PATH="$PWD/older:$PATH" zsh -fc '. ./zshenv; command -v tycswap')" = "$PWD/older/tycswap"
+        # Such a session's TYCSWAP_PLACEMENT_BROKER names an earlier question helper too.
+        entry="$HOME/.local/share/flakelab/questions/bin/flakelab-questions"
+        earlier=/nix/store/${lib.fixedWidthString 32 "0" ""}-flakelab-questions/bin/flakelab-questions
+        # broker <expected> [<inherited value>]: what a zsh has after ./zshenv, and hands to its children.
+        broker() {
+          diff <(printf '%s\n' "$1") \
+            <(env "''${@:2}" zsh -fc '. ./zshenv; python3 -c "import os; print(os.environ.get(\"TYCSWAP_PLACEMENT_BROKER\", \"none\"))"')
+        }
+        printf '%s' ${lib.escapeShellArg asking.programs.zsh.envExtra} > zshenv
+        broker "$entry" TYCSWAP_PLACEMENT_BROKER="$earlier"
+        for own in "$entry" /fixture/questions "" "/fixture$earlier" "$earlier-own"; do
+          broker "$own" TYCSWAP_PLACEMENT_BROKER="$own"
+        done
+        broker none
+        # Without the questions, and without tycswap, no value is changed.
+        for zshenv in ${lib.escapeShellArg hm.programs.zsh.envExtra} ${lib.escapeShellArg questionsOnly.programs.zsh.envExtra}; do
+          printf '%s' "$zshenv" > zshenv
+          if grep -E 'PLACEMENT|placement|flakelab-questions' zshenv; then exit 1; fi
+          broker "$earlier" TYCSWAP_PLACEMENT_BROKER="$earlier"
+        done
         grep -q '^# tycswap-start-launcher$' "$got"
         test "$(head -n1 "$got")" = '#!${pkgs.bash}/bin/bash'
         grep -q '${pkgs.coreutils}/bin/realpath' "$got"
@@ -3201,6 +3224,107 @@ in
           test "$(cat "$TMPDIR/$caller/after")" = "tycswap 99.0.0"
         done
         touch "$TMPDIR/none/updated"
+        touch "$out"
+      '';
+
+  # The question helper that tycswap asks a start's question through, named by a folder entry
+  # that follows updates. The real sessions wrapper opens real windows, where the rendered
+  # launcher starts a stand-in tycswap: it says which helper it got, and runs that helper once
+  # the entry's link names a newer one.
+  sessions-questions-path =
+    let
+      inherit (nixpkgs) lib;
+      fake = pkgs.writeShellScriptBin "tycswap" ''
+        printf '%s\n' "''${TYCSWAP_PLACEMENT_BROKER-none}" > start.part
+        mv start.part start
+        until [ -e updated ]; do sleep 0.1; done
+        "$TYCSWAP_PLACEMENT_BROKER" > after.part
+        mv after.part after
+      '';
+      ext =
+        attrs:
+        self.nixosConfigurations.default.extendModules {
+          modules = [
+            { flakelab = attrs; }
+            { nixpkgs.overlays = lib.mkAfter [ (_final: _prev: { tycswap = fake; }) ]; }
+          ];
+        };
+      on = ext { questions.enable = true; };
+      off = ext { questions.enable = false; };
+      noTycswap = ext {
+        installTycswap = false;
+        questions.enable = true;
+        questions.nativeDialogs = true;
+      };
+      hmOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username};
+      brokerOf = sys: (hmOf sys).home.sessionVariables.TYCSWAP_PLACEMENT_BROKER or null;
+      argsOf = sys: {
+        inherit (sys) pkgs;
+        cfg = sys.config.flakelab;
+      };
+      sessionsOf = sys: "${(import ./scripts.nix (argsOf sys)).claude-sessions}/bin/claude-sessions";
+      launcherOf = sys: (hmOf sys).home.file.".local/share/flakelab/claude/bin/claude".source;
+      helper = (import ./mcp-clients.nix (argsOf on)).servers.flakelab-questions.command;
+      newer = pkgs.writeShellScript "flakelab-questions" "echo newer";
+      key = ".local/share/flakelab/questions/bin/flakelab-questions";
+    in
+    assert (hmOf on).home.file.${key}.source == helper;
+    assert brokerOf on == "${(hmOf on).home.homeDirectory}/${key}";
+    assert lib.all (sys: !((hmOf sys).home.file ? ${key}) && brokerOf sys == null) [
+      off
+      noTycswap
+    ];
+    pkgs.runCommandLocal "flakelab-check-sessions-questions-path" { nativeBuildInputs = [ pkgs.tmux ]; }
+      ''
+        if grep -F '${helper}' ${sessionsOf on} ${launcherOf on}; then exit 1; fi
+        if grep -F TYCSWAP_PLACEMENT_BROKER ${sessionsOf off} ${sessionsOf noTycswap}; then exit 1; fi
+        if grep -F '${key}' ${launcherOf off} ${launcherOf noTycswap}; then exit 1; fi
+
+        trap 'for dir in "$TMPDIR"/*/tmux-*; do tmux -S "$dir/default" kill-server 2>/dev/null || true; done' EXIT
+        # box <name> <launcher>: a home with that launcher, a native Claude and the helper's link.
+        box() {
+          mkdir -p "$TMPDIR/$1/.local/share/flakelab/claude/bin" "$TMPDIR/$1/.local/bin" "$TMPDIR/$1/${builtins.dirOf key}"
+          cp "$2" "$TMPDIR/$1/.local/share/flakelab/claude/bin/claude"
+          chmod +x "$TMPDIR/$1/.local/share/flakelab/claude/bin/claude"
+          ln -s ${pkgs.coreutils}/bin/true "$TMPDIR/$1/.local/bin/claude"
+          ln -s ${helper} "$TMPDIR/$1/${key}"
+        }
+        appears() {
+          for _ in $(seq 100); do [ ! -e "$1" ] || return 0; sleep 0.1; done
+          echo "no $1 within 10 s" >&2
+          return 1
+        }
+        # window <name> <box> <sessions wrapper> <expected> [<caller's variable>]
+        window() {
+          mkdir -p "$TMPDIR/$1"
+          env -i HOME="$TMPDIR/$2" LC_ALL=C.UTF-8 SHELL=${pkgs.runtimeShell} TMUX_TMPDIR="$TMPDIR/$1" \
+            PATH=${pkgs.coreutils}/bin "''${@:5}" "$3" --start claude "$TMPDIR/$1" --detach
+          appears "$TMPDIR/$1/start"
+          diff <(printf '%s\n' "$4") "$TMPDIR/$1/start"
+        }
+        earlier=/nix/store/${lib.fixedWidthString 32 "0" ""}-flakelab-questions/bin/flakelab-questions
+        box on ${launcherOf on}
+        box off ${launcherOf off}
+        entry="$TMPDIR/on/${key}"
+        window service on ${sessionsOf on} "$entry"
+        window session on ${sessionsOf on} "$entry" TYCSWAP_PLACEMENT_BROKER="$entry"
+        window earlier on ${sessionsOf on} "$entry" TYCSWAP_PLACEMENT_BROKER="$earlier"
+        window own on ${sessionsOf on} /fixture/questions TYCSWAP_PLACEMENT_BROKER=/fixture/questions
+        # A server that already runs without the variable: only the sessions command hands it on.
+        mkdir "$TMPDIR/running"
+        env -i HOME="$TMPDIR/on" LC_ALL=C.UTF-8 SHELL=${pkgs.runtimeShell} TMUX_TMPDIR="$TMPDIR/running" \
+          PATH=${pkgs.coreutils}/bin ${lib.getExe pkgs.tmux} new-session -d -s agents
+        window running on ${sessionsOf on} "$entry"
+        if TMUX_TMPDIR="$TMPDIR/running" tmux show-environment -g TYCSWAP_PLACEMENT_BROKER; then exit 1; fi
+        window none off ${sessionsOf off} none
+        window kept off ${sessionsOf off} "$earlier" TYCSWAP_PLACEMENT_BROKER="$earlier"
+
+        ln -sfn ${newer} "$entry"
+        for name in service session earlier running; do
+          touch "$TMPDIR/$name/updated"
+          appears "$TMPDIR/$name/after"
+          test "$(cat "$TMPDIR/$name/after")" = newer
+        done
         touch "$out"
       '';
 

@@ -402,7 +402,16 @@ in
       executable = true;
       text =
         builtins.replaceStrings
-          [ "#!/usr/bin/env bash" "@realpath@" "@python@" "@picker@" "@printConfig@" "@tycswap@" ]
+          [
+            "#!/usr/bin/env bash"
+            "@realpath@"
+            "@python@"
+            "@picker@"
+            "@printConfig@"
+            "@tycswap@"
+            "@placement@"
+            "@questions@"
+          ]
           [
             "#!${pkgs.bash}/bin/bash"
             "${pkgs.coreutils}/bin/realpath"
@@ -410,6 +419,8 @@ in
             "${../../files/scripts/lib/claude-model-picker.py}"
             printConfig
             (lib.optionalString cfg.installTycswap (lib.getExe pkgs.tycswap))
+            "${../../files/scripts/lib/placement-helper.sh}"
+            (lib.optionalString (sharedMcp.placementHelper != "") "$HOME/${sharedMcp.placementHelper}")
           ]
           (builtins.readFile ../../files/scripts/claude-start-launcher);
     };

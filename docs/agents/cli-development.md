@@ -180,6 +180,14 @@ rules and the measured behaviour the code does not show.
   `nix/cli.nix` tells it what the caller's PATH resolves, and it warns where that
   is another tycswap. Flake checks `claude-start-launcher`,
   `sessions-tycswap-path`, `dashboard-tycswap-path` and `doctor-tycswap-path`.
+- `TYCSWAP_PLACEMENT_BROKER`, the helper tycswap asks a start's question through, lives
+  as long: the login environment and the sessions wrapper name
+  `~/.local/share/flakelab/questions/bin/flakelab-questions`, linked like tycswap
+  (`placementHelper` in `nix/mcp-clients.nix`). The launcher and `.zshenv` replace a
+  `flakelab-questions` store path with it, never another value, through one file that
+  bash and zsh both source (`lib/placement-helper.sh`). The launcher does it before the
+  model question and every `tycswap` call. Flake checks `sessions-questions-path` and
+  `claude-start-launcher`.
 - Only `claude` typed alone at an interactive zsh prompt, or with a resume or
   continue flag and neither `--model` nor print mode, asks for the model
   (`lib/claude-model-prompt.zsh` marks the line, `lib/claude-model-picker.py`

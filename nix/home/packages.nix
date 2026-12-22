@@ -14,6 +14,7 @@ let
 
   scripts = import ../scripts.nix { inherit pkgs cfg; };
   cli = import ../cli.nix { inherit pkgs cfg; };
+  inherit (import ../mcp-clients.nix { inherit pkgs cfg; }) placementHelper;
 
   # A name resolves through profileCliMap, else as pkgs.<name>, and must be a derivation (a
   # listed `stdenv` installs). Anything else aborts, naming its source: a typo is never silent.
@@ -127,9 +128,8 @@ in
     # Expanded as ${WHATSAPP_MCP_DIR} by the mcp-whatsapp plugin's .mcp.json.
     WHATSAPP_MCP_DIR = whatsappMcpDir;
   }
-  // lib.optionalAttrs (cfg.installTycswap && cfg.questions.enable) {
-    TYCSWAP_PLACEMENT_BROKER =
-      (import ../mcp-clients.nix { inherit pkgs cfg; }).servers.flakelab-questions.command;
+  // lib.optionalAttrs (placementHelper != "") {
+    TYCSWAP_PLACEMENT_BROKER = "${config.home.homeDirectory}/${placementHelper}";
   }
   // lib.optionalAttrs (builtins.elem "kubectl" profileCliTools) {
     KUBE_EDITOR = "code --wait";

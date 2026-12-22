@@ -23,6 +23,7 @@ let
     && cfg.stateTranscripts;
   inherit (flakelab) neverRestartedByActivation;
   scripts = import ../scripts.nix { inherit pkgs cfg; };
+  inherit (import ../mcp-clients.nix { inherit pkgs cfg; }) placementHelper servers;
   # A Claude session that hit a limit parks until its reset and never re-reads the login, so a
   # switch alone leaves it waiting: after every tick, parked sessions on room are told to go on.
   wake = on && cfg.installClaude;
@@ -65,15 +66,23 @@ in
   home.file."${binDir}/tycswap" = lib.mkIf cfg.installTycswap {
     source = lib.getExe pkgs.tycswap;
   };
+  # The question helper beside it, for what keeps TYCSWAP_PLACEMENT_BROKER past an update.
+  home.file.${placementHelper} = lib.mkIf (placementHelper != "") {
+    source = servers.flakelab-questions.command;
+  };
 
   home.sessionVariables = lib.mkIf spendArchiveEnabled { TYCSWAP_SPEND_ARCHIVE_DIR = cfg.stateRoot; };
   # .zshenv on every start: a shell whose parent sourced the session variables before this
   # activation skips them, and one started from an old tmux server or shell inherits a value, so
   # where the archive is off it is dropped. The PATH such a shell inherits can name an older
   # tycswap, so the folder goes before it, behind the claude launcher's (claude.nix, mkAfter).
+  # An earlier question helper in TYCSWAP_PLACEMENT_BROKER is replaced as the launcher does it.
   programs.zsh.envExtra =
     lib.optionalString cfg.installTycswap ''
       export PATH="$HOME/${binDir}:$PATH"
+    ''
+    + lib.optionalString (placementHelper != "") ''
+      source ${../../files/scripts/lib/placement-helper.sh} "$HOME/${placementHelper}"
     ''
     + (
       if spendArchiveEnabled then
