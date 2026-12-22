@@ -3089,6 +3089,101 @@ in
         touch "$out"
       '';
 
+  # The PATH `flakelab sessions` gives a window and the tmux server it starts: the pinned
+  # tools in their order, tycswap through the folder under the home, then the caller's.
+  # The real wrapper starts a real window on a server of its own; the stand-in Claude
+  # says what it resolves there, and again once the folder's link names a newer tycswap.
+  sessions-tycswap-path =
+    let
+      inherit (nixpkgs) lib;
+      ext = module: self.nixosConfigurations.default.extendModules { modules = [ module ]; };
+      fake =
+        version:
+        pkgs.writeShellScriptBin "tycswap" ''
+          echo "tycswap ${version}"
+        '';
+      noTycswap = ext { flakelab.installTycswap = false; };
+      newer = ext { nixpkgs.overlays = lib.mkAfter [ (_final: _prev: { tycswap = fake "99.0.0"; }) ]; };
+      filesOf = sys: sys.config.home-manager.users.${sys.config.flakelab.username}.home.file;
+      sessionsOf =
+        sys:
+        (import ./scripts.nix {
+          inherit (sys) pkgs;
+          cfg = sys.config.flakelab;
+        }).claude-sessions;
+      key = ".local/share/flakelab/tycswap/bin/tycswap";
+      pinned = lib.makeBinPath [
+        pkgs.zsh
+        pkgs.coreutils
+        pkgs.procps
+        pkgs.gnugrep
+        pkgs.gawk
+        pkgs.jq
+        pkgs.tmux
+        pkgs.python3
+        pkgs.git
+      ];
+    in
+    assert (filesOf self.nixosConfigurations.default).${key}.source == lib.getExe tycswap;
+    assert !(filesOf noTycswap ? ${key});
+    pkgs.runCommandLocal "flakelab-check-sessions-tycswap-path" { nativeBuildInputs = [ pkgs.tmux ]; }
+      ''
+        export HOME="$TMPDIR/home"
+        claude="$HOME/.local/share/flakelab/claude/bin/claude"
+        mkdir -p "$HOME/${builtins.dirOf key}" "$(dirname "$claude")"
+        ln -s ${(filesOf self.nixosConfigurations.default).${key}.source} "$HOME/${key}"
+        cat > "$claude" <<'EOF'
+        #!${pkgs.runtimeShell}
+        { printf '%s\n' "$PATH"; command -v tycswap && tycswap --version; } > start.part
+        mv start.part start
+        until [ -e updated ]; do sleep 0.1; done
+        tycswap --version > after.part
+        mv after.part after
+        EOF
+        chmod +x "$claude"
+        trap 'for dir in "$TMPDIR"/*/tmux-*; do tmux -S "$dir/default" kill-server 2>/dev/null || true; done' EXIT
+
+        # window <name> <sessions wrapper> <caller's PATH>: a window, on its own tmux server.
+        window() {
+          mkdir "$TMPDIR/$1"
+          env -i HOME="$HOME" LC_ALL=C.UTF-8 SHELL=${pkgs.runtimeShell} TMUX_TMPDIR="$TMPDIR/$1" PATH="$3" \
+            "$2/bin/claude-sessions" --start claude "$TMPDIR/$1" --detach
+          appears "$TMPDIR/$1/start"
+          TMUX_TMPDIR="$TMPDIR/$1" tmux show-environment -g PATH > "$TMPDIR/$1/server"
+        }
+        appears() {
+          for _ in $(seq 100); do [ ! -e "$1" ] || return 0; sleep 0.1; done
+          echo "no $1 within 10 s" >&2
+          return 1
+        }
+        # gets <name> <PATH> [<tycswap> <version>]: what the window and its server were given.
+        gets() {
+          diff <(printf '%s\n' "''${@:2}") "$TMPDIR/$1/start"
+          diff <(printf 'PATH=%s\n' "$2") "$TMPDIR/$1/server"
+        }
+
+        service=${pkgs.coreutils}/bin
+        terminal=$HOME/.npm-global/bin:${tycswap}/bin:$service
+        older=${fake "0.1.0"}/bin:$service
+        launcher="$HOME/.local/share/flakelab/claude/bin:$HOME/.local/bin"
+        for caller in service terminal older; do
+          window "$caller" ${sessionsOf self.nixosConfigurations.default} "''${!caller}"
+          gets "$caller" "${pinned}:$HOME/${builtins.dirOf key}:$launcher:''${!caller}" \
+            "$HOME/${key}" "$(${lib.getExe tycswap} --version)"
+        done
+        window none ${sessionsOf noTycswap} "$service"
+        gets none "${pinned}:$launcher:$service"
+
+        ln -sfn ${(filesOf newer).${key}.source} "$HOME/${key}"
+        for caller in service terminal older; do
+          touch "$TMPDIR/$caller/updated"
+          appears "$TMPDIR/$caller/after"
+          test "$(cat "$TMPDIR/$caller/after")" = "tycswap 99.0.0"
+        done
+        touch "$TMPDIR/none/updated"
+        touch "$out"
+      '';
+
   # The auto-switch timer is tycswap's `tycswap auto --once` on a user timer,
   # present only when an interval is set and the binary is installed; the
   # quota hook follows the same switch. The global compinit stays off

@@ -182,6 +182,8 @@ rec {
   # no login environment (the dashboard's service) still starts them. The
   # managed Claude launcher (nix/home/claude.nix) comes first: `claude` in a
   # window is then tycswap's start, as in a login shell, not the native binary.
+  # tycswap comes through its folder (nix/home/tycswap.nix), not its store path:
+  # a window and the tmux server keep this PATH past the next `flakelab update`.
   # python3 runs lib/codex_threads.py (Codex lanes, the table's STATE) and git
   # tells it a lane folder's repository root, which Codex keys trust by.
   # A caller without the login environment gets the placement broker too, so a
@@ -207,7 +209,7 @@ rec {
         pkgs.python3
         pkgs.git
       ]
-    }${lib.optionalString cfg.installTycswap ":${pkgs.tycswap}/bin"}:$HOME/.local/share/flakelab/claude/bin:$HOME/.local/bin:$PATH
+    }${lib.optionalString cfg.installTycswap ":$HOME/.local/share/flakelab/tycswap/bin"}:$HOME/.local/share/flakelab/claude/bin:$HOME/.local/bin:$PATH
     exec ${zsh} ${s}/claude-sessions "$@"
   '';
 
