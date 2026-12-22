@@ -245,8 +245,12 @@ class SessionsOnTmux(unittest.TestCase):
         # A UTF-8 locale, as a box's /etc/zshenv gives every zsh: for a client without one, tmux
         # prints its format separators and non-ASCII text as "_" (and the build sandbox has none).
         cls.env["LC_ALL"] = "C.UTF-8"
+        # The host's own wt.exe stays out (a WSL box with interop has it on PATH): the only wt.exe
+        # a test reaches is the stand-in it writes into cls.bin, and "no wt.exe" means none.
+        host_path = os.pathsep.join(folder for folder in os.environ["PATH"].split(os.pathsep)
+                                    if not (Path(folder) / "wt.exe").exists())
         cls.env.update(
-            HOME=str(cls.home), PATH=f"{cls.bin}:{os.environ['PATH']}", XDG_RUNTIME_DIR=str(cls.run_dir),
+            HOME=str(cls.home), PATH=f"{cls.bin}:{host_path}", XDG_RUNTIME_DIR=str(cls.run_dir),
             XDG_STATE_HOME=str(base / "state"), XDG_DATA_HOME=str(base / "data"), CODEX_HOME=str(cls.codex_home),
             FLAKELAB_SESSIONS_SETTLE="0.3", FAKE_RUN=str(cls.run_dir),
             FAKE_LIB=str(LIB), FLAKELAB_TYCSWAP_ROOT=str(base / "tycswap"), TERM="xterm-256color")
