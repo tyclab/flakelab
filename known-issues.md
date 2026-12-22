@@ -493,11 +493,14 @@ and of the tmux server it started, and a running process keeps its PATH. There,
 The question helper that tycswap asks a start's question through
 (`TYCSWAP_PLACEMENT_BROKER`) was kept in the same way, as a path like
 `/nix/store/…-flakelab-questions/bin/flakelab-questions`. `claude` is right at once
-here too. In a session from before that change, these keep the old helper until the
-session restarts:
+here too, and so is `tycswap start` typed directly in every new zsh. These keep the
+old helper:
 
-- `tycswap start` typed directly, not through `claude`, also in a new shell there.
-- A Claude Code session that already runs, for a question tycswap asks from inside it.
+- A shell from before that change, for `tycswap start` typed directly: open a new one.
+- A shell that is not zsh, in a session or on a tmux server or Codex's shared server
+  from before that change, for the same, until that session or server restarts.
+- A Claude Code session that already runs, for a question tycswap asks from inside it,
+  until that session restarts.
 
 ## A question dialog shows three lines, or nothing
 

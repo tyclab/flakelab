@@ -41,8 +41,8 @@ None.
 
 - `nix/mcp-clients.nix` (the entry's path), `nix/home` (the folder's entry, the login
   environment, `.zshenv`), `nix/scripts.nix` (the sessions command's wrapper),
-  `files/scripts/claude-start-launcher` with its rendering in `nix/home/claude.nix`, their suites
-  and flake checks, `CHANGELOG.md`, `known-issues.md`, `docs/agents/cli-development.md`.
+  `files/scripts/claude-start-launcher` with its rendering in `nix/home/claude.nix`,
+  `files/scripts/lib/placement-helper.sh` (the replacement, for both), their suites and flake checks, `CHANGELOG.md`, `known-issues.md`, `docs/agents/cli-development.md`.
 - Stays old, each from before this change: `tycswap start` typed directly in a shell that already
   runs, or in a shell that is not zsh in a session or on a tmux or Codex server (home-manager's
   session variables are read once per session), until the session or the server restarts; and a
