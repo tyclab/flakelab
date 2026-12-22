@@ -18,7 +18,7 @@
 
 ## 4. After the review
 
-- [ ] 4.1 Test first in the launcher's suite for "The installed tycswap cannot be run"; then the launcher tests that a path was rendered, not that the file is there; verify the suite passes
+- [x] 4.1 Test first in the launcher's suite for "The installed tycswap cannot be run"; then the launcher tests that a path was rendered, not that the file is there; verify the suite passes
 - [ ] 4.2 Check first for "A new shell in a session from before an update" and its not-installed case, beside the check that holds the launcher's folder in `.zshenv`; then `.zshenv` puts the folder on PATH; verify the launcher's folder stays first
 - [ ] 4.3 Check first for "An update while the dashboard runs": the dashboard's wrapper names the folder's entry and no store path of tycswap; then the wrapper; verify the dashboard's suite passes
 - [ ] 4.4 Tests first in `files/scripts/test-nix-doctor`, one per scenario of "The doctor checks with the installed tycswap"; then the doctor's wrapper and the doctor; verify the suite passes

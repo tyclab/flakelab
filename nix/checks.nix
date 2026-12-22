@@ -3077,7 +3077,7 @@ in
         test "$(head -n1 "$got")" = '#!${pkgs.bash}/bin/bash'
         grep -q '${pkgs.coreutils}/bin/realpath' "$got"
         grep -qxF '  exec "${lib.getExe tycswap}" start -- "$@"' "$got"
-        grep -qxF 'if [[ -x "" ]]; then' ${questionsOnly.home.file.${key}.source}
+        grep -qxF 'if [[ -n "" ]]; then' ${questionsOnly.home.file.${key}.source}
         if grep -q '/bin/tycswap' ${questionsOnly.home.file.${key}.source}; then exit 1; fi
         export FLAKELAB_TEST_TYCSWAP=${lib.getExe tycswap}
         FLAKELAB_TEST_CLAUDE_LAUNCHER="$got" python3 ${self}/files/scripts/lib/test-claude-start.py \

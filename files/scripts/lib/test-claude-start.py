@@ -211,6 +211,14 @@ class ClaudeStartTests(LauncherFixture):
         tycswap, _ = self.assert_tools(["tycswap", "claude"])
         self.assertEqual(tycswap["argv"], ["start", "--", str(self.native), "--version"])
 
+    def test_an_installed_tycswap_that_cannot_be_run_fails_and_starts_nothing(self):
+        self.tycswap.unlink()
+        self.older_tycswap_on_path()
+        result = self.run_launcher("--resume", "a b")
+        self.assertEqual(result.returncode, 127, result.stderr)
+        self.assertIn(str(self.tycswap), result.stderr)
+        self.assert_tools([])
+
     def test_not_installed_executes_native_once_where_path_names_a_tycswap(self):
         self.without_tycswap()
         self.env["CHILD_EXIT"] = "42"

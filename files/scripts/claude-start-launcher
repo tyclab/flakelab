@@ -63,7 +63,7 @@ fi
 
 # Keep the preexec marker in this shell only, including for the query.
 export -n FLAKELAB_CLAUDE_PROMPT_PID
-if [[ -x "@tycswap@" ]]; then
+if [[ -n "@tycswap@" ]]; then
   if [[ ${FLAKELAB_CLAUDE_PROMPT_PID:-} == "$PPID" && -t 0 && -t 1 && -t 2 &&
         ! -v CI && ! -v CLAUDECODE && ! -v CODEX_THREAD_ID &&
         ! -v TYCSWAP_NO_PROMPT && ! -v FLAKELAB_NO_PROMPT ]]; then
