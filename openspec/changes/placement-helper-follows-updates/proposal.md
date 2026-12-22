@@ -24,6 +24,8 @@ nothing fails; the helper is only old.
   `flakelab-questions` in the store, which is an earlier generation's. So every `claude` call is
   right at once in a session from before this change, and so is the `claude` of a lane it opens.
   No value, and a value that names another program, pass as they are.
+- `.zshenv` does the same replacement, so a new zsh in such a session, or in a window of a tmux
+  server from before this change, names the folder's entry too.
 
 ## Capabilities
 
@@ -37,12 +39,14 @@ None.
 
 ## Impact
 
-- `nix/home` (the folder's entry, the login environment), `nix/scripts.nix` (the sessions
-  command's wrapper), `files/scripts/claude-start-launcher` with its rendering in
-  `nix/home/claude.nix`, their suites and flake checks, `CHANGELOG.md`, `known-issues.md`.
-- Stays old until its session restarts, each from before this change: `tycswap start` typed
-  directly, not through `claude`, also in a new shell there, since home-manager's session variables
-  are read once per session; and a question that tycswap asks from inside a Claude Code session
-  that already runs, which reads that process's value.
+- `nix/mcp-clients.nix` (the entry's path), `nix/home` (the folder's entry, the login
+  environment, `.zshenv`), `nix/scripts.nix` (the sessions command's wrapper),
+  `files/scripts/claude-start-launcher` with its rendering in `nix/home/claude.nix`, their suites
+  and flake checks, `CHANGELOG.md`, `known-issues.md`, `docs/agents/cli-development.md`.
+- Stays old, each from before this change: `tycswap start` typed directly in a shell that already
+  runs, or in a shell that is not zsh in a session or on a tmux or Codex server (home-manager's
+  session variables are read once per session), until the session or the server restarts; and a
+  question that tycswap asks from inside a Claude Code session that already runs, which reads
+  that process's value, until that session restarts.
 - Not changed: the helper as MCP server and as hook, which the Claude, Codex and agy settings name
   by store path and every update renders anew; what the helper does.
