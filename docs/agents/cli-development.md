@@ -283,8 +283,12 @@ rules and the measured behaviour the code does not show.
   `gitcleaner --repo <clone> --worktree <absolute-path> --json`, then repeat the
   selection with `--yes`. Read the plan's `ignored` list first: the removal
   deletes those gitignored files without asking.
+- A branch listed under `branches` with the action `held` is not a candidate:
+  its remote branch is gone and its request merged at another commit than its
+  tip. Compare with `git cherry -v origin/<default> <branch>` before deleting it
+  by hand; `--only` refuses it.
 - `gitcleaner` exits 0 when nothing is left in its selection and 1 when stale
-  items are left. Under `--only` the selection is the named branches, so 0 says
+  items or held-back branches are left. Under `--only` the selection is the named branches, so 0 says
   those went, not that the repository is clean.
 
 ## gitpublisher

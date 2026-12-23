@@ -228,10 +228,13 @@ gitscan_requests_off() {
 }
 
 # gitscan_branch_merged <forge> <project> <branch> <head>: rc 0 this tip merged, 1 none, 2 not asked.
-# A historical merge of the same branch name cannot vouch for new local commits.
+# A historical merge of the same branch name cannot vouch for new local commits. On rc 1 GITSCAN_MERGED_OTHER
+# says whether there was one: the commit the newest merged request of the branch ended on ("-" when the forge
+# names none), empty when no request of the branch merged. The caller names it, so the branch does not stay
+# without a word.
 gitscan_branch_merged() {
   local forge="$1" project="$2" branch="$3" head="$4" field=sha n=0
-  typeset -g GITSCAN_FORGE_WHY=""
+  typeset -g GITSCAN_FORGE_WHY="" GITSCAN_MERGED_OTHER=""
   [[ -n "${head}" ]] || return 1
   (( ${+GITSCAN_REQUESTS_OFF[${forge}:${project}]} )) && return 1
   if [[ "${forge}" == gitlab ]]; then
@@ -255,6 +258,12 @@ gitscan_branch_merged() {
     return 2
   fi
   (( n > 0 )) && return 0
+  if ! GITSCAN_MERGED_OTHER="$(print -r -- "${GITNET_OUT}" | jq -r --arg field "${field}" \
+      'if length == 0 then "" else ([.[] | .[$field] // "" | select(. != "")] | first // "-") end' 2>&1)"; then
+    GITSCAN_FORGE_WHY="could not parse the merged list for ${branch}: ${GITSCAN_MERGED_OTHER}"
+    GITSCAN_MERGED_OTHER=""
+    return 2
+  fi
   return 1
 }
 
