@@ -598,6 +598,21 @@ for forge in gitlab github; do
   OUT="$(zsh "${CLEANER}" --repo "${R}" --no-ff --json < /dev/null 2>/dev/null)"
   check "${forge}: the new tip is not a parked candidate" \
     "$(print -r -- "${OUT}" | jq '[.repos[].parked[] | select(.name == "squashed")] | length')" "0"
+  # Not a candidate, but not silent either: the row names the commit the request merged at.
+  MERGED_SHORT="$(git -C "${R}" rev-parse --short "${GITCLEANER_MERGED_SHA}")"
+  check "${forge}: it is listed as held back, with the commit its request merged at" \
+    "$(print -r -- "${OUT}" | jq -r '.repos[0].branches[] | select(.name == "squashed") | "\(.action) \(.sha) \(.reason)"')" \
+    "held $(git -C "${R}" rev-parse --short "${TIP}") MR merged at ${MERGED_SHORT}, not at this tip"
+  check "${forge}: held back is counted, and is not a candidate" \
+    "$(print -r -- "${OUT}" | jq -c '[.held, ([.repos[].branches[] | select(.name == "squashed" and .action != "held")] | length), .found.parked]')" "[1,0,0]"
+  OUT="$(zsh "${CLEANER}" --repo "${R}" --no-ff --dry-run < /dev/null 2>&1)"; RC=$?
+  check "${forge}: a held-back branch is work left" "${RC}" "1"
+  contains "${forge}: the report names it, its checkout and the comparison" "${OUT}" \
+    "held back squashed $(git -C "${R}" rev-parse --short "${TIP}") (MR merged at ${MERGED_SHORT}, not at this tip; worktree ${WT:A}) — compare: git -C ${R:A} cherry -v origin/main squashed"
+  contains "${forge}: and the summary counts it" "${OUT}" "1 branches held back"
+  OUT="$(zsh "${CLEANER}" --repo "${R}" --no-ff --only merged-branch --dry-run --json < /dev/null 2>/dev/null)"
+  check "${forge}: --only another branch leaves it out of the report" \
+    "$(print -r -- "${OUT}" | jq -c '[.held, ([.repos[].branches[] | select(.action == "held")] | length)]')" "[0,0]"
   OUT="$(zsh "${CLEANER}" --repo "${R}" --no-ff --only squashed --unpark --yes --json < /dev/null 2>/dev/null)"; RC=$?
   check "${forge}: --unpark refuses the new local tip" "${RC}" "2"
   check "${forge}: the active worktree survives" "$([[ -d "${WT}" ]] && print kept || print gone)" "kept"
@@ -606,6 +621,8 @@ for forge in gitlab github; do
     git -C "${R}" worktree remove "${WT}"
     OUT="$(zsh "${CLEANER}" --repo "${R}" --no-ff --only squashed --yes --json < /dev/null 2>/dev/null)"; RC=$?
     check "${forge}: the same guard protects an unheld branch" "${RC}" "2"
+    check "${forge}: and the unheld branch is named as held back too" \
+      "$(print -r -- "${OUT}" | jq -r '.repos[0].branches[] | select(.name == "squashed") | .action')" "held"
     check "${forge}: its unpublished commit still survives" "$(git -C "${R}" rev-parse refs/heads/squashed 2>/dev/null)" "${TIP}"
   fi
 
@@ -625,6 +642,9 @@ build_fixture missingtip; R="${FIXTURE_ROOTS}/repo"
 export GITCLEANER_MERGED_SHA=""
 OUT="$(zsh "${CLEANER}" --repo "${R}" --no-ff --only squashed --yes --json < /dev/null 2>/dev/null)"; RC=$?
 check "missing source-tip evidence refuses deletion" "${RC}" "2"
+check "and says the forge names no commit" \
+  "$(print -r -- "${OUT}" | jq -r '.repos[0].branches[] | select(.name == "squashed") | "\(.action): \(.reason)"')" \
+  "held: MR merged, the forge names no commit for it"
 check "and keeps the branch" "$(git -C "${R}" for-each-ref --format='%(refname:short)' refs/heads/squashed)" "squashed"
 
 print -r -- "── a commit during the forge query invalidates its proof ───────────"

@@ -22,7 +22,8 @@ set -uo pipefail
 #      was removed; under --only the selection is the named branches (stale
 #      worktree entries are pruned regardless), so other candidates may remain
 #   1  stale items left in the selection — reported, kept at the prompt, or a
-#      checkout held back
+#      checkout held back — or a branch held back because its MR/PR merged at
+#      another commit than its tip
 #   2  preflight failure, per-repo fetch/forge/parse failure, a refused delete,
 #      or a usage error
 #
@@ -80,6 +81,14 @@ and whose tip an MR/PR closed on: the forge keeps those commits under the MR/PR.
 Never touched: the default branch, a branch with an open MR/PR, and a branch
 holding commits the remote has never seen. A repo without origin/HEAD is
 skipped rather than guessed at.
+
+A branch whose remote branch is gone and whose MR/PR merged at another commit
+than its tip is named as held back, with that commit: the request was rebased
+or amended on the server before it merged, or the branch was committed to
+since. Only a comparison tells the two apart (`git cherry -v origin/<default>
+<branch>` marks with - each commit whose change the default branch has), so it
+stays until you delete it yourself. `--json` lists it under `branches` with the
+action `held`.
 
 A branch that is checked out — HEAD here, or in a linked worktree — is reported
 as parked when its work landed AND its remote branch was deleted, so a fresh
@@ -245,7 +254,7 @@ if (( ${#GITDIRS[@]} == 0 )); then
     jq -n '{ok: true, aborted: null, mode: "report", scanned: 0, repos: [],
             found: {branches: 0, worktrees: 0, parked: 0, remote: 0},
             removed: {branches: 0, worktrees: 0, parked: 0, remote: 0},
-            kept: 0, failed: 0, skipped: 0, only_not_found: []}'
+            kept: 0, held: 0, failed: 0, skipped: 0, only_not_found: []}'
   else
     print -r -- "No git repos found under: ${(j:, :)ABS_ROOTS}"
   fi
@@ -256,7 +265,7 @@ fi
 
 # Found and removed are separate counts: a declined delete says nothing about the tree.
 typeset -i FOUND_BRANCHES=0 FOUND_WORKTREES=0
-typeset -i GONE_BRANCHES=0 GONE_WORKTREES=0 KEPT_BRANCHES=0 FAILED_BRANCHES=0
+typeset -i GONE_BRANCHES=0 GONE_WORKTREES=0 KEPT_BRANCHES=0 FAILED_BRANCHES=0 HELD_BRANCHES=0
 typeset -i FOUND_PARKED=0 GONE_PARKED=0
 typeset -i FOUND_REMOTE=0 GONE_REMOTE=0
 typeset -i REPOS_TOUCHED=0 SKIPPED=0
@@ -417,10 +426,12 @@ clean_repo() {
   local open_srcs="" open_json="" wt_out
   typeset -a open_list=()
   # Declared once, here: a second `local` for a declared name prints it and corrupts --json.
-  local b line sha reason entry
+  local b line sha reason entry merged_other
   # No queryable forge: the ancestor test still stands, the squash case is skipped rather than guessed.
   local -i have_forge=0 rec_open=0
   typeset -a to_delete_safe=() to_delete_squashed=() to_delete_closed=() pruned_worktrees=() parked=()
+  # Gone upstream, and a request of the name merged at another commit: not a candidate, but named.
+  typeset -a held_back=()
   typeset -a remote_left=()
   typeset -A held_path=() held_lock=() checked_sha=() remote_tip=() remote_why=()
   # "all" is per repo: agreeing to sweep one repo is not agreeing to the rest.
@@ -642,7 +653,7 @@ clean_repo() {
         "${checked_sha[${branch}]}"
       case $? in
         0) parked+=("${branch}"$'\t'"MR merged, upstream pruned") ;;
-        1) ;;
+        1) [[ -z "${GITSCAN_MERGED_OTHER}" ]] || held_back+=("${branch}"$'\t'"${GITSCAN_MERGED_OTHER}") ;;
         *) skip "${GITSCAN_FORGE_WHY} — skipping ${repo}"; return 2 ;;
       esac
       continue
@@ -663,7 +674,7 @@ clean_repo() {
       "${checked_sha[${branch}]}"
     case $? in
       0) to_delete_squashed+=("${branch}"); continue ;;
-      1) ;;
+      1) merged_other="${GITSCAN_MERGED_OTHER}" ;;
       *) skip "${GITSCAN_FORGE_WHY} — skipping ${repo}"; return 2 ;;
     esac
     # A closed request: the forge keeps its commits under the request's own ref, and only the tip the request
@@ -672,7 +683,11 @@ clean_repo() {
       skip "${GITSCAN_FORGE_WHY} — skipping ${repo}"
       return 2
     fi
-    [[ "${GITSCAN_REQUEST_END}" == closed ]] && to_delete_closed+=("${branch}")
+    if [[ "${GITSCAN_REQUEST_END}" == closed ]]; then
+      to_delete_closed+=("${branch}")
+    elif [[ -n "${merged_other}" ]]; then
+      held_back+=("${branch}"$'\t'"${merged_other}")
+    fi
   done < <(git -C "${repo}" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)
 
   # --only narrows deletions only: a stale worktree entry has nothing to lose, and pruning it unblocks the branch.
@@ -702,10 +717,16 @@ clean_repo() {
       fi
     done
     parked=("${keep_parked[@]}")
+    # Named and held back: the row says why the name is not a candidate. It still counts as one that is not.
+    typeset -a keep_held=()
+    for entry in "${held_back[@]}"; do
+      (( ${ONLY[(Ie)${entry%%$'\t'*}]} )) && keep_held+=("${entry}")
+    done
+    held_back=("${keep_held[@]}")
   fi
 
   (( ${#to_delete_safe[@]} + ${#to_delete_squashed[@]} + ${#to_delete_closed[@]}
-     + ${#pruned_worktrees[@]} + ${#parked[@]} == 0 )) && return 0
+     + ${#pruned_worktrees[@]} + ${#parked[@]} + ${#held_back[@]} == 0 )) && return 0
 
   open_record
 
@@ -910,6 +931,30 @@ clean_repo() {
     fi
   done
 
+  # Never asked about and never deleted: which of "rebased on the server before the merge" and "committed to
+  # since" it is, only a comparison of the commits says. Said, since a branch that stays without a word reads
+  # as one this run never looked at.
+  local other
+  for line in "${held_back[@]}"; do
+    (( QUIT_ALL )) && break
+    (( HELD_BRANCHES++ ))
+    b="${line%%$'\t'*}"; other="${line#*$'\t'}"
+    sha="$(git -C "${repo}" rev-parse --short "${checked_sha[${b}]}" 2>/dev/null)"
+    if [[ "${other}" == - ]]; then
+      reason="MR merged, the forge names no commit for it"
+    else
+      reason="MR merged at ${other[1,${#sha}]}, not at this tip"
+    fi
+    what=""
+    if (( ${+held_path[${b}]} )); then
+      if [[ "${held_path[${b}]}" == "${repo}" ]]; then what="; checked out here"
+      else what="; worktree ${held_path[${b}]}"
+      fi
+    fi
+    say "  ${C_YELLOW}held back${C_RESET} ${b} ${sha} ${C_DIM}(${reason}${what}) — compare: git -C ${repo} cherry -v origin/${default_branch} ${b}${C_RESET}"
+    rec_line BRANCH "${b}" "${reason}" "${sha}" held
+  done
+
   return 0
 }
 
@@ -984,6 +1029,7 @@ render_json() {
     --argjson found_p "${FOUND_PARKED}" --argjson gone_p "${GONE_PARKED}" \
     --argjson found_r "${FOUND_REMOTE}" --argjson gone_r "${GONE_REMOTE}" \
     --argjson kept "${KEPT_BRANCHES}" --argjson failed "${FAILED_BRANCHES}" \
+    --argjson held "${HELD_BRANCHES}" \
     --argjson skipped "${SKIPPED}" \
     --argjson only_missed "$(print -rn -- "${(F)ONLY_MISSED}" | jq -R -s 'split("\n") | map(select(length > 0))')" \
     '{ok: ($failed == 0 and $skipped == 0 and ($only_missed | length) == 0),
@@ -991,7 +1037,7 @@ render_json() {
       mode: $mode, scanned: $scanned, repos: .,
       found: {branches: $found_b, worktrees: $found_w, parked: $found_p, remote: $found_r},
       removed: {branches: $gone_b, worktrees: $gone_w, parked: $gone_p, remote: $gone_r},
-      kept: $kept, failed: $failed, skipped: $skipped,
+      kept: $kept, held: $held, failed: $failed, skipped: $skipped,
       only_not_found: $only_missed}' \
     "${WORKDIR}"/json.*(N) < /dev/null
 }
@@ -1003,7 +1049,7 @@ render_json() {
 work_left() {
   (( QUIT_ALL )) && return 0
   (( FOUND_BRANCHES - GONE_BRANCHES + FOUND_WORKTREES - GONE_WORKTREES + FOUND_PARKED - GONE_PARKED
-     + FOUND_REMOTE - GONE_REMOTE > 0 ))
+     + FOUND_REMOTE - GONE_REMOTE + HELD_BRANCHES > 0 ))
 }
 
 if (( JSON )); then
@@ -1021,6 +1067,10 @@ if (( FOUND_BRANCHES + FOUND_WORKTREES + FOUND_PARKED + FOUND_REMOTE == 0 )); th
   if (( rc == 2 )); then
     print -r -- "Nothing to clean in the repos that were readable; ${SKIPPED} skipped (see errors above)."
     exit 2
+  fi
+  if (( HELD_BRANCHES > 0 )); then
+    print -r -- "Nothing to clean in ${#GITDIRS[@]} repos; ${HELD_BRANCHES} branches held back: their MR/PR merged at another commit."
+    exit 1
   fi
   print -r -- "Nothing to clean in ${#GITDIRS[@]} repos."
   exit 0
@@ -1042,6 +1092,7 @@ else
   (( KEPT_BRANCHES > 0 )) && print -r -- "${KEPT_BRANCHES} branches kept at your request."
   (( QUIT_ALL )) && print -r -- "Stopped at your request; the rest were left alone."
 fi
+(( HELD_BRANCHES > 0 )) && print -r -- "${HELD_BRANCHES} branches held back: their MR/PR merged at another commit."
 (( SKIPPED > 0 )) && print -r -- "${SKIPPED} repos skipped (see errors above)."
 # A refused delete leaves the tree other than the run reported, which is the
 # failure direction nothing downstream can detect.
