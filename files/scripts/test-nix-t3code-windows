@@ -191,6 +191,22 @@ class SyncTests(Fixture):
         self.assertEqual(before, self.tree())
         self.assertEqual(len(self.calls()), 1)
 
+    def test_cmd_exe_is_asked_from_its_own_folder(self):
+        # From a Linux cwd cmd.exe warns on stderr that UNC paths are not supported, and the doctor prints that.
+        self.run_sync()
+        seen = self.root / 'cmd.cwd'
+        stub = self.root / 'cmd.exe'
+        stub.write_text('#!' + sys.executable + f'''
+import os, sys
+with open({str(seen)!r}, "a") as f:
+    f.write(os.getcwd() + "\\n")
+print({str(self.profile)!r} + {{"%USERPROFILE%": "", "%LOCALAPPDATA%": "/AppData/Local", "%APPDATA%": "/AppData/Roaming"}}[sys.argv[3]])
+''')
+        stub.chmod(0o755)
+        del self.env['FLAKELAB_T3CODE_WINDOWS_PROFILE']
+        self.assertEqual(self.run_sync('--dry-run').stdout, 't3code-windows: current\n')
+        self.assertEqual({os.path.realpath(cwd) for cwd in seen.read_text().splitlines()}, {os.path.realpath(self.root)})
+
     def test_version_upgrade_copies_only_what_changed(self):
         self.run_sync()
         kept = (self.program / 'ffmpeg.dll').stat().st_mtime_ns

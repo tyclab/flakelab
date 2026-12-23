@@ -80,8 +80,8 @@ def write(staging, data):
         target.write(data)
 
 
-def command(*args, timeout=30):
-    return subprocess.check_output(args, text=True, timeout=timeout).strip().strip('"')
+def command(*args, timeout=30, cwd=None):
+    return subprocess.check_output(args, text=True, timeout=timeout, cwd=cwd).strip().strip('"')
 
 
 def wslpath(flag, path):
@@ -146,7 +146,8 @@ def current_roots():
         profile = Path(os.environ['FLAKELAB_T3CODE_WINDOWS_PROFILE'])
         return [profile, profile / 'AppData/Local', profile / 'AppData/Roaming']
     cmd = shutil.which('cmd.exe') or '/mnt/c/Windows/System32/cmd.exe'
-    return [Path(wslpath('-u', command(cmd, '/c', 'echo', '%' + key + '%')))
+    # Asked from its own folder: from a Linux cwd cmd.exe warns on stderr that UNC paths are not supported.
+    return [Path(wslpath('-u', command(cmd, '/c', 'echo', '%' + key + '%', cwd=Path(cmd).parent)))
             for key in ['USERPROFILE', 'LOCALAPPDATA', 'APPDATA']]
 
 
