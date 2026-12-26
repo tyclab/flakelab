@@ -980,8 +980,9 @@ gate_keep_partial_tail() {
 # records of 41,039). Its line, type, uuid and number of values must stand,
 # and the id must have been one. As many records first: a copy that lost its
 # last ones is refused by that, not by what jq makes of half a pair. Returns
-# 1 when the records differ, 2 when a file could not be read: a fault, not a
-# judgement of the copy.
+# 1 when the records differ, whatever jq exits with on a line that no longer
+# parses, and 2 only when a file could not be read: a fault, not a judgement
+# of the copy.
 gate_same_records() {
   setopt local_options pipe_fail
   local a b
@@ -1005,7 +1006,7 @@ gate_same_records() {
           and all(2, 3; $s.v[0][.] == $o.v[0][.]
             or (($s.v[0][.] | type) == "string" and ($o.v[0][.] | type) == "string"
               and ($o.v[0][.] | contains("[REDACTED:")))))' \
-      > /dev/null 2>&1
+      > /dev/null 2>&1 || return 1
 }
 
 # Deterministic encodings of <secret> that the scanner may leave unreported

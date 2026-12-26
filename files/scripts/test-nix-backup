@@ -2384,6 +2384,19 @@ check    "nor in one that lost its only record"   "$(same_records one-src empty)
   print -r -- '{"type":"user","uuid":"u2","requestId":"[REDACTED:fake-rule]","message":{}}'
 } > "${SR}/gained"
 check    "and no record gains an id it never had" "$(same_records src gained)" "other"
+# What the callers tell apart: 1 is the gate's judgement, remembered as a
+# refusal; 2 a file it could not read, a fault of the run.
+records_status() {
+  HOME_DIR="${BASE}" zsh -c 'record_failure() { :; }; log_warn() { :; }; source "$1"; gate_same_records "$2" "$3"' _ \
+    "${SCRIPT_DIR}/lib/state-gate.zsh" "${SR}/$1" "${SR}/$2" > /dev/null 2>&1
+  print -r -- $?
+}
+{
+  print -r -- '{"type":"assistant","uuid":"u1","requestId":"req_1","message":{"id":"m1"}}'
+  print -r -- '{"type":"user","uuid":"u2","message":{"role":"us'
+} > "${SR}/torn"
+check    "a line that no longer parses is a refusal" "$(records_status src torn)" "1"
+check    "a copy that cannot be read is a fault"  "$(records_status src missing)" "2"
 
 print -r -- "a redaction that would break the JSON holds the whole file"
 transcript_fixture gate-transcript-invalid
