@@ -9,7 +9,7 @@ let
   # every wsl box (nix/codex-config.nix); the path itself lives here alone.
   windowsChromePath = "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe";
   # renovate: datasource=npm depName=mcp-remote
-  remoteVersion = "0.19.0";
+  remoteVersion = "0.19.1";
   rustServers = cfg.agy.rustMcpServers or [ ];
   bridge = pkgs.callPackage ./mcp-bridge.nix { };
   agyEnabled = cfg.agy.enable or false;
