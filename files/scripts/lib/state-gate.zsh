@@ -56,6 +56,8 @@ gate_decisions_shared() { print -r -- "${STATE_ROOT}/.flakelab-state-gate/decisi
 
 # The repo file in a checkout, resolved now: inside a function $0 names the function.
 GATE_CHECKOUT_CONFIG="${0:A:h:h:h}/config/gitleaks-state.toml"
+# The folder of nix-backup and lib/, resolved now for the same reason.
+GATE_SCRIPTS_DIR="${0:A:h:h}"
 
 # Store path from the wrapper, else the repo file in a checkout. Non-zero when
 # that file is missing or unreadable: the gate never scans with gitleaks'
@@ -66,6 +68,36 @@ gate_config() {
   cfg="$(gate_config_path)"
   [[ -f "${cfg}" && -r "${cfg}" ]] || return 1
   print -r -- "${cfg}"
+}
+
+# REPLY: a digest of everything but the transcript itself that decides what
+# the gate does with one: its rules, the scanner, these scripts, the policy
+# and every ruling (the shared file, its conflict copies, the local log).
+# Non-zero when a part cannot be read; the caller then remembers nothing.
+gate_inputs_stamp() {
+  local cfg ver shared f sum
+  local -a files=()
+  cfg="$(gate_config)" || return 1
+  ver="$(gitleaks version 2> /dev/null)" || return 1
+  files=("${cfg}" "${GATE_SCRIPTS_DIR}/nix-backup" "${GATE_SCRIPTS_DIR}"/lib/*.zsh(N.))
+  if state_enabled; then
+    shared="$(gate_decisions_shared)"
+    sync_conflict_copies "${shared}"
+    for f in "${shared}" "${reply[@]}"; do
+      if [[ -f "${f}" ]]; then
+        files+=("${f}")
+      fi
+    done
+  fi
+  if [[ -f "${GATE_DECISIONS_LOCAL}" ]]; then
+    files+=("${GATE_DECISIONS_LOCAL}")
+  fi
+  sum="$({
+    print -r -- "${ver}" "${TRANSCRIPT_SECRETS}" "${REVISIT_KEEPS}"
+    sha256sum -- "${files[@]}"
+  } 2> /dev/null | sha256sum)" || return 1
+  REPLY="${sum%% *}"
+  [[ -n "${REPLY}" ]]
 }
 
 gate_available() {

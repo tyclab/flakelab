@@ -309,6 +309,7 @@ fixture() {
   ANSWERS=""
   NO_GITLEAKS=""
   GATE_CONFIG=""
+  TX_ROUND=""
   rm -rf "${BASE}/${name}"
   mkdir -p "${FIX_SHELL}" "${FIX_ROOT}/shared/shell" "${FIX_HOME}"
 }
@@ -370,7 +371,7 @@ run_backup() {
     FAKE_GITLEAKS_RULE="${FAKE_RULE}" FAKE_GITLEAKS_STRAY="${FAKE_STRAY}" \
     FAKE_GITLEAKS_MANGLE="${MANGLE}" FAKE_AWK_MODE="${FAKE_AWK}" FAKE_SHA_FAIL="${SHA_FAIL}" \
     FLAKELAB_STATE_GATE_CONFIG="${GATE_CONFIG}" \
-    FLAKELAB_GATE_ANSWERS="${ANSWERS}" \
+    FLAKELAB_GATE_ANSWERS="${ANSWERS}" FLAKELAB_STATE_TX_ROUND_MIB="${TX_ROUND}" \
     WSL_DISTRO_NAME="${RUN_WSL_NAME}" FLAKELAB_INSTANCE="${RUN_INSTANCE}" \
     FLAKELAB_BOX_NAME="${RUN_BOX_NAME}" XDG_STATE_HOME="${RUN_STATE_HOME}" \
     "${BACKUP}" "$@" < /dev/null 2>&1)"
@@ -2158,6 +2159,77 @@ check    "the run exits clean"                    "${RC}" "0"
 absent   "the transcript stays on this box"       "${SLUG_STATE}/abc.jsonl"
 contains "and the closing line counts the file"   "${OUT}" "1 transcript(s) held back whole"
 contains "with its review hint"                   "${OUT}" "1 secret record(s) held back from the state root; review with"
+
+# The refusal stands while the file, the rulings and the gate do: the next run
+# holds the transcript without staging and scanning it again (one of 95 MiB
+# took 12 minutes of every run), and counts it as before. A file that grew, a
+# ruling, or a day gone by has it scanned again.
+print -r -- "a transcript held whole is scanned again only when it, a ruling or a day changes that"
+HELD_LIST="${FIX_HOME}/.local/state/flakelab/state-sync/held-whole"
+is_file  "the refusal is remembered"              "${HELD_LIST}"
+run_backup --force
+check    "the next run exits clean"               "${RC}" "0"
+contains "it holds the file without a scan"       "${OUT}" "abc.jsonl held back whole — unchanged since the gate last refused it, not scanned again"
+excludes "nothing was staged"                     "${OUT}" "staged and scanned"
+absent   "the transcript stays on this box"       "${SLUG_STATE}/abc.jsonl"
+contains "the closing line still counts the file" "${OUT}" "1 transcript(s) held back whole"
+contains "and its record to review"               "${OUT}" "1 secret record(s) held back from the state root; review with"
+
+print -r -- '{"type":"user","text":"three"}' >> "${SLUG_HOME}/abc.jsonl"
+run_backup --force
+contains "a transcript that grew is scanned again" "${OUT}" "1 staged and scanned"
+run_backup --force
+excludes "and then held without a scan again"     "${OUT}" "staged and scanned"
+
+mkdir -p "${FIX_DECISIONS:h}"
+print -r -- '{"fingerprint":"another-rule:00","decision":"keep","epoch":1,"host":"elsewhere"}' >> "${FIX_DECISIONS}"
+run_backup --force
+contains "a ruling has it scanned again"          "${OUT}" "1 staged and scanned"
+run_backup --force
+excludes "and then held without a scan again"     "${OUT}" "staged and scanned"
+
+awk -F'\t' -v OFS='\t' '{ $4 = 1; print }' "${HELD_LIST}" > "${HELD_LIST}.old" && mv "${HELD_LIST}.old" "${HELD_LIST}"
+run_backup --force
+contains "after a day it is scanned again"        "${OUT}" "1 staged and scanned"
+
+# What the half-hourly sync stages it scans and redacts whole, so one run takes
+# a bounded amount: the copies furthest behind first, the rest on later runs.
+print -r -- "a narrow sync takes a bounded amount of transcript a run, the copies furthest behind first"
+transcript_fixture tx-round
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+for n in a b c; do
+  print -r -- "{\"type\":\"user\",\"uuid\":\"${n}1\",\"text\":\"${(l:700000::x:):-}\"}" > "${SLUG_HOME}/${n}.jsonl"
+done
+TX_ROUND=1
+run_backup --state-only --force
+check    "the run exits clean"                    "${RC}" "0"
+is_file  "the first transcript is synced"         "${SLUG_STATE}/a.jsonl"
+absent   "the second waits"                       "${SLUG_STATE}/b.jsonl"
+absent   "and the third"                          "${SLUG_STATE}/c.jsonl"
+contains "the run says how many wait"             "${OUT}" "Transcripts: 2 left for the next run"
+run_backup --state-only --force
+is_file  "the next run takes the second"          "${SLUG_STATE}/b.jsonl"
+absent   "the third still waits"                  "${SLUG_STATE}/c.jsonl"
+contains "and says so"                            "${OUT}" "Transcripts: 1 left for the next run"
+run_backup --state-only --force
+is_file  "the run after takes the third"          "${SLUG_STATE}/c.jsonl"
+excludes "and nothing waits"                      "${OUT}" "left for the next run"
+
+for n in a b c; do
+  print -r -- "{\"type\":\"user\",\"uuid\":\"${n}2\",\"text\":\"more\"}" >> "${SLUG_HOME}/${n}.jsonl"
+done
+touch -d '2022-01-01' "${SLUG_STATE}/a.jsonl"
+touch -d '2021-01-01' "${SLUG_STATE}/b.jsonl"
+touch -d '2020-01-01' "${SLUG_STATE}/c.jsonl"
+run_backup --state-only --force
+check    "the copy furthest behind is taken first" "$(wc -l < "${SLUG_STATE}/c.jsonl")" "2"
+check    "the others wait as they are"            "$(wc -l < "${SLUG_STATE}/a.jsonl") $(wc -l < "${SLUG_STATE}/b.jsonl")" "1 1"
+
+print -r -- "{\"type\":\"user\",\"uuid\":\"a3\",\"text\":\"more\"}" >> "${SLUG_HOME}/a.jsonl"
+run_backup --force
+check    "a full backup takes them all"           "$(wc -l < "${SLUG_STATE}/a.jsonl") $(wc -l < "${SLUG_STATE}/b.jsonl")" "3 2"
+excludes "and leaves nothing for a next run"      "${OUT}" "left for the next run"
+TX_ROUND=""
 
 print -r -- "a delete ruling scrubs a variant-overlapped transcript"
 transcript_fixture gate-variant-scrub
