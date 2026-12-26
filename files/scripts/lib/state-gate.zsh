@@ -979,14 +979,20 @@ gate_keep_partial_tail() {
 # field too, and the transcript was then held whole for good (2026-12-26, two
 # records of 41,039). Its line, type, uuid and number of values must stand,
 # and the id must have been one. As many records first: a copy that lost its
-# last ones is refused by that, not by what jq makes of half a pair.
+# last ones is refused by that, not by what jq makes of half a pair. Returns
+# 1 when the records differ, 2 when a file could not be read: a fault, not a
+# judgement of the copy.
 gate_same_records() {
   setopt local_options pipe_fail
   local a b
-  a="$(gate_record_ids "$1")" || return 1
-  b="$(gate_record_ids "$2")" || return 1
+  local -a ra rb
+  a="$(gate_record_ids "$1")" || return 2
+  b="$(gate_record_ids "$2")" || return 2
   [[ "${a}" == "${b}" ]] && return 0
-  (( ${#${(f)a}} == ${#${(f)b}} )) || return 1
+  # Through arrays: the length of a nested ${(f)...} of one line is its characters.
+  ra=(${(f)a})
+  rb=(${(f)b})
+  (( ${#ra} == ${#rb} )) || return 1
   paste -d $'\x02' <(print -r -- "${a}") <(print -r -- "${b}") \
     | LC_ALL=C awk -F'\002' '$1 != $2' \
     | jq -e -R -s '
@@ -1624,8 +1630,12 @@ gate_redact_body() {
     return 1
   fi
   # Every record of <src> is still there, line for line, under its own ids.
-  if ! gate_same_records "${src}" "${out}"; then
-    GATE_VERDICT_FAILURES=$(( GATE_VERDICT_FAILURES + 1 ))
+  local -i same=0
+  gate_same_records "${src}" "${out}" || same=$?
+  if (( same )); then
+    if (( same == 1 )); then
+      GATE_VERDICT_FAILURES=$(( GATE_VERDICT_FAILURES + 1 ))
+    fi
     record_failure "Secret gate: the redacted copy of ${live_name} does not hold the records of the original; it is held whole"
     return 1
   fi
@@ -1648,7 +1658,7 @@ gate_redact_body() {
 gate_verify_redacted() {
   local out="$1" name="$2" only_fp="${3:-}" known="${4:-}" src="${5:-}"
   local stage cfg="" spans rec start end rule desc match secret decoded fp sc ec k cls
-  local -i pass ln residue exempt ki
+  local -i pass ln residue exempt ki same
   local -a known_rules=() span_lines=() kept_ids=() kept_kinds=() kept_lines=() kept_recs=()
   local -A spare=()
   if ! stage="$(mktemp -d)"; then
@@ -1775,9 +1785,13 @@ gate_verify_redacted() {
     fi
     # The gate's judgement of the copy, like the one before the re-scan: a
     # refusal to remember, not a fault of the run.
-    if ! gate_same_records "${src}" "${out}"; then
+    same=0
+    gate_same_records "${src}" "${out}" || same=$?
+    if (( same )); then
       rm -rf -- "${stage}"
-      GATE_VERDICT_FAILURES=$(( GATE_VERDICT_FAILURES + 1 ))
+      if (( same == 1 )); then
+        GATE_VERDICT_FAILURES=$(( GATE_VERDICT_FAILURES + 1 ))
+      fi
       record_failure "Secret gate: the copy of ${name} does not hold the records of the original once the encoded copies the scanner found are replaced; it is held whole"
       return 1
     fi

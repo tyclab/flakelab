@@ -2361,7 +2361,7 @@ SR="${BASE}/same-records"
 mkdir -p "${SR}"
 same_records() {
   HOME_DIR="${BASE}" zsh -c 'record_failure() { :; }; log_warn() { :; }; source "$1"; gate_same_records "$2" "$3"' _ \
-    "${SCRIPT_DIR}/lib/state-gate.zsh" "${SR}/src" "${SR}/$1" > /dev/null 2>&1 && print -r -- same || print -r -- other
+    "${SCRIPT_DIR}/lib/state-gate.zsh" "${SR}/$1" "${SR}/$2" > /dev/null 2>&1 && print -r -- same || print -r -- other
 }
 {
   print -r -- '{"type":"assistant","uuid":"u1","requestId":"req_1","message":{"id":"m1"}}'
@@ -2371,14 +2371,19 @@ same_records() {
   print -r -- '{"type":"assistant","uuid":"u1","requestId":"[REDACTED:fake-rule]","message":{"id":"m1"}}'
   print -r -- '{"type":"user","uuid":"u2","message":{"role":"user"}}'
 } > "${SR}/request"
-check    "a replaced requestId is still that record" "$(same_records request)" "same"
+check    "a replaced requestId is still that record" "$(same_records src request)" "same"
+sed -n 1p "${SR}/src" > "${SR}/one-src"
+sed -n 1p "${SR}/request" > "${SR}/one"
+check    "also in a transcript of one record"     "$(same_records one-src one)" "same"
 print -r -- '{"type":"assistant","uuid":"u1","requestId":"req_1","message":{"id":"[REDACTED:fake-rule]"}}' > "${SR}/lost"
-check    "not in a copy that lost a record"       "$(same_records lost)" "other"
+check    "not in a copy that lost a record"       "$(same_records src lost)" "other"
+: > "${SR}/empty"
+check    "nor in one that lost its only record"   "$(same_records one-src empty)" "other"
 {
   print -r -- '{"type":"assistant","uuid":"u1","requestId":"req_1","message":{"id":"m1"}}'
   print -r -- '{"type":"user","uuid":"u2","requestId":"[REDACTED:fake-rule]","message":{}}'
 } > "${SR}/gained"
-check    "and no record gains an id it never had" "$(same_records gained)" "other"
+check    "and no record gains an id it never had" "$(same_records src gained)" "other"
 
 print -r -- "a redaction that would break the JSON holds the whole file"
 transcript_fixture gate-transcript-invalid
