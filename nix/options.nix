@@ -651,7 +651,7 @@ in
       bind = mkOption {
         type = types.str;
         default = "127.0.0.1";
-        example = "10.66.0.2";
+        example = "192.0.2.2";
         description = "The address the dashboard listens on: loopback, or the box's WireGuard address. Never a public interface. On the proxmox-vm target an address off loopback opens `port` in the NixOS firewall; a wsl distro cannot open a port from inside.";
       };
       port = mkOption {

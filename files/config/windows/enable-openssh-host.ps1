@@ -1,5 +1,11 @@
 # Remote access via OpenSSH on the Windows host, WireGuard only: NixOS-WSL forces the distro firewall off.
-$WgSubnet = "10.66.0.0/24"   # the WireGuard network the host is on
+# -WgSubnet is the WireGuard network the host is on, as CIDR. The first run needs it for the firewall rule; a later
+# run keeps the rule it finds.
+param([string]$WgSubnet)
+$Rule = Get-NetFirewallRule -Name 'flakelab-sshd-wireguard' -ErrorAction SilentlyContinue
+if (-not $Rule -and -not $WgSubnet) {
+  throw 'Pass -WgSubnet <CIDR>, the WireGuard network this host is on: port 22 opens for it alone.'
+}
 
 # 1. The server, started at boot.
 if ((Get-WindowsCapability -Online -Name 'OpenSSH.Server*').State -ne 'Installed') {
@@ -10,7 +16,7 @@ Start-Service sshd
 
 # 2. Port 22 from the tunnel only; the capability's own rule allows every network.
 Get-NetFirewallRule -DisplayName 'OpenSSH SSH Server (sshd)' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
-if (-not (Get-NetFirewallRule -Name 'flakelab-sshd-wireguard' -ErrorAction SilentlyContinue)) {
+if (-not $Rule) {
   New-NetFirewallRule -Name 'flakelab-sshd-wireguard' -DisplayName 'OpenSSH Server (WireGuard only)' `
     -Direction Inbound -Protocol TCP -LocalPort 22 -RemoteAddress $WgSubnet -Action Allow -Profile Any
 }

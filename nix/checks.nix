@@ -1839,9 +1839,9 @@ in
             }
           ];
         }).config;
-      webOnTunnel = webOn self.nixosConfigurations.proxmox-vm "10.66.0.2";
+      webOnTunnel = webOn self.nixosConfigurations.proxmox-vm "192.0.2.2";
       webOnLoopback = webOn self.nixosConfigurations.proxmox-vm "127.0.0.1";
-      webOnTunnelWsl = webOn self.nixosConfigurations.default "10.66.0.2";
+      webOnTunnelWsl = webOn self.nixosConfigurations.default "192.0.2.2";
       zoneSet =
         (self.nixosConfigurations.default.extendModules {
           modules = [ { time.timeZone = "Europe/Berlin"; } ];
