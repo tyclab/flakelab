@@ -2274,6 +2274,34 @@ run_backup --force
 is_file  "the next run syncs the transcript"      "${SLUG_STATE}/abc.jsonl"
 excludes "without calling it refused"             "${OUT}" "not scanned again"
 
+# A transcript the run faults on gets no verdict and no copy: ordered by those
+# alone it was first on every bounded run, and no other transcript was synced.
+print -r -- "a transcript every run faults on does not take every bounded run"
+transcript_fixture tx-round-fault
+FAKE_SECRET='hunter2-secret-value'
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+{
+  print -r -- '{"type":"user","uuid":"a1","text":"token=hunter2-secret-value"}'
+  print -r -- "{\"type\":\"user\",\"uuid\":\"a2\",\"text\":\"${(l:700000::x:):-}\"}"
+} > "${SLUG_HOME}/a.jsonl"
+for n in b c; do
+  print -r -- "{\"type\":\"user\",\"uuid\":\"${n}1\",\"text\":\"${(l:700000::x:):-}\"}" > "${SLUG_HOME}/${n}.jsonl"
+done
+TX_ROUND=1
+FAKE_AWK=empty
+run_backup --state-only --force
+check    "the faulty run reports failure"         "${RC}" "1"
+absent   "and syncs no other transcript"          "${SLUG_STATE}/b.jsonl"
+run_backup --state-only --force
+is_file  "the next run takes another transcript first" "${SLUG_STATE}/b.jsonl"
+run_backup --state-only --force
+is_file  "and the run after that the third"       "${SLUG_STATE}/c.jsonl"
+run_backup --state-only --force
+check    "then the faulty one is tried again"     "${RC}" "1"
+absent   "and still not synced"                   "${SLUG_STATE}/a.jsonl"
+FAKE_AWK=""
+TX_ROUND=""
+
 print -r -- "a delete ruling scrubs a variant-overlapped transcript"
 transcript_fixture gate-variant-scrub
 FAKE_SECRET="jwtvariantbasebasebase"
@@ -2325,6 +2353,32 @@ rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
 run_backup --force
 absent   "the transcript stays on this box"       "${SLUG_STATE}/abc.jsonl"
 contains "and the run says it is held whole"      "${OUT}" "held back whole"
+
+# The two ids a redaction may replace, and nothing more: the copy holds as
+# many records, and the id it replaced was one.
+print -r -- "the records check lets a redaction replace an id only where every record stands"
+SR="${BASE}/same-records"
+mkdir -p "${SR}"
+same_records() {
+  HOME_DIR="${BASE}" zsh -c 'record_failure() { :; }; log_warn() { :; }; source "$1"; gate_same_records "$2" "$3"' _ \
+    "${SCRIPT_DIR}/lib/state-gate.zsh" "${SR}/src" "${SR}/$1" > /dev/null 2>&1 && print -r -- same || print -r -- other
+}
+{
+  print -r -- '{"type":"assistant","uuid":"u1","requestId":"req_1","message":{"id":"m1"}}'
+  print -r -- '{"type":"user","uuid":"u2","message":{"role":"user"}}'
+} > "${SR}/src"
+{
+  print -r -- '{"type":"assistant","uuid":"u1","requestId":"[REDACTED:fake-rule]","message":{"id":"m1"}}'
+  print -r -- '{"type":"user","uuid":"u2","message":{"role":"user"}}'
+} > "${SR}/request"
+check    "a replaced requestId is still that record" "$(same_records request)" "same"
+print -r -- '{"type":"assistant","uuid":"u1","requestId":"req_1","message":{"id":"[REDACTED:fake-rule]"}}' > "${SR}/lost"
+check    "not in a copy that lost a record"       "$(same_records lost)" "other"
+{
+  print -r -- '{"type":"assistant","uuid":"u1","requestId":"req_1","message":{"id":"m1"}}'
+  print -r -- '{"type":"user","uuid":"u2","requestId":"[REDACTED:fake-rule]","message":{}}'
+} > "${SR}/gained"
+check    "and no record gains an id it never had" "$(same_records gained)" "other"
 
 print -r -- "a redaction that would break the JSON holds the whole file"
 transcript_fixture gate-transcript-invalid

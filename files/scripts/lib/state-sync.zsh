@@ -1255,12 +1255,17 @@ typeset -ga TX_COPIED=()
 # ruling, other rules, another scanner or other scripts change. While both
 # stand, and for a day at most, the transcript is not staged; it is counted
 # as held whole, with the records the review can show. Only the gate's
-# judgement of the copy is remembered, never a fault of the run. Without
-# zstat or a stamp nothing is remembered and every run stages it, as before.
-# Local and per-box, like the line index.
+# judgement of the copy is remembered as a refusal, never a fault of the run.
+# What a run takes it notes as tried first (held_whole_tried), whatever comes
+# of it: that only orders the bounded run. Without zstat or a stamp nothing is
+# remembered and every run stages it, as before. Local and per-box, like the
+# line index.
 typeset -gA HELD_WHOLE=()
 HELD_WHOLE_LOADED=false
+HELD_WHOLE_UNSAVED=false
 HELD_WHOLE_SECONDS=86400
+# The identity of an entry that is no refusal: no file has inode 0.
+HELD_WHOLE_TRIED="0 0 0"
 held_whole_file() { print -r -- "${HOME_DIR}/.local/state/flakelab/state-sync/held-whole" }
 
 # HELD_WHOLE[<source>]="<size> <mtime> <inode>\t<records to review>\t<epoch>",
@@ -1311,28 +1316,61 @@ held_whole_last() {
   local entry
   held_whole_load
   entry="${HELD_WHOLE[$1]:-}"
-  [[ -n "${entry}" ]] || return 1
+  [[ -n "${entry}" && "${entry%%$'\t'*}" != "${HELD_WHOLE_TRIED}" ]] || return 1
   entry="${entry#*$'\t'}"
   reply=("${entry%%$'\t'*}" "${entry##*$'\t'}")
+}
+
+# When a run last tried <source>, refused or not: REPLY its epoch.
+held_whole_tried_at() {
+  held_whole_load
+  [[ -n "${HELD_WHOLE[$1]:-}" ]] || return 1
+  REPLY="${HELD_WHOLE[$1]##*$'\t'}"
+}
+
+# Note <source>... as tried now, before the run does anything with them. A
+# transcript the run faults on, or is killed over, gets no verdict and no
+# copy: ordered by those alone it was first on every bounded run and took
+# the run from every other transcript. One write for all of them.
+held_whole_tried() {
+  local src now
+  (( $# )) || return 0
+  held_whole_load
+  ${TRANSCRIPT_LINES_STAT} && [[ -n "${GATE_INPUTS_STAMP}" ]] || return 0
+  ${DRY_RUN} && return 0
+  now="$(date +%s)" || return 0
+  for src in "$@"; do
+    HELD_WHOLE[${src}]="${HELD_WHOLE_TRIED}"$'\t'"0"$'\t'"${now}"
+  done
+  held_whole_write
 }
 
 # Remember the refusal of <source>, staged as <identity>, with <records>; or,
 # without an identity, forget it. A source that grew since is another file to
 # held_whole_known and is staged again; its entry still says when it was last
-# tried. Written at once: a refusal is the end of minutes of work, and the
-# timer may kill the run before its end.
+# tried. A refusal is written at once: it is the end of minutes of work, and
+# the timer may kill the run before its end. What is forgotten is a transcript
+# the run placed, which its copy orders from then on: written with the next
+# refusal or at the end of the phase (held_whole_write).
 held_whole_set() {
-  local src="$1" id="${2:-}" records="${3:-0}" now file tmp entry
+  local src="$1" id="${2:-}" records="${3:-0}" now
   held_whole_load
   ${TRANSCRIPT_LINES_STAT} && [[ -n "${GATE_INPUTS_STAMP}" ]] || return 0
   ${DRY_RUN} && return 0
   if [[ -z "${id}" ]]; then
     [[ -n "${HELD_WHOLE[${src}]:-}" ]] || return 0
     unset "HELD_WHOLE[${src}]"
-  else
-    now="$(date +%s)" || return 0
-    HELD_WHOLE[${src}]="${id}"$'\t'"${records}"$'\t'"${now}"
+    HELD_WHOLE_UNSAVED=true
+    return 0
   fi
+  now="$(date +%s)" || return 0
+  HELD_WHOLE[${src}]="${id}"$'\t'"${records}"$'\t'"${now}"
+  held_whole_write
+}
+
+held_whole_write() {
+  local file tmp entry
+  HELD_WHOLE_UNSAVED=false
   file="$(held_whole_file)"
   ensure_dir "${file:h}"
   [[ -d "${file:h}" ]] || return 0
@@ -1355,9 +1393,9 @@ held_whole_set() {
 # 24 live transcripts, 632 MiB, were more than its 30 minutes hold, so the
 # timer killed each run and started the next (2026-12-26). One such run takes
 # this much transcript over all kinds, and of each kind at least one: the
-# copies furthest behind first, by when a copy was placed or the gate last
-# refused the transcript (one never tried before any other). The rest wait
-# for the next run. A full backup takes everything.
+# copies furthest behind first, by when a copy was placed or a run last tried
+# the transcript (one never tried before any other). The rest wait for the
+# next run. A full backup takes everything.
 TX_ROUND_MIB="${FLAKELAB_STATE_TX_ROUND_MIB:-128}"
 [[ "${TX_ROUND_MIB}" == <1-> ]] || TX_ROUND_MIB=128
 TX_ROUND_TAKEN=0
@@ -1424,10 +1462,11 @@ backup_transcript_copies() {
       if [[ -f "${dsts[i]}" ]] && ${TRANSCRIPT_LINES_STAT} && transcript_identity "${dsts[i]}"; then
         behind="${${(s: :)REPLY}[2]}"
       fi
-      # A refused transcript has no copy, or an old one: by its copy alone a
-      # live one would be first on every run and take the run from the others.
-      if held_whole_last "${srcs[i]}" && (( reply[2] > behind )); then
-        behind="${reply[2]}"
+      # A transcript that was refused, or that a run faulted on, has no copy
+      # or an old one: by its copy alone it would be first on every run and
+      # take the run from the others.
+      if held_whole_tried_at "${srcs[i]}" && (( REPLY > behind )); then
+        behind="${REPLY}"
       fi
       keyed+=("${(l:12::0:)behind} ${(l:8::0:)i}")
     done
@@ -1452,6 +1491,7 @@ backup_transcript_copies() {
     dsts=("${take_dsts[@]}")
     ids=("${take_ids[@]}")
   fi
+  held_whole_tried "${srcs[@]}"
 
   local stage findings
   if ! stage="$(mktemp -d)" || ! findings="$(mktemp)"; then
@@ -1521,7 +1561,7 @@ backup_transcript_copies() {
       GATE_HELD_COUNT=$(( GATE_HELD_COUNT + GATE_REDACT_COUNTABLE ))
       GATE_HELD_WHOLE=$(( GATE_HELD_WHOLE + 1 ))
       # A fault of the run (a work file, a tool that died) is no judgement of
-      # the copy: the next run tries the transcript again.
+      # the copy: a later run tries the transcript again.
       if [[ -n "${ids[i]}" ]] && (( FAILURES - GATE_VERDICT_FAILURES == faults )); then
         held_whole_set "${srcs[i]}" "${ids[i]}" "${GATE_REDACT_COUNTABLE}"
       fi
@@ -1535,6 +1575,7 @@ backup_transcript_copies() {
 
   rm -rf "${stage}" "${findings}" || true
   transcript_lines_save
+  ${HELD_WHOLE_UNSAVED} && held_whole_write
   # One journal line per run so a phase creeping back toward activation- and
   # timer-hostile durations is visible before it breaks something again.
   if [[ -n "${phase_started}" ]]; then
