@@ -1238,13 +1238,130 @@ pull_transcript_tree() {
 # pass for it entirely. Without this the phase re-staged and re-scanned the
 # whole corpus every run, which grew past what activation and a short timer
 # tolerate (the home-manager timeout of 2026-09-01). Two consequences, both
-# intended: a transcript held back whole has no synced copy and stays staged
-# every run until a ruling frees it, and a partially-redacted transcript stops
-# re-warning about already-held findings until it grows again. An unreadable
-# source falls through to staging, where the existing failure paths name it.
+# intended: a transcript held back whole has no synced copy and is staged
+# again when it, a ruling or the gate changes (held_whole_known), and a
+# partially-redacted transcript stops re-warning about already-held findings
+# until it grows again. An unreadable source falls through to staging, where
+# the existing failure paths name it.
 # TX_COPIED gets the path below TX_STATE of each copy the run found current or
 # placed: not one of a transcript it skipped, through a link or held back whole.
 typeset -ga TX_COPIED=()
+
+# A transcript held back whole has no synced copy, so the line counts name it
+# for staging on every run, and a refusal costs all of the gate's work: one
+# ended transcript of 95 MiB took 12 minutes of every half-hourly run, day and
+# night (2026-12-26). The refusal is remembered with what it rests on: the
+# file as it was staged (transcript_identity) and GATE_INPUTS_STAMP, which a
+# ruling, other rules, another scanner or other scripts change. While both
+# stand, and for a day at most, the transcript is not staged; it is counted
+# as held whole, with the records the review can show. Only the gate's
+# judgement of the copy is remembered, never a fault of the run. Without
+# zstat or a stamp nothing is remembered and every run stages it, as before.
+# Local and per-box, like the line index.
+typeset -gA HELD_WHOLE=()
+HELD_WHOLE_LOADED=false
+HELD_WHOLE_SECONDS=86400
+held_whole_file() { print -r -- "${HOME_DIR}/.local/state/flakelab/state-sync/held-whole" }
+
+# HELD_WHOLE[<source>]="<size> <mtime> <inode>\t<records to review>\t<epoch>",
+# of the refusals made under the stamp this run decides by (the rulings are
+# loaded first: their part of the stamp is what the run read).
+held_whole_load() {
+  ${HELD_WHOLE_LOADED} && return 0
+  HELD_WHOLE_LOADED=true
+  transcript_lines_load
+  gate_decisions_load
+  if [[ -z "${GATE_INPUTS_STAMP}" ]] && gate_inputs_stamp; then
+    GATE_INPUTS_STAMP="${REPLY}"
+  fi
+  ${TRANSCRIPT_LINES_STAT} && [[ -n "${GATE_INPUTS_STAMP}" ]] || return 0
+  local file line
+  local -a f
+  file="$(held_whole_file)"
+  [[ -r "${file}" ]] || return 0
+  while IFS= read -r line; do
+    f=("${(@ps:\t:)line}")
+    (( ${#f} >= 5 )) || continue
+    [[ "${f[1]}" == "${GATE_INPUTS_STAMP}" && "${f[2]}" == <->" "<->" "<-> \
+      && "${f[3]}" == <-> && "${f[4]}" == <-> ]] || continue
+    HELD_WHOLE[${(pj:\t:)f[5,-1]}]="${f[2]}"$'\t'"${f[3]}"$'\t'"${f[4]}"
+  done < "${file}"
+  return 0
+}
+
+# Whether the gate refused <source> as it is now, under what it reads now,
+# within the last day; REPLY is then the number of its records to review.
+held_whole_known() {
+  local entry now
+  held_whole_load
+  entry="${HELD_WHOLE[$1]:-}"
+  [[ -n "${entry}" ]] || return 1
+  transcript_identity "$1" || return 1
+  [[ "${entry%%$'\t'*}" == "${REPLY}" ]] || return 1
+  now="$(date +%s)" || return 1
+  (( now - ${entry##*$'\t'} < HELD_WHOLE_SECONDS )) || return 1
+  entry="${entry#*$'\t'}"
+  REPLY="${entry%%$'\t'*}"
+}
+
+# The last refusal of <source>, as whatever file it was then: its records to
+# review and its epoch into reply. A transcript only grows, so one refused
+# before is held until a run places it, staged this time or not.
+held_whole_last() {
+  local entry
+  held_whole_load
+  entry="${HELD_WHOLE[$1]:-}"
+  [[ -n "${entry}" ]] || return 1
+  entry="${entry#*$'\t'}"
+  reply=("${entry%%$'\t'*}" "${entry##*$'\t'}")
+}
+
+# Remember the refusal of <source>, staged as <identity>, with <records>; or,
+# without an identity, forget it. A source that grew since is another file to
+# held_whole_known and is staged again; its entry still says when it was last
+# tried. Written at once: a refusal is the end of minutes of work, and the
+# timer may kill the run before its end.
+held_whole_set() {
+  local src="$1" id="${2:-}" records="${3:-0}" now file tmp entry
+  held_whole_load
+  ${TRANSCRIPT_LINES_STAT} && [[ -n "${GATE_INPUTS_STAMP}" ]] || return 0
+  ${DRY_RUN} && return 0
+  if [[ -z "${id}" ]]; then
+    [[ -n "${HELD_WHOLE[${src}]:-}" ]] || return 0
+    unset "HELD_WHOLE[${src}]"
+  else
+    now="$(date +%s)" || return 0
+    HELD_WHOLE[${src}]="${id}"$'\t'"${records}"$'\t'"${now}"
+  fi
+  file="$(held_whole_file)"
+  ensure_dir "${file:h}"
+  [[ -d "${file:h}" ]] || return 0
+  if ! tmp="$(mktemp "${file}.XXXXXX")"; then
+    log_warn "Could not write the list of transcripts held back whole; the next run scans them again"
+    return 0
+  fi
+  for entry in "${(@k)HELD_WHOLE}"; do
+    [[ -e "${entry}" ]] || continue
+    print -r -- "${GATE_INPUTS_STAMP}"$'\t'"${HELD_WHOLE[${entry}]}"$'\t'"${entry}"
+  done > "${tmp}"
+  if ! mv -f "${tmp}" "${file}"; then
+    rm -f "${tmp}"
+    log_warn "Could not write the list of transcripts held back whole; the next run scans them again"
+  fi
+  return 0
+}
+
+# What the narrow sync stages it scans and redacts whole, every half hour:
+# 24 live transcripts, 632 MiB, were more than its 30 minutes hold, so the
+# timer killed each run and started the next (2026-12-26). One such run takes
+# this much transcript over all kinds, and of each kind at least one: the
+# copies furthest behind first, by when a copy was placed or the gate last
+# refused the transcript (one never tried before any other). The rest wait
+# for the next run. A full backup takes everything.
+TX_ROUND_MIB="${FLAKELAB_STATE_TX_ROUND_MIB:-128}"
+[[ "${TX_ROUND_MIB}" == <1-> ]] || TX_ROUND_MIB=128
+TX_ROUND_TAKEN=0
+
 backup_transcripts() {
   TX_COPIED=()
   backup_transcript_copies
@@ -1253,7 +1370,7 @@ backup_transcripts() {
 }
 
 backup_transcript_copies() {
-  local -a srcs=() dsts=() found rels
+  local -a srcs=() dsts=() ids=() found rels
   local dst src_lines dst_lines
   local -i unchanged=0 i
   local phase_started
@@ -1271,8 +1388,24 @@ backup_transcript_copies() {
       TX_COPIED+=("${rels[i]}")
       continue
     fi
+    if held_whole_known "${found[i]}"; then
+      GATE_HELD_COUNT=$(( GATE_HELD_COUNT + REPLY ))
+      GATE_HELD_WHOLE=$(( GATE_HELD_WHOLE + 1 ))
+      if ${DRY_RUN}; then
+        log_dry "Secret gate: would hold back ${dst:t} whole — unchanged since the gate last refused it"
+      else
+        log_warn "Secret gate: ${dst:t} held back whole — unchanged since the gate last refused it, not scanned again"
+      fi
+      continue
+    fi
     srcs+=("${found[i]}")
     dsts+=("${dst}")
+    # What is staged, to tell a refusal of it from one of a file that grew since.
+    if ${TRANSCRIPT_LINES_STAT} && transcript_identity "${found[i]}"; then
+      ids+=("${REPLY}")
+    else
+      ids+=("")
+    fi
   done
   transcript_lines_save
   if (( ${#srcs} == 0 )); then
@@ -1280,6 +1413,45 @@ backup_transcript_copies() {
     return 0
   fi
   gate_guard || return 0
+
+  local -i left=0
+  if ${STATE_ONLY}; then
+    local -a keyed=() take_srcs=() take_dsts=() take_ids=()
+    local -i budget=$(( TX_ROUND_MIB * 1048576 )) size
+    local key behind
+    for (( i = 1; i <= ${#srcs}; i++ )); do
+      behind=0
+      if [[ -f "${dsts[i]}" ]] && ${TRANSCRIPT_LINES_STAT} && transcript_identity "${dsts[i]}"; then
+        behind="${${(s: :)REPLY}[2]}"
+      fi
+      # A refused transcript has no copy, or an old one: by its copy alone a
+      # live one would be first on every run and take the run from the others.
+      if held_whole_last "${srcs[i]}" && (( reply[2] > behind )); then
+        behind="${reply[2]}"
+      fi
+      keyed+=("${(l:12::0:)behind} ${(l:8::0:)i}")
+    done
+    for key in "${(@o)keyed}"; do
+      i=$(( 10#${key##* } ))
+      size=0
+      [[ -n "${ids[i]}" ]] && size="${ids[i]%% *}"
+      if (( left > 0 || ( ${#take_srcs} > 0 && TX_ROUND_TAKEN + size > budget ) )); then
+        left=$(( left + 1 ))
+        if held_whole_last "${srcs[i]}"; then
+          GATE_HELD_COUNT=$(( GATE_HELD_COUNT + reply[1] ))
+          GATE_HELD_WHOLE=$(( GATE_HELD_WHOLE + 1 ))
+        fi
+        continue
+      fi
+      TX_ROUND_TAKEN=$(( TX_ROUND_TAKEN + size ))
+      take_srcs+=("${srcs[i]}")
+      take_dsts+=("${dsts[i]}")
+      take_ids+=("${ids[i]}")
+    done
+    srcs=("${take_srcs[@]}")
+    dsts=("${take_dsts[@]}")
+    ids=("${take_ids[@]}")
+  fi
 
   local stage findings
   if ! stage="$(mktemp -d)" || ! findings="$(mktemp)"; then
@@ -1313,9 +1485,11 @@ backup_transcript_copies() {
     GATE_KEEP_MODELS=true
     GATE_KEEP_BETAS=true
   fi
+  local -i faults
   for (( i = 1; i <= ${#srcs}; i++ )); do
     # Named as its copy is: agy's transcripts share one file name.
     name="${dsts[i]:t}"
+    faults=$(( FAILURES - GATE_VERDICT_FAILURES ))
     staged="${stage}/in/${i}/${name}"
     candidate="${stage}/out/${i}/${name}"
     if ! mkdir -p "${candidate:h}"; then
@@ -1324,6 +1498,7 @@ backup_transcript_copies() {
     fi
     # The held entry names the LIVE transcript: the staging tree is gone by the review.
     if gate_redact_transcript "${staged}" "${findings}" "${candidate}" "${held_file}" "" "${srcs[i]}" "${name}"; then
+      held_whole_set "${srcs[i]}"
       sync_transcript "${candidate}" "${dsts[i]}"
       { ${DRY_RUN} || [[ -f "${dsts[i]}" ]] } && TX_COPIED+=("${dsts[i]#${TX_STATE}/}")
       if (( GATE_REDACT_HELD > 0 )); then
@@ -1345,6 +1520,11 @@ backup_transcript_copies() {
       # a file held whole was counted as one for days, and the review found nothing.
       GATE_HELD_COUNT=$(( GATE_HELD_COUNT + GATE_REDACT_COUNTABLE ))
       GATE_HELD_WHOLE=$(( GATE_HELD_WHOLE + 1 ))
+      # A fault of the run (a work file, a tool that died) is no judgement of
+      # the copy: the next run tries the transcript again.
+      if [[ -n "${ids[i]}" ]] && (( FAILURES - GATE_VERDICT_FAILURES == faults )); then
+        held_whole_set "${srcs[i]}" "${ids[i]}" "${GATE_REDACT_COUNTABLE}"
+      fi
       if ${DRY_RUN}; then
         log_dry "Secret gate: would hold back ${name} whole — the redaction cannot be verified"
       else
@@ -1362,6 +1542,9 @@ backup_transcript_copies() {
     if phase_ended="$(date +%s)"; then
       log_info "Transcripts: ${#srcs} staged and scanned, ${unchanged} unchanged, $(( phase_ended - phase_started ))s"
     fi
+  fi
+  if (( left > 0 )); then
+    log_info "Transcripts: ${left} left for the next run (a narrow sync takes ${TX_ROUND_MIB} MiB a run, the copies furthest behind first)"
   fi
   return 0
 }

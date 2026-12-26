@@ -309,6 +309,7 @@ fixture() {
   ANSWERS=""
   NO_GITLEAKS=""
   GATE_CONFIG=""
+  TX_ROUND=""
   rm -rf "${BASE}/${name}"
   mkdir -p "${FIX_SHELL}" "${FIX_ROOT}/shared/shell" "${FIX_HOME}"
 }
@@ -370,7 +371,7 @@ run_backup() {
     FAKE_GITLEAKS_RULE="${FAKE_RULE}" FAKE_GITLEAKS_STRAY="${FAKE_STRAY}" \
     FAKE_GITLEAKS_MANGLE="${MANGLE}" FAKE_AWK_MODE="${FAKE_AWK}" FAKE_SHA_FAIL="${SHA_FAIL}" \
     FLAKELAB_STATE_GATE_CONFIG="${GATE_CONFIG}" \
-    FLAKELAB_GATE_ANSWERS="${ANSWERS}" \
+    FLAKELAB_GATE_ANSWERS="${ANSWERS}" FLAKELAB_STATE_TX_ROUND_MIB="${TX_ROUND}" \
     WSL_DISTRO_NAME="${RUN_WSL_NAME}" FLAKELAB_INSTANCE="${RUN_INSTANCE}" \
     FLAKELAB_BOX_NAME="${RUN_BOX_NAME}" XDG_STATE_HOME="${RUN_STATE_HOME}" \
     "${BACKUP}" "$@" < /dev/null 2>&1)"
@@ -2159,6 +2160,120 @@ absent   "the transcript stays on this box"       "${SLUG_STATE}/abc.jsonl"
 contains "and the closing line counts the file"   "${OUT}" "1 transcript(s) held back whole"
 contains "with its review hint"                   "${OUT}" "1 secret record(s) held back from the state root; review with"
 
+# The refusal stands while the file, the rulings and the gate do: the next run
+# holds the transcript without staging and scanning it again (one of 95 MiB
+# took 12 minutes of every run), and counts it as before. A file that grew, a
+# ruling, or a day gone by has it scanned again.
+print -r -- "a transcript held whole is scanned again only when it, a ruling or a day changes that"
+HELD_LIST="${FIX_HOME}/.local/state/flakelab/state-sync/held-whole"
+is_file  "the refusal is remembered"              "${HELD_LIST}"
+run_backup --force
+check    "the next run exits clean"               "${RC}" "0"
+contains "it holds the file without a scan"       "${OUT}" "abc.jsonl held back whole — unchanged since the gate last refused it, not scanned again"
+excludes "nothing was staged"                     "${OUT}" "staged and scanned"
+absent   "the transcript stays on this box"       "${SLUG_STATE}/abc.jsonl"
+contains "the closing line still counts the file" "${OUT}" "1 transcript(s) held back whole"
+contains "and its record to review"               "${OUT}" "1 secret record(s) held back from the state root; review with"
+
+print -r -- '{"type":"user","text":"three"}' >> "${SLUG_HOME}/abc.jsonl"
+run_backup --force
+contains "a transcript that grew is scanned again" "${OUT}" "1 staged and scanned"
+run_backup --force
+excludes "and then held without a scan again"     "${OUT}" "staged and scanned"
+
+mkdir -p "${FIX_DECISIONS:h}"
+print -r -- '{"fingerprint":"another-rule:00","decision":"keep","epoch":1,"host":"elsewhere"}' >> "${FIX_DECISIONS}"
+run_backup --force
+contains "a ruling has it scanned again"          "${OUT}" "1 staged and scanned"
+run_backup --force
+excludes "and then held without a scan again"     "${OUT}" "staged and scanned"
+
+awk -F'\t' -v OFS='\t' '{ $4 = 1; print }' "${HELD_LIST}" > "${HELD_LIST}.old" && mv "${HELD_LIST}.old" "${HELD_LIST}"
+run_backup --force
+contains "after a day it is scanned again"        "${OUT}" "1 staged and scanned"
+
+# What the half-hourly sync stages it scans and redacts whole, so one run takes
+# a bounded amount: the copies furthest behind first, the rest on later runs.
+print -r -- "a narrow sync takes a bounded amount of transcript a run, the copies furthest behind first"
+transcript_fixture tx-round
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+for n in a b c; do
+  print -r -- "{\"type\":\"user\",\"uuid\":\"${n}1\",\"text\":\"${(l:700000::x:):-}\"}" > "${SLUG_HOME}/${n}.jsonl"
+done
+TX_ROUND=1
+run_backup --state-only --force
+check    "the run exits clean"                    "${RC}" "0"
+is_file  "the first transcript is synced"         "${SLUG_STATE}/a.jsonl"
+absent   "the second waits"                       "${SLUG_STATE}/b.jsonl"
+absent   "and the third"                          "${SLUG_STATE}/c.jsonl"
+contains "the run says how many wait"             "${OUT}" "Transcripts: 2 left for the next run"
+run_backup --state-only --force
+is_file  "the next run takes the second"          "${SLUG_STATE}/b.jsonl"
+absent   "the third still waits"                  "${SLUG_STATE}/c.jsonl"
+contains "and says so"                            "${OUT}" "Transcripts: 1 left for the next run"
+run_backup --state-only --force
+is_file  "the run after takes the third"          "${SLUG_STATE}/c.jsonl"
+excludes "and nothing waits"                      "${OUT}" "left for the next run"
+
+for n in a b c; do
+  print -r -- "{\"type\":\"user\",\"uuid\":\"${n}2\",\"text\":\"more\"}" >> "${SLUG_HOME}/${n}.jsonl"
+done
+touch -d '2022-01-01' "${SLUG_STATE}/a.jsonl"
+touch -d '2021-01-01' "${SLUG_STATE}/b.jsonl"
+touch -d '2020-01-01' "${SLUG_STATE}/c.jsonl"
+run_backup --state-only --force
+check    "the copy furthest behind is taken first" "$(wc -l < "${SLUG_STATE}/c.jsonl")" "2"
+check    "the others wait as they are"            "$(wc -l < "${SLUG_STATE}/a.jsonl") $(wc -l < "${SLUG_STATE}/b.jsonl")" "1 1"
+
+print -r -- "{\"type\":\"user\",\"uuid\":\"a3\",\"text\":\"more\"}" >> "${SLUG_HOME}/a.jsonl"
+run_backup --force
+check    "a full backup takes them all"           "$(wc -l < "${SLUG_STATE}/a.jsonl") $(wc -l < "${SLUG_STATE}/b.jsonl")" "3 2"
+excludes "and leaves nothing for a next run"      "${OUT}" "left for the next run"
+TX_ROUND=""
+
+# A refused transcript has no copy: ordered by its copy alone, a live one was
+# first on every bounded run and took the run from every other transcript.
+print -r -- "a refused transcript that keeps growing does not take every bounded run"
+transcript_fixture tx-round-refused
+FAKE_SPAN='one"} {"type":"user","text":"two'
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+{
+  print -r -- '{"type":"user","text":"one"}'
+  print -r -- '{"type":"user","text":"two"}'
+  print -r -- "{\"type\":\"user\",\"uuid\":\"a3\",\"text\":\"${(l:700000::x:):-}\"}"
+} > "${SLUG_HOME}/a.jsonl"
+for n in b c; do
+  print -r -- "{\"type\":\"user\",\"uuid\":\"${n}1\",\"text\":\"${(l:700000::x:):-}\"}" > "${SLUG_HOME}/${n}.jsonl"
+done
+TX_ROUND=1
+run_backup --state-only --force
+absent   "the refused one is not synced"          "${SLUG_STATE}/a.jsonl"
+contains "two wait behind it"                     "${OUT}" "Transcripts: 2 left for the next run"
+print -r -- '{"type":"user","text":"more"}' >> "${SLUG_HOME}/a.jsonl"
+run_backup --state-only --force
+is_file  "the next run takes another transcript first" "${SLUG_STATE}/b.jsonl"
+contains "and still counts the refused one it left" "${OUT}" "1 transcript(s) held back whole"
+print -r -- '{"type":"user","text":"more"}' >> "${SLUG_HOME}/a.jsonl"
+run_backup --state-only --force
+is_file  "and the run after that the third"       "${SLUG_STATE}/c.jsonl"
+TX_ROUND=""
+
+# A tool that died is a fault of that run, not the gate's judgement of the
+# transcript: remembered as a refusal it would keep the transcript out for a day.
+print -r -- "a fault of one run is not remembered as a refusal"
+transcript_fixture gate-fault-not-remembered
+FAKE_SECRET='hunter2-secret-value'
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+print -r -- '{"type":"user","uuid":"u1","text":"token=hunter2-secret-value"}' > "${SLUG_HOME}/abc.jsonl"
+FAKE_AWK=empty
+run_backup --force
+check    "the faulty run reports failure"         "${RC}" "1"
+absent   "and syncs nothing"                      "${SLUG_STATE}/abc.jsonl"
+FAKE_AWK=""
+run_backup --force
+is_file  "the next run syncs the transcript"      "${SLUG_STATE}/abc.jsonl"
+excludes "without calling it refused"             "${OUT}" "not scanned again"
+
 print -r -- "a delete ruling scrubs a variant-overlapped transcript"
 transcript_fixture gate-variant-scrub
 FAKE_SECRET="jwtvariantbasebasebase"
@@ -2175,6 +2290,41 @@ excludes "the live transcript lost both variants" "$(< "${LIVE}")" "jwtvariantba
 contains "and carries the placeholder"            "$(< "${LIVE}")" "[REDACTED:fake-rule]"
 check    "the scrubbed line is still valid JSON"  "$(jq -r '.type' "${LIVE}")" "user"
 check    "nothing stays held"                     "$(grep_c_held)" "0"
+
+# The scanner reports an API message id as a secret when a tool output assigns
+# it; the literal pass clears it in the record's own message.id too, and the
+# records check then took that record for another one: the whole transcript
+# was held, for good (2026-12-26: two records of 41,039).
+print -r -- "a record whose own message id was redacted is still that record"
+transcript_fixture gate-own-message-id
+FAKE_SECRET='msg_01FAKEFAKEFAKEFAKEFAKE'
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+{
+  print -r -- '{"type":"assistant","uuid":"u1","requestId":"req_1","message":{"id":"msg_01FAKEFAKEFAKEFAKEFAKE","role":"assistant","content":"hello"}}'
+  print -r -- '{"type":"user","uuid":"u2","message":{"role":"user","content":"token=msg_01FAKEFAKEFAKEFAKEFAKE"}}'
+} > "${SLUG_HOME}/abc.jsonl"
+
+run_backup --force
+synced="${SLUG_STATE}/abc.jsonl"
+check    "the run exits clean"                    "${RC}" "0"
+is_file  "the transcript is synced, not held whole" "${synced}"
+excludes "the id is gone from the copy"           "$(< "${synced}")" "msg_01FAKEFAKEFAKEFAKEFAKE"
+check    "the record keeps its place, type, uuid and request" \
+  "$(sed -n 1p "${synced}" | jq -r '[.type, .uuid, .requestId, .message.id] | join(" ")')" "assistant u1 req_1 [REDACTED:fake-rule]"
+excludes "nothing was held back whole"            "${OUT}" "held back whole"
+
+print -r -- "a record whose uuid was redacted is not: the transcript is held whole"
+transcript_fixture gate-own-uuid
+FAKE_SECRET='uuid-FAKEFAKEFAKEFAKEFAKE'
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+{
+  print -r -- '{"type":"assistant","uuid":"uuid-FAKEFAKEFAKEFAKEFAKE","message":{"id":"m1","role":"assistant","content":"hello"}}'
+  print -r -- '{"type":"user","uuid":"u2","message":{"role":"user","content":"token=uuid-FAKEFAKEFAKEFAKEFAKE"}}'
+} > "${SLUG_HOME}/abc.jsonl"
+
+run_backup --force
+absent   "the transcript stays on this box"       "${SLUG_STATE}/abc.jsonl"
+contains "and the run says it is held whole"      "${OUT}" "held back whole"
 
 print -r -- "a redaction that would break the JSON holds the whole file"
 transcript_fixture gate-transcript-invalid
