@@ -977,13 +977,23 @@ gate_keep_partial_tail() {
 # record: the scanner reports such an id as a secret when a tool output
 # assigns it (`token=<id>`), the literal pass clears it in the record's own
 # field too, and the transcript was then held whole for good (2026-12-26, two
-# records of 41,039). Its line, type, uuid and number of values must stand.
+# records of 41,039). Its line, type, uuid and number of values must stand,
+# and the id must have been one. As many records first: a copy that lost its
+# last ones is refused by that, not by what jq makes of half a pair. Returns
+# 1 when the records differ, whatever jq exits with on a line that no longer
+# parses, and 2 only when a file could not be read: a fault, not a judgement
+# of the copy.
 gate_same_records() {
   setopt local_options pipe_fail
   local a b
-  a="$(gate_record_ids "$1")" || return 1
-  b="$(gate_record_ids "$2")" || return 1
+  local -a ra rb
+  a="$(gate_record_ids "$1")" || return 2
+  b="$(gate_record_ids "$2")" || return 2
   [[ "${a}" == "${b}" ]] && return 0
+  # Through arrays: the length of a nested ${(f)...} of one line is its characters.
+  ra=(${(f)a})
+  rb=(${(f)b})
+  (( ${#ra} == ${#rb} )) || return 1
   paste -d $'\x02' <(print -r -- "${a}") <(print -r -- "${b}") \
     | LC_ALL=C awk -F'\002' '$1 != $2' \
     | jq -e -R -s '
@@ -994,8 +1004,9 @@ gate_same_records() {
           and ($s.v[0] | type) == "array" and ($o.v[0] | type) == "array"
           and $s.v[0][0] == $o.v[0][0] and $s.v[0][1] == $o.v[0][1]
           and all(2, 3; $s.v[0][.] == $o.v[0][.]
-            or (($o.v[0][.] | type) == "string" and ($o.v[0][.] | contains("[REDACTED:")))))' \
-      > /dev/null 2>&1
+            or (($s.v[0][.] | type) == "string" and ($o.v[0][.] | type) == "string"
+              and ($o.v[0][.] | contains("[REDACTED:")))))' \
+      > /dev/null 2>&1 || return 1
 }
 
 # Deterministic encodings of <secret> that the scanner may leave unreported
@@ -1575,10 +1586,12 @@ gate_redact_body() {
     src_at=()
   fi
   if (( ${#redo} )); then
-    for ln in "${(@k)redo}"; do
-      print -r -- "${ln}"$'\x01'"${redo[${ln}]}"
-    done > "${put}" || return 1
-    gate_put_lines "${out}" "${put}" || return 1
+    if ! { for ln in "${(@k)redo}"; do
+        print -r -- "${ln}"$'\x01'"${redo[${ln}]}"
+      done > "${put}" } || ! gate_put_lines "${out}" "${put}"; then
+      record_failure "Secret gate: could not rewrite the redacted copy of ${live_name}"
+      return 1
+    fi
   fi
 
   # The structured pass: every line of the result whose parsed strings or keys
@@ -1600,11 +1613,16 @@ gate_redact_body() {
         fixed="$(gate_struct_line "${out_at[${ln}]:-}" "${pairs}" "${kept}")" || return 1
         redo[${ln}]="${fixed}"
       done
-      for ln in "${(@k)redo}"; do
-        print -r -- "${ln}"$'\x01'"${redo[${ln}]}"
-      done > "${put}" || return 1
-      gate_put_lines "${out}" "${put}" || return 1
-      residue="$(gate_struct_residue "${out}" "${pairs}" "${kept}")" || return 1
+      if ! { for ln in "${(@k)redo}"; do
+          print -r -- "${ln}"$'\x01'"${redo[${ln}]}"
+        done > "${put}" } || ! gate_put_lines "${out}" "${put}"; then
+        record_failure "Secret gate: could not rewrite the redacted copy of ${live_name}"
+        return 1
+      fi
+      if ! residue="$(gate_struct_residue "${out}" "${pairs}" "${kept}")"; then
+        record_failure "Secret gate: could not read the redacted copy of ${live_name}"
+        return 1
+      fi
       [[ -z "${residue}" ]] || return 1
     fi
   fi
@@ -1613,8 +1631,12 @@ gate_redact_body() {
     return 1
   fi
   # Every record of <src> is still there, line for line, under its own ids.
-  if ! gate_same_records "${src}" "${out}"; then
-    GATE_VERDICT_FAILURES=$(( GATE_VERDICT_FAILURES + 1 ))
+  local -i same=0
+  gate_same_records "${src}" "${out}" || same=$?
+  if (( same )); then
+    if (( same == 1 )); then
+      GATE_VERDICT_FAILURES=$(( GATE_VERDICT_FAILURES + 1 ))
+    fi
     record_failure "Secret gate: the redacted copy of ${live_name} does not hold the records of the original; it is held whole"
     return 1
   fi
@@ -1637,7 +1659,7 @@ gate_redact_body() {
 gate_verify_redacted() {
   local out="$1" name="$2" only_fp="${3:-}" known="${4:-}" src="${5:-}"
   local stage cfg="" spans rec start end rule desc match secret decoded fp sc ec k cls
-  local -i pass ln residue exempt ki
+  local -i pass ln residue exempt ki same
   local -a known_rules=() span_lines=() kept_ids=() kept_kinds=() kept_lines=() kept_recs=()
   local -A spare=()
   if ! stage="$(mktemp -d)"; then
@@ -1757,9 +1779,21 @@ gate_verify_redacted() {
     done
     if ! print -rl -- "${span_lines[@]}" > "${stage}/spans" \
       || ! gate_replace_spans "${out}" "${stage}/spans" \
-      || ! gate_keep_partial_tail "${src}" "${out}" || ! gate_same_records "${src}" "${out}"; then
+      || ! gate_keep_partial_tail "${src}" "${out}"; then
       rm -rf -- "${stage}"
       record_failure "Secret gate: could not replace the encoded copies the scanner found in ${name}; it is held whole"
+      return 1
+    fi
+    # The gate's judgement of the copy, like the one before the re-scan: a
+    # refusal to remember, not a fault of the run.
+    same=0
+    gate_same_records "${src}" "${out}" || same=$?
+    if (( same )); then
+      rm -rf -- "${stage}"
+      if (( same == 1 )); then
+        GATE_VERDICT_FAILURES=$(( GATE_VERDICT_FAILURES + 1 ))
+      fi
+      record_failure "Secret gate: the copy of ${name} does not hold the records of the original once the encoded copies the scanner found are replaced; it is held whole"
       return 1
     fi
   done
