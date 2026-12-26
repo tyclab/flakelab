@@ -34,9 +34,9 @@ flakelab sessions --open                # afterwards
 ## Reaching the box
 
 - VM: `flakelab.mosh.enable` adds a mosh server beside sshd (UDP 60000 to 61000).
-- WSL: `files/config/windows/enable-openssh-host.ps1` turns on OpenSSH Server on
-  the Windows host, port 22 from the WireGuard subnet only, keys only, with the
-  login landing in a Windows shell. Nothing is opened inside the distro.
+- WSL: `files/config/windows/enable-openssh-host.ps1 -WgSubnet <CIDR>` turns on
+  OpenSSH Server on the Windows host, port 22 from that WireGuard subnet only,
+  keys only, with the login landing in a Windows shell. Nothing is opened inside the distro.
   `flakelab doctor` and `flakelab update` report a host whose `sshd_config`
   still accepts passwords, with the command that runs the script again elevated.
 
@@ -129,7 +129,7 @@ form that starts a session as `flakelab sessions --start` does.
 ```nix
 flakelab.web = {
   enable = true;
-  bind   = "10.66.0.2";   # this box's WireGuard address
+  bind   = "192.0.2.2";   # this box's WireGuard address
   port   = 8321;
 };
 ```
