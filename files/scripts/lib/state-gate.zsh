@@ -32,6 +32,12 @@ GATE_HELD_WHOLE=0
 GATE_STATUS=""
 GATE_UNAVAILABLE_REPORTED=false
 GATE_DECISIONS_LOADED=false
+# A digest of the rulings files as gate_decisions_load read them; empty when it
+# could not be taken. GATE_INPUTS_STAMP: gate_inputs_stamp, once a caller took it.
+GATE_RULINGS_DIGEST=""
+GATE_INPUTS_STAMP=""
+# Failures that are the gate's judgement of a redacted copy, not a fault of the run.
+GATE_VERDICT_FAILURES=0
 typeset -gA GATE_DECISIONS=()
 # The winning decision's epoch, so a later ruling can be written to beat it
 # even when the other box's clock runs ahead.
@@ -72,29 +78,16 @@ gate_config() {
 
 # REPLY: a digest of everything but the transcript itself that decides what
 # the gate does with one: its rules, the scanner, these scripts, the policy
-# and every ruling (the shared file, its conflict copies, the local log).
+# and every ruling as this run read them (gate_decisions_load, called first).
 # Non-zero when a part cannot be read; the caller then remembers nothing.
 gate_inputs_stamp() {
-  local cfg ver shared f sum
-  local -a files=()
+  local cfg ver sum
+  [[ -n "${GATE_RULINGS_DIGEST}" ]] || return 1
   cfg="$(gate_config)" || return 1
   ver="$(gitleaks version 2> /dev/null)" || return 1
-  files=("${cfg}" "${GATE_SCRIPTS_DIR}/nix-backup" "${GATE_SCRIPTS_DIR}"/lib/*.zsh(N.))
-  if state_enabled; then
-    shared="$(gate_decisions_shared)"
-    sync_conflict_copies "${shared}"
-    for f in "${shared}" "${reply[@]}"; do
-      if [[ -f "${f}" ]]; then
-        files+=("${f}")
-      fi
-    done
-  fi
-  if [[ -f "${GATE_DECISIONS_LOCAL}" ]]; then
-    files+=("${GATE_DECISIONS_LOCAL}")
-  fi
   sum="$({
-    print -r -- "${ver}" "${TRANSCRIPT_SECRETS}" "${REVISIT_KEEPS}"
-    sha256sum -- "${files[@]}"
+    print -r -- "${ver}" "${TRANSCRIPT_SECRETS}" "${REVISIT_KEEPS}" "${GATE_RULINGS_DIGEST}"
+    sha256sum -- "${cfg}" "${GATE_SCRIPTS_DIR}/nix-backup" "${GATE_SCRIPTS_DIR}"/lib/*.zsh(N.)
   } 2> /dev/null | sha256sum)" || return 1
   REPLY="${sum%% *}"
   [[ -n "${REPLY}" ]]
@@ -361,7 +354,18 @@ gate_decisions_load() {
   fi
   files+=("${GATE_DECISIONS_LOCAL}")
 
+  # What the rulings were as this run read them, for gate_inputs_stamp: taken
+  # before they are read, so one that lands after is a change the next run sees.
+  local -a present=()
   local f fp dec ep host parsed
+  for f in "${files[@]}"; do
+    if [[ -f "${f}" ]]; then
+      present+=("${f}")
+    fi
+  done
+  if parsed="$({ print -r -- "${#present}"; (( ${#present} == 0 )) || sha256sum -- "${present[@]}" } 2> /dev/null | sha256sum)"; then
+    GATE_RULINGS_DIGEST="${parsed%% *}"
+  fi
   local unknown=false
   for f in "${files[@]}"; do
     [[ -f "${f}" ]] || continue
@@ -968,11 +972,30 @@ gate_keep_partial_tail() {
 
 # <out> holds the records of <src>, line for line: a redactor that failed or
 # was cut short leaves fewer or other ones and must never replace anything.
+#
+# A record whose requestId or message.id the redaction replaced is still that
+# record: the scanner reports such an id as a secret when a tool output
+# assigns it (`token=<id>`), the literal pass clears it in the record's own
+# field too, and the transcript was then held whole for good (2026-12-26, two
+# records of 41,039). Its line, type, uuid and number of values must stand.
 gate_same_records() {
+  setopt local_options pipe_fail
   local a b
   a="$(gate_record_ids "$1")" || return 1
   b="$(gate_record_ids "$2")" || return 1
-  [[ "${a}" == "${b}" ]]
+  [[ "${a}" == "${b}" ]] && return 0
+  paste -d $'\x02' <(print -r -- "${a}") <(print -r -- "${b}") \
+    | LC_ALL=C awk -F'\002' '$1 != $2' \
+    | jq -e -R -s '
+      def rec: split("\u0001") | {n: .[0], v: (.[1:] | join("\u0001") | fromjson)};
+      split("\n") | map(select(length > 0)) | length > 0 and all(.[];
+        split("\u0002") as $p | ($p[0] | rec) as $s | ($p[1] | rec) as $o
+        | $s.n == $o.n and $s.v[1] == $o.v[1]
+          and ($s.v[0] | type) == "array" and ($o.v[0] | type) == "array"
+          and $s.v[0][0] == $o.v[0][0] and $s.v[0][1] == $o.v[0][1]
+          and all(2, 3; $s.v[0][.] == $o.v[0][.]
+            or (($o.v[0][.] | type) == "string" and ($o.v[0][.] | contains("[REDACTED:")))))' \
+      > /dev/null 2>&1
 }
 
 # Deterministic encodings of <secret> that the scanner may leave unreported
@@ -1591,6 +1614,7 @@ gate_redact_body() {
   fi
   # Every record of <src> is still there, line for line, under its own ids.
   if ! gate_same_records "${src}" "${out}"; then
+    GATE_VERDICT_FAILURES=$(( GATE_VERDICT_FAILURES + 1 ))
     record_failure "Secret gate: the redacted copy of ${live_name} does not hold the records of the original; it is held whole"
     return 1
   fi

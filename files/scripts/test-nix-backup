@@ -2231,6 +2231,49 @@ check    "a full backup takes them all"           "$(wc -l < "${SLUG_STATE}/a.js
 excludes "and leaves nothing for a next run"      "${OUT}" "left for the next run"
 TX_ROUND=""
 
+# A refused transcript has no copy: ordered by its copy alone, a live one was
+# first on every bounded run and took the run from every other transcript.
+print -r -- "a refused transcript that keeps growing does not take every bounded run"
+transcript_fixture tx-round-refused
+FAKE_SPAN='one"} {"type":"user","text":"two'
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+{
+  print -r -- '{"type":"user","text":"one"}'
+  print -r -- '{"type":"user","text":"two"}'
+  print -r -- "{\"type\":\"user\",\"uuid\":\"a3\",\"text\":\"${(l:700000::x:):-}\"}"
+} > "${SLUG_HOME}/a.jsonl"
+for n in b c; do
+  print -r -- "{\"type\":\"user\",\"uuid\":\"${n}1\",\"text\":\"${(l:700000::x:):-}\"}" > "${SLUG_HOME}/${n}.jsonl"
+done
+TX_ROUND=1
+run_backup --state-only --force
+absent   "the refused one is not synced"          "${SLUG_STATE}/a.jsonl"
+contains "two wait behind it"                     "${OUT}" "Transcripts: 2 left for the next run"
+print -r -- '{"type":"user","text":"more"}' >> "${SLUG_HOME}/a.jsonl"
+run_backup --state-only --force
+is_file  "the next run takes another transcript first" "${SLUG_STATE}/b.jsonl"
+contains "and still counts the refused one it left" "${OUT}" "1 transcript(s) held back whole"
+print -r -- '{"type":"user","text":"more"}' >> "${SLUG_HOME}/a.jsonl"
+run_backup --state-only --force
+is_file  "and the run after that the third"       "${SLUG_STATE}/c.jsonl"
+TX_ROUND=""
+
+# A tool that died is a fault of that run, not the gate's judgement of the
+# transcript: remembered as a refusal it would keep the transcript out for a day.
+print -r -- "a fault of one run is not remembered as a refusal"
+transcript_fixture gate-fault-not-remembered
+FAKE_SECRET='hunter2-secret-value'
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+print -r -- '{"type":"user","uuid":"u1","text":"token=hunter2-secret-value"}' > "${SLUG_HOME}/abc.jsonl"
+FAKE_AWK=empty
+run_backup --force
+check    "the faulty run reports failure"         "${RC}" "1"
+absent   "and syncs nothing"                      "${SLUG_STATE}/abc.jsonl"
+FAKE_AWK=""
+run_backup --force
+is_file  "the next run syncs the transcript"      "${SLUG_STATE}/abc.jsonl"
+excludes "without calling it refused"             "${OUT}" "not scanned again"
+
 print -r -- "a delete ruling scrubs a variant-overlapped transcript"
 transcript_fixture gate-variant-scrub
 FAKE_SECRET="jwtvariantbasebasebase"
@@ -2247,6 +2290,41 @@ excludes "the live transcript lost both variants" "$(< "${LIVE}")" "jwtvariantba
 contains "and carries the placeholder"            "$(< "${LIVE}")" "[REDACTED:fake-rule]"
 check    "the scrubbed line is still valid JSON"  "$(jq -r '.type' "${LIVE}")" "user"
 check    "nothing stays held"                     "$(grep_c_held)" "0"
+
+# The scanner reports an API message id as a secret when a tool output assigns
+# it; the literal pass clears it in the record's own message.id too, and the
+# records check then took that record for another one: the whole transcript
+# was held, for good (2026-12-26: two records of 41,039).
+print -r -- "a record whose own message id was redacted is still that record"
+transcript_fixture gate-own-message-id
+FAKE_SECRET='msg_01FAKEFAKEFAKEFAKEFAKE'
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+{
+  print -r -- '{"type":"assistant","uuid":"u1","requestId":"req_1","message":{"id":"msg_01FAKEFAKEFAKEFAKEFAKE","role":"assistant","content":"hello"}}'
+  print -r -- '{"type":"user","uuid":"u2","message":{"role":"user","content":"token=msg_01FAKEFAKEFAKEFAKEFAKE"}}'
+} > "${SLUG_HOME}/abc.jsonl"
+
+run_backup --force
+synced="${SLUG_STATE}/abc.jsonl"
+check    "the run exits clean"                    "${RC}" "0"
+is_file  "the transcript is synced, not held whole" "${synced}"
+excludes "the id is gone from the copy"           "$(< "${synced}")" "msg_01FAKEFAKEFAKEFAKEFAKE"
+check    "the record keeps its place, type, uuid and request" \
+  "$(sed -n 1p "${synced}" | jq -r '[.type, .uuid, .requestId, .message.id] | join(" ")')" "assistant u1 req_1 [REDACTED:fake-rule]"
+excludes "nothing was held back whole"            "${OUT}" "held back whole"
+
+print -r -- "a record whose uuid was redacted is not: the transcript is held whole"
+transcript_fixture gate-own-uuid
+FAKE_SECRET='uuid-FAKEFAKEFAKEFAKEFAKE'
+rec 1000 0 "ls" > "${FIX_HOME}/.zsh_history"
+{
+  print -r -- '{"type":"assistant","uuid":"uuid-FAKEFAKEFAKEFAKEFAKE","message":{"id":"m1","role":"assistant","content":"hello"}}'
+  print -r -- '{"type":"user","uuid":"u2","message":{"role":"user","content":"token=uuid-FAKEFAKEFAKEFAKEFAKE"}}'
+} > "${SLUG_HOME}/abc.jsonl"
+
+run_backup --force
+absent   "the transcript stays on this box"       "${SLUG_STATE}/abc.jsonl"
+contains "and the run says it is held whole"      "${OUT}" "held back whole"
 
 print -r -- "a redaction that would break the JSON holds the whole file"
 transcript_fixture gate-transcript-invalid
