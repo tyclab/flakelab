@@ -89,6 +89,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Changed
 
+- Pin tycswap and its Windows tray to v0.42.4. **Fixed:** a Claude Code session record written in another PID namespace or on another machine no longer counts as a running session. Its PID is counted there; here the same number names an unrelated process or thread. After a restart of the box, an account could therefore show "held by another profile" and "no credentials" and drop out of auto-switch for as long as some process or thread happened to carry a number from an old record of its former profile. Until now such a record was judged by the PID alone. Where tycswap cannot read its own machine id or PID namespace, the PID still decides. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.42.4))
 - Pin tycswap and its Windows tray to v0.42.3. **Fixed:** Claude Code's subcommands that open no session act on the login the caller is on when they run through `tycswap start`. Until now they were placed as starts and acted on a start account's own login. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.42.3))
 - Pin tycswap and its Windows tray to v0.42.2. **Fixed:** a switch no longer takes a plugin's secret away. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.42.2))
 - Pin tycswap and its Windows tray to v0.42.1. **Fixed:** `claude --version` and `claude --help` through `tycswap start` are no longer treated as a session start. ([release notes](https://github.com/tyclab/tycswap/releases/tag/v0.42.1))
