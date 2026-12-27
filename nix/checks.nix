@@ -3785,9 +3785,11 @@ in
       expect "$(ls "$p/c/releases")" "1" "a dangling current link"
       expect "$(ls "$p/d/releases" | tr '\n' ' ')" "1 3 " "a release a process still runs"
 
-      # The uv cache the script finds through `uv cache dir`, as on a box.
+      # The uv cache the script finds through `uv cache dir`, with the tag uv writes
+      # into every cache it opens: since 0.14.0 it prunes no filled folder without one.
       cache="$HOME/.cache/uv"
       mkdir -p "$cache"
+      printf 'Signature: 8a477f597d28d172789f06886806bc55' > "$cache/CACHEDIR.TAG"
       export UV_LOCK_TIMEOUT=1
       echo "a held uv cache fails the run and names its holder"
       # -o: only flock holds the lock, so killing it frees the cache.
