@@ -1400,6 +1400,16 @@ check "local compact output without its command cannot claim completion" "$(csta
 print -r -- "$compact_command" | jq -c '.message.content |= sub("/compact";"/other")' >> "$clog"
 print -r -- "$compact_output" >> "$clog"
 check "another local command cannot claim compaction completion" "$(cstate)" timeout
+# Claude compacts an idle session by itself: a boundary, the summary as a user record, a note.
+idle_compaction=(
+  '{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","isMeta":false,"compactMetadata":{"trigger":"auto"}}'
+  '{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."}}'
+  '{"type":"system","subtype":"informational","content":"Compacted while idle, before the prompt cache expired","isMeta":false}'
+)
+print -rl -- '{"type":"assistant","message":{"stop_reason":"end_turn"}}' "${idle_compaction[@]}" >> "$clog"
+check "a compaction of an idle session leaves the finished turn idle" "$(cstate)" idle
+print -rl -- '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"fixture"}]}}' "${(@)idle_compaction[1,2]}" >> "$clog"
+check "a compaction in the middle of a turn is still a pending turn" "$(cstate)" timeout
 print -r -- '{"type":"assistant","message":{"stop_reason":"end_turn"}}' >> "$clog"
 printf 'fixture reply\n────\n❯ unsent words\n────\n' > "$CLAUDE_CAPTURE"
 check "unsent terminal input blocks closing an otherwise idle turn" "$(cstate)" blocked
