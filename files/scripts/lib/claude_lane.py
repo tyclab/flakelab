@@ -59,6 +59,10 @@ def last_turn(path):
                         return "idle"
                     return "working"
                 if event.get("type") == "user" and not event.get("isMeta"):
+                    # Claude compacts an idle session by itself. The summary it writes is
+                    # no turn: the record before it still says whether work has ended.
+                    if event.get("isCompactSummary"):
+                        continue
                     if (event.get("rowSource") == "harness" and event.get("interruptedMessageId")
                             and isinstance(message, dict) and message.get("content") == [
                                 {"type": "text", "text": "[Request interrupted by user]"},
