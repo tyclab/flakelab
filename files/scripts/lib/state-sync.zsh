@@ -1413,8 +1413,7 @@ held_whole_write() {
   return 0
 }
 
-# What the narrow sync stages it scans and redacts whole, every half hour:
-# 24 live transcripts, 632 MiB, were more than its 30 minutes hold, so the
+# 24 live transcripts, 632 MiB, were more than the narrow sync's 30 minutes hold, so the
 # timer killed each run and started the next (2026-12-26). One such run takes
 # this much transcript over all kinds, and of each kind at least one: the
 # copies furthest behind first, by when a copy was placed or a run last tried
@@ -1429,6 +1428,49 @@ backup_transcripts() {
   backup_transcript_copies
   [[ "${TX_KIND}" == agy ]] && write_agy_meta
   return 0
+}
+
+# The state root already holds this prefix. Compare it with the private snapshot
+# before reusing it. Start on a record boundary with at least 256 KiB of overlap
+# (gitleaks reads 100 kB plus 25 kB of lookahead). A partial last line, a fork
+# or a previously redacted prefix takes the whole-file path.
+stage_transcript_append() {
+  local snapshot="$1" dst="$2" input="$3" bytes lines rule_file
+  [[ -f "${dst}" && ! -L "${dst}" && -n "${GATE_RULINGS_DIGEST}" ]] || return 1
+  bytes="$(wc -c < "${dst}")" || return 1
+  (( bytes > 1048576 )) || return 1
+  for rule_file in "${GATE_RULING_FILES[@]}" "$(gate_config_path)"; do
+    [[ "${dst}" -nt "${rule_file}" ]] || return 1
+  done
+  [[ "$(tail -c 1 "${dst}" | wc -l)" == 1 ]] || return 1
+  cmp -s -n "${bytes}" "${snapshot}" "${dst}" || return 1
+  lines="$(head -c "$(( bytes - 262144 ))" "${snapshot}" | wc -l)" || return 1
+  (( lines > 0 )) || return 1
+  tail -n "+$(( lines + 1 ))" "${snapshot}" > "${input}"
+}
+
+# A newly detected secret may occur anywhere in the old records too. Only
+# reuse a prefix when the gate leaves the entire overlapping tail unchanged.
+gate_transcript_copy() {
+  local input="$1" report="$2" candidate="$3" snapshot="$4" live="$5" held="$6"
+  if [[ -n "${snapshot}" ]]; then
+    if (gate_redact_transcript "${input}" "${report}" "${candidate}" "" "" "${live}" "${input:t}" \
+      && (( GATE_REDACT_HELD == 0 )) && cmp -s "${input}" "${candidate}"); then
+      GATE_REDACT_HELD=0
+      GATE_REDACT_COUNTABLE=0
+      log_info "Transcript ${input:t}: verified shared prefix, scanned append with overlap"
+      mv -f "${snapshot}" "${candidate}" && return 0
+      record_failure "Could not stage verified transcript ${input:t}"
+      return 1
+    fi
+    input="${snapshot}"
+    report="${snapshot:h}.json"
+    if ! gate_scan "${snapshot:h}" "${report}"; then
+      record_failure "Secret gate scan failed for full transcript ${input:t}"
+      return 1
+    fi
+  fi
+  gate_redact_transcript "${input}" "${report}" "${candidate}" "${held}" "" "${live}" "${input:t}"
 }
 
 backup_transcript_copies() {
@@ -1524,10 +1566,19 @@ backup_transcript_copies() {
     return 0
   fi
 
-  local staged name
+  local staged name snapshot
+  local -A appends=()
   for (( i = 1; i <= ${#srcs}; i++ )); do
-    staged="${stage}/in/${i}"
-    if ! mkdir -p "${staged}" || ! cp "${srcs[i]}" "${staged}/${dsts[i]:t}"; then
+    staged="${stage}/in/${i}/${dsts[i]:t}"
+    snapshot="${stage}/full/${i}/${dsts[i]:t}"
+    if ! mkdir -p "${staged:h}" "${snapshot:h}" || ! cp "${srcs[i]}" "${snapshot}"; then
+      rm -rf "${stage}" "${findings}" || true
+      record_failure "Secret gate: could not snapshot transcript ${dsts[i]:t}"
+      return 0
+    fi
+    if stage_transcript_append "${snapshot}" "${dsts[i]}" "${staged}"; then
+      appends[${i}]="${snapshot}"
+    elif ! mv -f "${snapshot}" "${staged}"; then
       rm -rf "${stage}" "${findings}" || true
       record_failure "Secret gate: could not stage transcript ${dsts[i]:t} for scanning"
       return 0
@@ -1561,7 +1612,7 @@ backup_transcript_copies() {
       continue
     fi
     # The held entry names the LIVE transcript: the staging tree is gone by the review.
-    if gate_redact_transcript "${staged}" "${findings}" "${candidate}" "${held_file}" "" "${srcs[i]}" "${name}"; then
+    if gate_transcript_copy "${staged}" "${findings}" "${candidate}" "${appends[${i}]:-}" "${srcs[i]}" "${held_file}"; then
       sync_transcript "${candidate}" "${dsts[i]}"
       held_whole_passed "${srcs[i]}" "${SYNC_TRANSCRIPT_WROTE}"
       { ${DRY_RUN} || [[ -f "${dsts[i]}" ]] } && TX_COPIED+=("${dsts[i]#${TX_STATE}/}")

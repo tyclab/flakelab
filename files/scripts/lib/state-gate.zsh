@@ -35,6 +35,7 @@ GATE_DECISIONS_LOADED=false
 # A digest of the rulings files as gate_decisions_load read them; empty when it
 # could not be taken. GATE_INPUTS_STAMP: gate_inputs_stamp, once a caller took it.
 GATE_RULINGS_DIGEST=""
+typeset -ga GATE_RULING_FILES=()
 GATE_INPUTS_STAMP=""
 # Failures that are the gate's judgement of a redacted copy, not a fault of the run.
 GATE_VERDICT_FAILURES=0
@@ -395,6 +396,9 @@ gate_decisions_load() {
     GATE_DECISIONS=()
     GATE_DECISION_EPOCH=()
     GATE_HOST_DECIDED=()
+    GATE_RULINGS_DIGEST=""
+  else
+    GATE_RULING_FILES=("${present[@]}")
   fi
   return 0
 }
@@ -868,11 +872,15 @@ gate_struct_line() {
 # read.
 gate_struct_residue() {
   local file="$1" pairs="$2" kept="$3"
+  # A plain identifier can only be hidden by a Unicode escape in JSON. Skip
+  # expensive string tokenization on large tool results containing neither.
   jq -n -R -r --rawfile pairs "${pairs}" --rawfile keptraw "${kept}" \
     "${GATE_MODEL_JQ}${GATE_STRUCT_JQ}"'
     pairs as $p
+    | all($p[]; .s | test("^[A-Za-z0-9._-]+$")) as $plain
     | foreach inputs as $l (0; . + 1;
         . as $n
+        | select(($plain | not) or ($l | contains("\\u")) or any($p[]; .s as $s | $l | contains($s)))
         | ($l | try fromjson catch null) as $o
         | select($o != null)
         | ($o | keeps($p)) as $ks
