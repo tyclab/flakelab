@@ -1186,6 +1186,31 @@ check    "the sync exits clean"                    "${RC}" "0"
 same     "the pushed copy is byte for byte the original" "${LIVE}" "${PUSHED}"
 check    "nothing is held"                         "$(held_count)" "0"
 
+print -r -- "a large shared prefix is reusable only for an unchanged, verified append"
+fixture append
+mkdir -p "${SLUG_STATE}"
+{
+  jq -cn --arg id "${OTHER}" '{type:"user",uuid:"a",text:$id}'
+  awk 'BEGIN { for (i=0;i<1200;i++) printf "{\"type\":\"user\",\"text\":\"%01000d\"}\n", i }'
+} > "${LIVE}"
+cp "${LIVE}" "${PUSHED}"
+req q1 "$(jq -cn --arg b "${B}" '{betas:["oauth-2025-04-20",$b]}')" >> "${LIVE}"
+run_backup --state-only --force
+check    "the incremental sync exits clean"       "${RC}" "0"
+contains "the gate reused the shared records"     "${OUT}" "verified shared prefix"
+same     "the complete transcript was published" "${LIVE}" "${PUSHED}"
+
+jq -cn --arg s "${OTHER}" '{type:"user",uuid:"b",text:("api_key="+$s)}' >> "${LIVE}"
+run_backup --force
+check    "the daily backup exits clean"           "${RC}" "0"
+check    "the old occurrence is also redacted"    "$(field a .text "${PUSHED}")" "${PH}"
+check    "the assignment is redacted"             "$(field b .text "${PUSHED}")" "api_key=${PH}"
+print -r -- '{"type":"user","uuid":"c","text":"more"}' >> "${LIVE}"
+run_backup --state-only --force
+excludes "a redacted prefix forces a full scan"   "${OUT}" "verified shared prefix"
+check    "the local original stays private"       "$(field a .text "${PUSHED}")" "${PH}"
+check    "the new record is synced"               "$(field c .text "${PUSHED}")" "more"
+
 print -r -- "a beta name is redacted everywhere but an api-request record's .params.betas"
 fixture betas-mixed
 {
