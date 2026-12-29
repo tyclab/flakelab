@@ -78,8 +78,9 @@ fi
 # --resume lines are one per terminal. A directory this box lacks gets no `cd`:
 # `claude --resume <id>` works from anywhere, and a failing `cd` would stop the line.
 #
-# --autosave keeps ONE <box>-autosave-<boot>.txt per boot, never rewritten empty (the first ticks after a crash
-# see nothing open). --resume/--open default to this box's newest save that is not this boot's autosave.
+# --autosave keeps ONE <box>-autosave-<boot>[-<init start>].txt per start of this system, never rewritten empty
+# (the first ticks after a crash see nothing open). --resume/--open default to this box's newest save that is not
+# this start's autosave.
 #
 # <box> is <hostname>-<12 hex of machine-id>: two boxes share hostname and save dir, and by host alone a reboot
 # here brought the other box's sessions back (2026-10-04). Another box's file still resumes when named.
@@ -124,9 +125,12 @@ SCRIPT_DIR="${0:A:h}"
 source "${SCRIPT_DIR}/lib/prompt.zsh" || exit 1
 
 PROC_ROOT="${FLAKELAB_PROC_ROOT:-/proc}"
-# The kernel's id for this boot: a crash, a reboot or a `wsl --shutdown` starts
-# a new one. FLAKELAB_BOOT_ID_FILE is a test seam.
+# One start of this system is the kernel's boot id and when PID 1 started. A
+# reboot or a `wsl --shutdown` starts a new boot id; a distro that crashed or
+# was terminated while WSL's VM stayed up comes back under the same one, with
+# a new PID 1. FLAKELAB_BOOT_ID_FILE and FLAKELAB_INIT_STAT are test seams.
 BOOT_ID_FILE="${FLAKELAB_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+INIT_STAT="${FLAKELAB_INIT_STAT:-${PROC_ROOT}/1/stat}"
 # What tells this box from one with the same hostname; FLAKELAB_MACHINE_ID_FILE
 # is a test seam. Unreadable, the box is the host alone.
 MACHINE_ID_FILE="${FLAKELAB_MACHINE_ID_FILE:-/etc/machine-id}"
@@ -260,7 +264,8 @@ Usage: flakelab sessions [--start <tool> [dir] [--detach] [-- args...]]
                     that outlives the tab. A session still running is not
                     resumed again: its window gets a tab unless one shows it
   --autosave        snapshot the running sessions for crash recovery: one
-                    file per boot, only when the set changed, never empty
+                    file per start of this system, only when the set
+                    changed, never empty
   --recent [hours]  sessions not running whose transcript changed in the
                     last <hours> (default 24), with the command to resume each
   --json            the live sessions as a JSON array; a window --start made
@@ -364,15 +369,23 @@ save_dir() {
   fi
 }
 
-# The first twelve hex digits of the boot id: unique enough per host, short
-# enough for a file name.
+# The first twelve hex digits of the boot id, then PID 1's start time: unique
+# per start of this system, short enough for a file name. Where the start time
+# cannot be read it is the boot id alone.
 boot_id() {
-  local b
+  local b s=""
+  local -a stat=()
   [[ -r "${BOOT_ID_FILE}" ]] || return 1
   b="$(<"${BOOT_ID_FILE}")"
   b="${b//-/}"
   [[ -n "$b" ]] || return 1
-  print -r -- "${b[1,12]}"
+  if [[ -r "${INIT_STAT}" ]]; then
+    s="$(<"${INIT_STAT}")"
+    stat=(${(s: :)${s##*) }})
+    s=""
+    (( ${#stat} >= 20 )) && [[ "${stat[20]}" == <-> ]] && s="${stat[20]}"
+  fi
+  print -r -- "${b[1,12]}${s:+-${s}}"
 }
 
 # <hostname>-<machine>: the prefix of every file this box writes, and the only
@@ -1020,7 +1033,7 @@ collect_pairs() {
   if [[ -z "$src" ]]; then
     # This box's newest save; (N) keeps an empty directory from being a glob
     # error. Another box's files, even from the same hostname, name that box's
-    # sessions, and this boot's own autosave is the live set: neither is what
+    # sessions, and this start's own autosave is the live set: neither is what
     # a restart here left behind.
     cur="$(boot_id)" || cur=""
     for f in "$(save_dir)"/${BOX}-*.txt(Nom); do
