@@ -736,6 +736,29 @@ check "--autosave keeps this box's five newest" "$(print -l "${SAVES}/${BOX}"-au
 [[ -f "${SAVES}/${BOX}-autosave-cccccccc1111.txt" ]] && ok "the pruning keeps the file it just wrote" || bad "the pruning removed the new autosave"
 [[ -f "${SAVES}/otherhost-autosave-cccccccc1111.txt" ]] && ok "the pruning never touches another host's files" || bad "another host's autosave was pruned"
 [[ -f "${SAVES}/${HOST}-autosave-dddddddd1111.txt" ]] && ok "nor a same-named box's host-only autosave" || bad "a same-named box's autosave was pruned"
+
+# A distro that crashed or was terminated while WSL's VM stayed up comes back
+# under the same boot id with a new PID 1. Its first autosave must not replace
+# what the crash left: the name carries PID 1's start time as well.
+export FLAKELAB_INIT_STAT="${BASE}/init_stat"
+init_stat() { print -r -- "1 (sd) init) S 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 $1 0" > "${FLAKELAB_INIT_STAT}" }
+init_stat 4711
+AUTO_S1="${SAVES}/${BOX}-autosave-cccccccc1111-4711.txt"
+touch -d '5 minutes ago' "${AUTO_A}" "${AUTO_B}" "${SAVES}/${BOX}-autosave-cccccccc1111.txt"
+run --autosave
+[[ -f "${AUTO_S1}" ]] && ok "the autosave is named after the boot and PID 1's start" || bad "--autosave wrote no ${AUTO_S1:t}"
+contains "the header names both" "$(head -1 "${AUTO_S1}")" " boot=cccccccc1111-4711 "
+touch -d '1 minute ago' "${AUTO_S1}"
+init_stat 9001
+run --autosave
+[[ -f "${SAVES}/${BOX}-autosave-cccccccc1111-9001.txt" ]] && ok "a restart under the same boot id gets a file of its own" || bad "no autosave for the restarted system"
+check "what the crash left is not rewritten" "$(grep -vc '^#' "${AUTO_S1}")" "3"
+run --resume
+contains "--resume takes what the crash left, not the restarted system's snapshot" "${OUT}" "# from ${AUTO_S1}"
+print -r -- "1 (init) S 0 1" > "${FLAKELAB_INIT_STAT}"
+run --autosave
+check "a start time that cannot be read leaves the boot id alone" "${ERR}" ""
+unset FLAKELAB_INIT_STAT
 unset FLAKELAB_BOOT_ID_FILE
 
 # No machine id to read: the box is the host alone, as before.
