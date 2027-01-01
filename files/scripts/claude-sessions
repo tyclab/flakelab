@@ -80,7 +80,8 @@ fi
 #
 # --autosave keeps ONE <box>-autosave-<boot>[-<init start>].txt per start of this system, never rewritten empty
 # (the first ticks after a crash see nothing open). --resume/--open default to this box's newest save that is not
-# this start's autosave.
+# this start's autosave; once a session that autosave names no longer runs (a terminal closed under it, no
+# restart), that autosave is the default.
 #
 # <box> is <hostname>-<12 hex of machine-id>: two boxes share hostname and save dir, and by host alone a reboot
 # here brought the other box's sessions back (2026-10-04). Another box's file still resumes when named.
@@ -258,7 +259,9 @@ Usage: flakelab sessions [--start <tool> [dir] [--detach] [-- args...]]
                     that started its window go into a JSON line, and a
                     restore gives them back
   --resume [file]   print the resume commands, one per terminal, from file
-                    (default: this box's newest save, else the live sessions)
+                    (default: this box's newest save, else the live sessions;
+                    this start's own autosave only once a session it names
+                    no longer runs)
   --open [file]     open each of those sessions in its own Windows Terminal
                     tab (WSL only); with tmux on PATH, as a view on a window
                     that outlives the tab. A session still running is not
@@ -1024,6 +1027,28 @@ parse_line() {
 }
 PL_TOOL=""; PL_SID=""; PL_CWD=""; PL_GROUP=""; PL_PROFILE=""; PL_MODEL=""; PL_EFFORT=""; PL_CALLER=""
 
+# Whether every session an autosave names still runs. A line that cannot be read counts as
+# running, so a damaged file is passed over as before. ROWS and TAB_ROWS are left as found.
+autosave_all_running() {
+  local file="$1" line row tool p age sid cwd wid wname group profile
+  local -A live=()
+  local -a rows=("${ROWS[@]}") tab_rows=("${TAB_ROWS[@]}")
+  ROWS=()
+  gather 2>/dev/null
+  for row in "${ROWS[@]}"; do
+    IFS="$US" read -r tool p age sid cwd wid wname group profile <<<"$row"
+    [[ -n "$sid" ]] && live[${tool}${US}${sid}]=1
+  done
+  ROWS=("${rows[@]}"); TAB_ROWS=("${tab_rows[@]}")
+  [[ -r "$file" ]] || return 0
+  while IFS= read -r line; do
+    [[ "$line" == \#* || -z "$line" ]] && continue
+    parse_line "$line" || continue
+    (( ${+live[${PL_TOOL}${US}${PL_SID}]} )) || return 1
+  done < "$file"
+  return 0
+}
+
 # PAIRS: "<tool> US <cwd> US <sid> US <group> US <profile> US <model> US <effort> US <caller>" per
 # session to bring back — from FILE, else the newest save, else the live sessions. Prints the
 # source as a comment.
@@ -1033,11 +1058,13 @@ collect_pairs() {
   if [[ -z "$src" ]]; then
     # This box's newest save; (N) keeps an empty directory from being a glob
     # error. Another box's files, even from the same hostname, name that box's
-    # sessions, and this start's own autosave is the live set: neither is what
-    # a restart here left behind.
+    # sessions, and this start's own autosave is the live set while all of it
+    # runs: neither is what a restart here left behind. Once a session it names
+    # no longer runs, a terminal closed under it without a restart, and this
+    # start's autosave is the record of that (2027-01-01: an older file came back).
     cur="$(boot_id)" || cur=""
     for f in "$(save_dir)"/${BOX}-*.txt(Nom); do
-      [[ -n "$cur" && "${f:t}" == "$(autosave_name "$cur")" ]] && continue
+      [[ -n "$cur" && "${f:t}" == "$(autosave_name "$cur")" ]] && autosave_all_running "$f" && continue
       src="$f"
       break
     done

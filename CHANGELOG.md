@@ -242,6 +242,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Fixed
 
+- `flakelab sessions --open` and `--resume` without a file bring back the sessions a closed terminal took with it. While the system had not restarted they passed over this start's autosave, which held those sessions, and reopened an older save instead. The autosave is now the default once a session it names no longer runs.
 - `flakelab sessions --autosave` keeps the crash record when a WSL distro restarts while WSL's VM stays up. The restarted distro has the same kernel boot id, so its first autosave replaced the record of the sessions the crash had ended, and `--open` fell back to an older save. The autosave is now named after the boot id and PID 1's start time.
 - Backup and state sync avoid rescanning large transcripts after a clean append. The shared prefix must match byte for byte and the overlapping tail must pass the secret gate unchanged. A redaction triggers a full scan.
 - `flakelab sessions` no longer reads a Claude lane as working after Claude Code compacted it while it was idle (its idle compaction, `idleCompaction` in `settings.json`, about an hour after the last turn). The compaction writes its summary as a user record with no reply after it, which read as an open turn: `--close` and `--compact` refused the lane with "is working" and `--wait` never returned, until the lane got another message. The summary is no longer taken for a turn, so the turn before it decides, as it does for a compaction in the middle of a turn.

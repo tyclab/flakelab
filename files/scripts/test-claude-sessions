@@ -755,6 +755,16 @@ run --autosave
 check "what the crash left is not rewritten" "$(grep -vc '^#' "${AUTO_S1}")" "3"
 run --resume
 contains "--resume takes what the crash left, not the restarted system's snapshot" "${OUT}" "# from ${AUTO_S1}"
+# A terminal closed under two sessions and nothing restarted: this start's own
+# snapshot is the record of them, not the file an earlier start left.
+AUTO_S2="${SAVES}/${BOX}-autosave-cccccccc1111-9001.txt"
+FAKE_PGREP_ONLY=500 with_stopped 100 200 400 -- run --resume
+contains "sessions gone without a restart come back from this start's snapshot" "${OUT}" "# from ${AUTO_S2}"
+contains "the snapshot names the session that is gone" "${OUT}" "claude --resume ${SID_A}"
+FAKE_PGREP_NONE=1 with_stopped 100 200 400 500 -- run --resume
+contains "so do all of them gone at once" "${OUT}" "# from ${AUTO_S2}"
+run --resume
+contains "with all of them running again the earlier start's file is the source" "${OUT}" "# from ${AUTO_S1}"
 print -r -- "1 (init) S 0 1" > "${FLAKELAB_INIT_STAT}"
 run --autosave
 check "a start time that cannot be read leaves the boot id alone" "${ERR}" ""
