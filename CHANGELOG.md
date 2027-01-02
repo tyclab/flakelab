@@ -243,6 +243,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Fixed
 
+- `flakelab sessions --start agy --prompt` with `agy.remoteControl` types the first prompt only once agy has listed the tools of its configured MCP servers (their schema files under `~/.gemini/antigravity-cli/mcp/<server>/` are newer than that agy), or 20 seconds after its box was ready. agy declares a turn's MCP tools at the turn's start and connects its servers after its box is ready, so a prompt typed at once ran its whole first turn without them (measured on agy 1.6.7: a server's 582 tools listed 4.0 s after the start, the prompt typed at 4.4 s).
 - `flakelab sessions --open` and `--resume` without a file bring back the sessions a closed terminal took with it. While the system had not restarted they passed over this start's autosave, which held those sessions, and reopened an older save instead. The autosave is now the default once a session it names no longer runs.
 - `flakelab sessions --autosave` keeps the crash record when a WSL distro restarts while WSL's VM stays up. The restarted distro has the same kernel boot id, so its first autosave replaced the record of the sessions the crash had ended, and `--open` fell back to an older save. The autosave is now named after the boot id and PID 1's start time.
 - Backup and state sync avoid rescanning large transcripts after a clean append. The shared prefix must match byte for byte and the overlapping tail must pass the secret gate unchanged. A redaction triggers a full scan.

@@ -819,9 +819,57 @@ def tmux_compact(target):
     return {"session": lane.get("session"), "window": lane["window"], "compacting": True}
 
 
+# agy-workaround (no upstream issue yet): agy declares a turn's MCP tools when the turn starts and
+# connects its MCP servers after its box is ready, so a first prompt typed into the fresh box runs
+# its whole turn without them, also a minute in (measured on 1.6.7, 2027-01-02: a server's 582 tools
+# listed 4.0 s after the start, the brief typed at 4.4 s, the turn had neither the server's tool list
+# nor its eager tools; typed 25 s in, it had both). agy writes a server's schema files under
+# <cli dir>/mcp/<server>/ when that server has connected, so the brief waits until every configured
+# server's files are newer than this agy, MCP_WAIT seconds at most: a server that stays down does
+# not hold a lane back. Change back when agy adds its servers' tools to a running turn or holds the
+# first input until they are listed. The env name is the suites' seam.
+MCP_WAIT = float(os.environ.get("FLAKELAB_AGY_MCP_WAIT", "20"))
+
+
+def mcp_servers(home=None):
+    """The MCP servers of agy's own config that are not switched off."""
+    try:
+        servers = json.loads(((home or session_map.home_dir()) / ".gemini/config/mcp_config.json").read_text())
+        servers = servers.get("mcpServers")
+    except (OSError, ValueError, AttributeError):
+        return []
+    if not isinstance(servers, dict):
+        return []
+    return [name for name, entry in servers.items() if isinstance(entry, dict) and not entry.get("disabled")]
+
+
+def born(start):
+    """The second, as file times count, at which a process with this start (clock ticks since boot)
+    began; None where the boot time cannot be read."""
+    boot = session_map.boot_time(session_map.Procs())
+    return None if boot is None else boot + start / os.sysconf("SC_CLK_TCK")
+
+
+def mcp_ready(start, home=None):
+    """Whether the agy that began at start has listed the tools of every configured MCP server: each
+    server's schema folder holds a file written since. True where that cannot be told."""
+    since = born(start)
+    if since is None:
+        return True
+    for name in mcp_servers(home):
+        try:
+            newest = max((entry.stat().st_mtime for entry in (cli_dir(home) / "mcp" / name).iterdir()), default=0)
+        except OSError:
+            newest = 0
+        if newest < since:
+            return False
+    return True
+
+
 def tmux_brief(window, text, seconds, expect):
     """The first prompt of a lane started with Remote Control, which agy takes as its first input
-    and holds a conversation for (REMOTE_FLAG): typed once, once that agy waits in its empty box.
+    and holds a conversation for (REMOTE_FLAG): typed once, once that agy waits in its empty box
+    and has its MCP servers' tools (mcp_ready), or MCP_WAIT seconds after the box was first empty.
 
     expect: (pid, start, conversation) of the agy the start saw name its conversation. The prompt
     goes only to that process holding that conversation itself, checked at every look while it
@@ -830,6 +878,7 @@ def tmux_brief(window, text, seconds, expect):
     no_slash(text)
     pid, start, session = expect
     deadline = time.monotonic() + seconds
+    tools = None
     while True:
         lane = tmux_lane(window)
         if lane is None:
@@ -839,8 +888,10 @@ def tmux_brief(window, text, seconds, expect):
                           "its first prompt was not typed")
         state = tmux_state(lane)
         if state == "idle":
-            break
-        if state not in ("starting", "working") or time.monotonic() >= deadline:
+            tools = time.monotonic() + MCP_WAIT if tools is None else tools
+            if mcp_ready(start) or time.monotonic() >= tools:
+                break
+        elif state not in ("starting", "working") or time.monotonic() >= deadline:
             raise Refusal(f"the agy in {window} is {state} and did not wait for input within {seconds:g} s; "
                           "its first prompt was not typed")
         time.sleep(0.25)
