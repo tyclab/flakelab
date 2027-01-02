@@ -283,17 +283,19 @@ rules and the measured behaviour the code does not show.
   `gitcleaner --repo <clone> --worktree <absolute-path> --json`, then repeat the
   selection with `--yes`. Read the plan's `ignored` list first: the removal
   deletes those gitignored files without asking.
-- A branch whose every commit has its change on the default branch under
-  another commit, rebased or cherry-picked there, is a candidate with the
-  reason `every change is on <default>`, pushed or not:
-  `git cherry origin/<default> <branch>` marks each commit with `-`. A merge
-  commit in the branch keeps it out, and so does a checkout on it unless its
-  remote branch is gone.
+- A branch without a server branch of its name whose every commit was picked
+  into the default branch's history (rebased or cherry-picked there) is a
+  candidate with the reason `every commit picked into <default>`.
+  `git cherry origin/<default> <branch>` marks each commit with `-`, and the
+  tool also checks that each pick is exact: the same edit in another place gets
+  the same mark and does not count. A merge commit or an empty commit in the
+  branch keeps it out, and so does a checkout on it unless its remote branch is
+  gone. A pick the default branch reverted later still counts.
 - A branch listed under `branches` with the action `held` is not a candidate:
   its remote branch is gone, its request merged at another commit than its tip
   and that comparison does not vouch for it. Before deleting it by hand, read
   the commits `git cherry -v origin/<default> <branch>` marks with `+`: the
-  default branch lacks their change. `--only` refuses it.
+  default branch has no pick of them. `--only` refuses it.
 - `gitcleaner` exits 0 when nothing is left in its selection and 1 when stale
   items or held-back branches are left. Under `--only` the selection is the named branches, so 0 says
   those went, not that the repository is clean.
