@@ -6,10 +6,12 @@ set -uo pipefail
 # gitcleaner — retire local branches and worktrees whose work has landed
 #
 # Per repo: fast-forward strictly-behind branches, prune worktree entries whose directory is gone, delete the server
-# branches finished MRs/PRs left behind, delete branches merged into the default, and gone-upstream branches whose
-# forge MR/PR merged (squash case, -d refuses) or closed on that tip.
-# Never touched: the default branch, an open MR/PR's branch, unpushed commits. A checkout (HEAD or a worktree) on a
-# landed branch is reported as parked and moved off it only when asked, or under --unpark --yes.
+# branches finished MRs/PRs left behind, delete branches merged into the default, branches without a server branch
+# whose every commit was picked into the default's history (rebased or cherry-picked), and gone-upstream branches
+# whose forge MR/PR merged (squash case, -d refuses) or closed on that tip.
+# Never touched: the default branch, an open MR/PR's branch, a commit neither the default branch's history nor a
+# finished MR/PR holds. A checkout (HEAD or a worktree) on a landed branch is reported as parked and moved off it only when
+# asked, or under --unpark --yes.
 # Asks per branch at a terminal; without one it only reports unless --yes. Each delete prints its SHA (undo:
 # `git branch <name> <sha>`). Agents plan with --json, then act with `--only <branch> --yes`; a non-candidate name fails.
 #
@@ -57,6 +59,15 @@ branches whose remote branch was pruned AND whose MR/PR the forge reports as
 merged — the squash-merge case, where `git branch -d` refuses because the
 commits are not ancestors of anything.
 
+A branch whose every commit was picked into the default branch's history goes
+too when the server has no branch of its name: it was rebased or cherry-picked
+there. `git cherry origin/<default> <branch>` marks each such commit with -,
+and each must also be exactly what picking it there gives: the same edit in
+another place gets the same mark and is another change. A merge commit or an
+empty commit in the branch keeps it, and so does a change made again after its
+pick landed: a commit there counts for one commit here. A pick the default
+branch reverted later still counts, as the commit of a merged branch does.
+
 It also deletes branches on the server that a finished MR/PR left behind. A
 forge deletes a source branch only for a merge it performs itself with that
 setting on, so a setting that was off, a stacked MR merged inside another, and
@@ -79,16 +90,16 @@ branch goes in the same run, and so does any local branch whose remote is gone
 and whose tip an MR/PR closed on: the forge keeps those commits under the MR/PR.
 
 Never touched: the default branch, a branch with an open MR/PR, and a branch
-holding commits the remote has never seen. A repo without origin/HEAD is
-skipped rather than guessed at.
+with a commit that neither the default branch's history nor a finished MR/PR
+holds. A repo without origin/HEAD is skipped rather than guessed at.
 
 A branch whose remote branch is gone and whose MR/PR merged at another commit
-than its tip is named as held back, with that commit: the request was rebased
-or amended on the server before it merged, or the branch was committed to
-since. Only a comparison tells the two apart (`git cherry -v origin/<default>
-<branch>` marks with - each commit whose change the default branch has), so it
-stays until you delete it yourself. `--json` lists it under `branches` with the
-action `held`.
+than its tip is named as held back, with that commit, unless that comparison
+vouches for it: the request was amended or squashed on the server before it
+merged, or the branch was committed to since. `git cherry -v origin/<default>
+<branch>` marks with + each commit the default branch has no pick of, and the
+branch stays until you delete it yourself. `--json` lists it under
+`branches` with the action `held`.
 
 A branch that is checked out — HEAD here, or in a linked worktree — is reported
 as parked when its work landed AND its remote branch was deleted, so a fresh
@@ -420,6 +431,40 @@ clean_selected_worktrees() {
   return 0
 }
 
+# changes_landed <repo> <default> <tip>: every commit of <tip> that origin/<default> lacks was picked into the default
+# branch's history. `git cherry` finds a commit there with the same patch id for each, but a patch id ignores where
+# a hunk sits and all whitespace: the same edit in a repeated block has the same id and is another change. So that
+# commit's tree must also be what picking this one onto that commit's parent gives. A merge commit and an empty
+# commit have no patch id; the count at the end keeps a tip that holds one from being vouched for.
+changes_landed() {
+  local repo="$1" onto="refs/remotes/origin/$2" tip="$3" marks id c t picked total
+  local -i n=0
+  typeset -a same=()
+  typeset -A twins=()
+  marks="$(git -C "${repo}" cherry "${onto}" "${tip}" 2>/dev/null)" || return 1
+  [[ -n "${marks}" && $'\n'"${marks}" != *$'\n+'* ]] || return 1
+  # The default branch's commits whose patch id a commit of the tip has, listed under that id.
+  same=(${(f)"$(git -C "${repo}" rev-list --left-only --cherry-mark --no-merges "${onto}...${tip}" 2>/dev/null)"})
+  same=(${${(M)same:#[=]*}#[=]})
+  (( ${#same} )) || return 1
+  while read -r id c; do twins[${id}]+=" ${c}"; done < <(print -rl -- "${same[@]}" \
+    | git -C "${repo}" diff-tree --stdin -p 2>/dev/null | git -C "${repo}" patch-id --stable 2>/dev/null)
+  while read -r id c; do
+    for t in ${=twins[${id}]-}; do
+      picked="$(git -C "${repo}" merge-tree --write-tree --merge-base="${c}^" "${t}^" "${c}" 2>/dev/null)" || continue
+      [[ "${picked}" == "$(git -C "${repo}" rev-parse --verify -q "${t}^{tree}" 2>/dev/null)" ]] || continue
+      # One commit there vouches for one commit here: a change made again after its pick landed finds none left.
+      twins[${id}]="${twins[${id}]/ ${t}/}"
+      (( n++ ))
+      continue 2
+    done
+    return 1
+  done < <(git -C "${repo}" rev-list --no-merges "${onto}..${tip}" 2>/dev/null \
+    | git -C "${repo}" diff-tree --stdin -p 2>/dev/null | git -C "${repo}" patch-id --stable 2>/dev/null)
+  total="$(git -C "${repo}" rev-list --count "${onto}..${tip}" 2>/dev/null)" || return 1
+  [[ "${n}" == "${total}" ]]
+}
+
 clean_repo() {
   local repo="$1"
   local default_branch head_branch branch upstream_track remote_url forge_line forge project
@@ -429,7 +474,8 @@ clean_repo() {
   local b line sha reason entry merged_other
   # No queryable forge: the ancestor test still stands, the squash case is skipped rather than guessed.
   local -i have_forge=0 rec_open=0
-  typeset -a to_delete_safe=() to_delete_squashed=() to_delete_closed=() pruned_worktrees=() parked=()
+  typeset -a to_delete_safe=() to_delete_landed=() to_delete_squashed=() to_delete_closed=() pruned_worktrees=()
+  typeset -a parked=()
   # Gone upstream, and a request of the name merged at another commit: not a candidate, but named.
   typeset -a held_back=()
   typeset -a remote_left=()
@@ -648,6 +694,10 @@ clean_repo() {
         parked+=("${branch}"$'\t'"merged into ${default_branch}")
         continue
       fi
+      if changes_landed "${repo}" "${default_branch}" "${checked_sha[${branch}]}"; then
+        parked+=("${branch}"$'\t'"every commit picked into ${default_branch}")
+        continue
+      fi
       (( have_forge )) || continue
       gitscan_branch_merged "${forge}" "${project}" "${branch}" \
         "${checked_sha[${branch}]}"
@@ -663,6 +713,15 @@ clean_repo() {
     if git -C "${repo}" merge-base --is-ancestor \
          "${checked_sha[${branch}]}" "refs/remotes/origin/${default_branch}" 2>/dev/null; then
       to_delete_safe+=("${branch}")
+      continue
+    fi
+
+    # Every commit was picked into origin/<default>'s history: nothing is lost. A branch the server still has under
+    # this name is left to the server cleanup, which retires it with its request; without a request it is one
+    # somebody keeps there.
+    if ! git -C "${repo}" show-ref --verify -q "refs/remotes/origin/${branch}" \
+        && changes_landed "${repo}" "${default_branch}" "${checked_sha[${branch}]}"; then
+      to_delete_landed+=("${branch}")
       continue
     fi
 
@@ -692,9 +751,12 @@ clean_repo() {
 
   # --only narrows deletions only: a stale worktree entry has nothing to lose, and pruning it unblocks the branch.
   if (( ${#ONLY[@]} > 0 )); then
-    typeset -a keep_safe=() keep_squashed=() keep_closed=()
+    typeset -a keep_safe=() keep_landed=() keep_squashed=() keep_closed=()
     for branch in "${to_delete_safe[@]}"; do
       (( ${ONLY[(Ie)${branch}]} )) && { keep_safe+=("${branch}"); ONLY_MATCHED+=("${branch}") }
+    done
+    for branch in "${to_delete_landed[@]}"; do
+      (( ${ONLY[(Ie)${branch}]} )) && { keep_landed+=("${branch}"); ONLY_MATCHED+=("${branch}") }
     done
     for branch in "${to_delete_squashed[@]}"; do
       (( ${ONLY[(Ie)${branch}]} )) && { keep_squashed+=("${branch}"); ONLY_MATCHED+=("${branch}") }
@@ -703,6 +765,7 @@ clean_repo() {
       (( ${ONLY[(Ie)${branch}]} )) && { keep_closed+=("${branch}"); ONLY_MATCHED+=("${branch}") }
     done
     to_delete_safe=("${keep_safe[@]}")
+    to_delete_landed=("${keep_landed[@]}")
     to_delete_squashed=("${keep_squashed[@]}")
     to_delete_closed=("${keep_closed[@]}")
     typeset -a keep_parked=()
@@ -725,7 +788,7 @@ clean_repo() {
     held_back=("${keep_held[@]}")
   fi
 
-  (( ${#to_delete_safe[@]} + ${#to_delete_squashed[@]} + ${#to_delete_closed[@]}
+  (( ${#to_delete_safe[@]} + ${#to_delete_landed[@]} + ${#to_delete_squashed[@]} + ${#to_delete_closed[@]}
      + ${#pruned_worktrees[@]} + ${#parked[@]} + ${#held_back[@]} == 0 )) && return 0
 
   open_record
@@ -781,6 +844,27 @@ clean_repo() {
     if confirm "delete ${b} (${reason})?"; then
       # -D: ancestry vs origin/<default> is already proved above; -d re-judges
       # against HEAD and refuses when the checkout is parked on an older branch.
+      delete_branch "${b}" -D "${reason}"
+    else
+      (( KEPT_BRANCHES++ ))
+      rec_line BRANCH "${b}" "${reason}" \
+        "$(git -C "${repo}" rev-parse --short "refs/heads/${b}" 2>/dev/null)" kept
+      (( QUIT_ALL )) || say "  ${C_DIM}kept${C_RESET} ${b}"
+    fi
+  done
+
+  for b in "${to_delete_landed[@]}"; do
+    (( QUIT_ALL )) && break
+    (( FOUND_BRANCHES++ ))
+    reason="every commit picked into ${default_branch}"
+    if [[ "${MODE}" == report ]]; then
+      say "  ${C_YELLOW}stale${C_RESET} ${b} ${C_DIM}(${reason})${C_RESET}"
+      rec_line BRANCH "${b}" "${reason}" \
+        "$(git -C "${repo}" rev-parse --short "refs/heads/${b}" 2>/dev/null)" reported
+      continue
+    fi
+    # -D: the commits are not ancestors, so -d refuses. The default branch's history holds each as a pick.
+    if confirm "delete ${b} (${reason})?"; then
       delete_branch "${b}" -D "${reason}"
     else
       (( KEPT_BRANCHES++ ))
@@ -931,9 +1015,9 @@ clean_repo() {
     fi
   done
 
-  # Never asked about and never deleted: which of "rebased on the server before the merge" and "committed to
-  # since" it is, only a comparison of the commits says. Said, since a branch that stays without a word reads
-  # as one this run never looked at.
+  # Never asked about and never deleted: changes_landed did not vouch for it, so the request was amended or
+  # squashed on the server before the merge, or the branch was committed to since. Said, since a branch that
+  # stays without a word reads as one this run never looked at.
   local other
   for line in "${held_back[@]}"; do
     (( QUIT_ALL )) && break
