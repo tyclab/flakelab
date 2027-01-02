@@ -283,9 +283,10 @@ rules and the measured behaviour the code does not show.
   `gitcleaner --repo <clone> --worktree <absolute-path> --json`, then repeat the
   selection with `--yes`. Read the plan's `ignored` list first: the removal
   deletes those gitignored files without asking.
-- A branch without a server branch of its name whose every commit was picked
-  into the default branch's history (rebased or cherry-picked there) is a
-  candidate with the reason `every commit picked into <default>`.
+- A branch whose every commit was picked into the default branch's history
+  (rebased or cherry-picked there) is a candidate with the reason
+  `every commit picked into <default>`, unless the server still has it: under
+  its name, or as the upstream it tracks, the default branch aside.
   `git cherry origin/<default> <branch>` marks each commit with `-`, and the
   tool also checks that each pick is exact: the same edit in another place gets
   the same mark and does not count, and a commit there counts for one commit
