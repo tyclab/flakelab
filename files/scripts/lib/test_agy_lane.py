@@ -878,6 +878,73 @@ class Typing(Tmux):
             self.brief()
         paste.assert_not_called()
 
+    def servers(self, text='{"mcpServers": {"hub": {"command": "x"}, "off": {"command": "x", "disabled": true}}}'):
+        config = self.home / ".gemini/config/mcp_config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(text)
+
+    def listed(self, server, at):
+        """agy's schema file of a server, as written at this second."""
+        path = self.cli / "mcp" / server / "tool.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+        os.utime(path, (at, at))
+
+    def test_mcp_tools_are_listed_once_every_server_has_a_file_newer_than_the_agy(self):
+        began = agy_lane.born(8000)
+        self.assertEqual(began, 1796000000 + 8000 / os.sysconf("SC_CLK_TCK"))
+        self.assertTrue(agy_lane.mcp_ready(8000), "no config names a server")
+        self.servers()
+        self.assertEqual(agy_lane.mcp_servers(), ["hub"])
+        self.assertFalse(agy_lane.mcp_ready(8000), "a server without a schema folder")
+        self.listed("hub", began - 60)
+        self.assertFalse(agy_lane.mcp_ready(8000), "the files of an earlier agy")
+        self.listed("off", began + 5)
+        self.assertFalse(agy_lane.mcp_ready(8000), "another server's files")
+        self.listed("hub", began + 4)
+        self.assertTrue(agy_lane.mcp_ready(8000))
+        for broken in ("not json", "[]", '{"mcpServers": []}'):
+            with self.subTest(config=broken):
+                self.servers(broken)
+                self.assertEqual(agy_lane.mcp_servers(), [])
+                self.assertTrue(agy_lane.mcp_ready(8000))
+        self.servers()
+        self.listed("hub", began - 60)
+        (self.proc.root / "stat").unlink()
+        self.assertTrue(agy_lane.mcp_ready(8000), "no boot time to compare with: the prompt is not held back")
+
+    def test_the_first_prompt_waits_at_the_empty_box_until_agy_has_listed_its_mcp_tools(self):
+        began = agy_lane.born(8000)
+        self.servers()
+        self.listed("hub", began - 60)
+        looks = []
+
+        def connects(_):  # the hub's tools arrive while the brief waits
+            looks.append(1)
+            if len(looks) == 3:
+                self.listed("hub", began + 4)
+
+        with patch.object(agy_lane, "MCP_WAIT", 600):
+            result, pasted, sent = self.typed(self.brief, EMPTY, EMPTY, EMPTY, EMPTY, self.shown("first ✓"),
+                                              during=connects)
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual((pasted, sent), (["first ✓"], [("Enter",)]))
+        self.assertGreaterEqual(len(looks), 3, "it looked again until the tools were listed")
+
+    def test_a_server_that_stays_down_holds_the_first_prompt_back_only_for_its_limit(self):
+        self.servers()
+        self.listed("hub", agy_lane.born(8000) - 60)
+        waits = []
+        clock = iter(range(0, 5000, 5))
+        with patch.object(agy_lane, "MCP_WAIT", 12), \
+                patch.object(agy_lane.time, "monotonic", side_effect=lambda: next(clock)):
+            # Looks at 10 s and 15 s find no tools; the one at 20 s is past the limit set at 5 s.
+            result, pasted, sent = self.typed(self.brief, EMPTY, EMPTY, EMPTY, self.shown("first ✓"),
+                                              during=waits.append)
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual((pasted, sent), (["first ✓"], [("Enter",)]))
+        self.assertGreaterEqual(len(waits), 2, "it waited before typing")
+
     def test_a_slash_command_is_never_a_first_prompt(self):
         result, pasted, sent = self.typed(lambda: self.brief(text="/compact"), EMPTY)
         self.assertIsInstance(result, Refusal)
