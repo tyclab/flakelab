@@ -6,7 +6,7 @@ set -uo pipefail
 # gitcleaner — retire local branches and worktrees whose work has landed
 #
 # Per repo: fast-forward strictly-behind branches, prune worktree entries whose directory is gone, delete the server
-# branches finished MRs/PRs left behind, delete branches merged into the default, branches without a server branch
+# branches finished MRs/PRs left behind, delete branches merged into the default, branches the server does not have
 # whose every commit was picked into the default's history (rebased or cherry-picked), and gone-upstream branches
 # whose forge MR/PR merged (squash case, -d refuses) or closed on that tip.
 # Never touched: the default branch, an open MR/PR's branch, a commit neither the default branch's history nor a
@@ -60,8 +60,9 @@ merged — the squash-merge case, where `git branch -d` refuses because the
 commits are not ancestors of anything.
 
 A branch whose every commit was picked into the default branch's history goes
-too when the server has no branch of its name: it was rebased or cherry-picked
-there. `git cherry origin/<default> <branch>` marks each such commit with -,
+too when the server has no branch of its name and none that it tracks, the
+default branch aside: it was rebased or cherry-picked there.
+`git cherry origin/<default> <branch>` marks each such commit with -,
 and each must also be exactly what picking it there gives: the same edit in
 another place gets the same mark and is another change. A merge commit or an
 empty commit in the branch keeps it, and so does a change made again after its
@@ -465,6 +466,16 @@ changes_landed() {
   [[ "${n}" == "${total}" ]]
 }
 
+# on_server <repo> <default> <branch>: the server still has this branch, under its own name or as the upstream it
+# tracks. The default branch as upstream is not that: a branch started from origin/<default> tracks it.
+on_server() {
+  local repo="$1" default="refs/remotes/origin/$2" branch="$3" upstream
+  git -C "${repo}" show-ref --verify -q "refs/remotes/origin/${branch}" && return 0
+  upstream="$(git -C "${repo}" for-each-ref --format='%(upstream)' "refs/heads/${branch}" 2>/dev/null)"
+  [[ "${upstream}" == refs/remotes/* && "${upstream}" != "${default}" ]] \
+    && git -C "${repo}" show-ref --verify -q "${upstream}"
+}
+
 clean_repo() {
   local repo="$1"
   local default_branch head_branch branch upstream_track remote_url forge_line forge project
@@ -716,10 +727,10 @@ clean_repo() {
       continue
     fi
 
-    # Every commit was picked into origin/<default>'s history: nothing is lost. A branch the server still has under
-    # this name is left to the server cleanup, which retires it with its request; without a request it is one
-    # somebody keeps there.
-    if ! git -C "${repo}" show-ref --verify -q "refs/remotes/origin/${branch}" \
+    # Every commit was picked into origin/<default>'s history: nothing is lost. A branch the server still has is
+    # left to the server cleanup, which retires it with its request; without a request it is one somebody keeps
+    # there.
+    if ! on_server "${repo}" "${default_branch}" "${branch}" \
         && changes_landed "${repo}" "${default_branch}" "${checked_sha[${branch}]}"; then
       to_delete_landed+=("${branch}")
       continue
