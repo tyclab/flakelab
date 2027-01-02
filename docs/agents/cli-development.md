@@ -283,10 +283,17 @@ rules and the measured behaviour the code does not show.
   `gitcleaner --repo <clone> --worktree <absolute-path> --json`, then repeat the
   selection with `--yes`. Read the plan's `ignored` list first: the removal
   deletes those gitignored files without asking.
+- A branch whose every commit has its change on the default branch under
+  another commit, rebased or cherry-picked there, is a candidate with the
+  reason `every change is on <default>`, pushed or not:
+  `git cherry origin/<default> <branch>` marks each commit with `-`. A merge
+  commit in the branch keeps it out, and so does a checkout on it unless its
+  remote branch is gone.
 - A branch listed under `branches` with the action `held` is not a candidate:
-  its remote branch is gone and its request merged at another commit than its
-  tip. Compare with `git cherry -v origin/<default> <branch>` before deleting it
-  by hand; `--only` refuses it.
+  its remote branch is gone, its request merged at another commit than its tip
+  and that comparison does not vouch for it. Before deleting it by hand, read
+  the commits `git cherry -v origin/<default> <branch>` marks with `+`: the
+  default branch lacks their change. `--only` refuses it.
 - `gitcleaner` exits 0 when nothing is left in its selection and 1 when stale
   items or held-back branches are left. Under `--only` the selection is the named branches, so 0 says
   those went, not that the repository is clean.
