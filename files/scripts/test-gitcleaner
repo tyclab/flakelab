@@ -653,6 +653,7 @@ print -r -- "── commits picked into the default branch ───────
 # remote branch and its request merged at another commit; `reverted` was picked and main reverted the pick.
 # Not vouched for: `half` holds a commit main has no pick of, `merge-carries` a merge commit with a change of its
 # own, `stanza` the edit main made in the other of two identical blocks (same patch id, another change),
+# `again` a change made once more after its pick and its undoing landed (one pick on main, two commits here),
 # `on-server` still has its branch on the server, `picked-out` is checked out and was never pushed.
 build_fixture landed; R="${FIXTURE_ROOTS}/repo"; ROOTS="${FIXTURE_ROOTS}"
 SEED="${BASE}/landed/seed"
@@ -665,8 +666,9 @@ seed_blocks() {
   done > "${SEED}/blocks"
   git -C "${SEED}" add -A; git -C "${SEED}" commit -qm "blocks $1 $2"
 }
+seed_ver() { print -r -- "$1" > "${SEED}/ver"; git -C "${SEED}" add -A; git -C "${SEED}" commit -qm "ver $1" }
 {
-git -C "${SEED}" checkout -q main; seed_blocks 100m 100m
+git -C "${SEED}" checkout -q main; seed_blocks 100m 100m; seed_ver 1
 git -C "${SEED}" checkout -qb picked main; seed_commit p1; seed_commit p2
 git -C "${SEED}" checkout -qb half main; seed_commit h1; seed_commit h2
 git -C "${SEED}" checkout -qb side main; seed_commit sd
@@ -674,33 +676,34 @@ git -C "${SEED}" checkout -qb merge-carries main; seed_commit c1
 git -C "${SEED}" merge -q --no-ff -m 'merge side' side
 seed_commit own; git -C "${SEED}" reset -q --soft HEAD~1; git -C "${SEED}" commit -q --amend -m 'merge side'
 git -C "${SEED}" checkout -qb stanza main; seed_blocks 100m 500m
+git -C "${SEED}" checkout -qb again main; seed_ver 2; seed_ver 1; seed_ver 2
 git -C "${SEED}" checkout -qb reverted main; seed_commit rv
 git -C "${SEED}" checkout -qb on-server main; seed_commit sv; git -C "${SEED}" push -q origin on-server
 # main moves on first: a pick onto the commit it was made on is the same commit again, an ancestor.
 git -C "${SEED}" checkout -q main; seed_commit moved
-git -C "${SEED}" cherry-pick picked~1 picked half~1 merge-carries^1 side squashed reverted on-server
+git -C "${SEED}" cherry-pick picked~1 picked half~1 merge-carries^1 side squashed again~2 again~1 reverted on-server
 git -C "${SEED}" revert --no-edit HEAD~1
 seed_blocks 500m 100m
 git -C "${SEED}" push -q origin main
 git -C "${R}" fetch -q origin
 git -C "${R}" fetch -q "${SEED}" picked:picked picked:picked-out half:half merge-carries:merge-carries \
-  stanza:stanza reverted:reverted
+  stanza:stanza again:again reverted:reverted
 git -C "${R}" branch --track on-server origin/on-server
 git -C "${R}" worktree add -q "${BASE}/landed/out" picked-out
 } >"${BASE}/landed/landed.log" 2>&1
 export GITCLEANER_MERGED_SHA="$(git -C "${SEED}" rev-parse main)"
 marks_of() { git -C "${R}" cherry origin/main "$1" | cut -c1 | tr -d '\n' }
-# `git cherry` alone would pass each of these three: what keeps them is the rest of the rule.
+# `git cherry` alone would pass each of these four: what keeps them is the rest of the rule.
 check "the fixture: git cherry finds a counterpart for every commit of the branches that stay" \
-  "$(marks_of stanza) $(marks_of on-server) $(marks_of merge-carries) $(git -C "${R}" rev-list --count --merges origin/main..merge-carries)" \
-  "- - -- 1"
+  "$(marks_of stanza) $(marks_of again) $(marks_of on-server) $(marks_of merge-carries) $(git -C "${R}" rev-list --count --merges origin/main..merge-carries)" \
+  "- --- - -- 1"
 PICKED="$(git -C "${R}" rev-parse --short picked)"
 OUT="$(zsh "${CLEANER}" --repo "${R}" --dry-run --json < /dev/null 2>/dev/null)"
 check "a never-pushed branch, a rebased one and a pick reverted later are candidates, the rest is not" \
   "$(print -r -- "${OUT}" | jq -c '[.repos[0].branches[] | select(.reason == "every commit picked into main") | "\(.name) \(.action)"] | sort')" \
   '["picked reported","reverted reported","squashed reported"]'
 check "the branches that stay are not named at all, and a never-pushed checkout is not parked" \
-  "$(print -r -- "${OUT}" | jq -c '[.repos[0] | (.branches[], .parked[]) | select(.name | IN("half", "merge-carries", "stanza", "on-server", "picked-out"))] | length')" "0"
+  "$(print -r -- "${OUT}" | jq -c '[.repos[0] | (.branches[], .parked[]) | select(.name | IN("half", "merge-carries", "stanza", "again", "on-server", "picked-out"))] | length')" "0"
 check "the rebased branch is no longer held back" "$(print -r -- "${OUT}" | jq .held)" "0"
 git -C "${R}" worktree add -q "${BASE}/landed/parked" squashed >/dev/null 2>&1
 OUT="$(zsh "${CLEANER}" --repo "${R}" --dry-run --json < /dev/null 2>/dev/null)"
@@ -717,7 +720,7 @@ check "both go when named" "${RC}" "0"
 check "and the row carries the commit to restore from" \
   "$(print -r -- "${OUT}" | jq -r '.repos[0].branches[] | select(.name == "picked") | "\(.action) \(.sha)"')" "deleted ${PICKED}"
 check "nothing else went" "$(branches_of "${ROOTS}")" \
-  "abandoned half in-review local-only main merge-carries merged-branch on-server picked-out reverted stanza wt-branch "
+  "abandoned again half in-review local-only main merge-carries merged-branch on-server picked-out reverted stanza wt-branch "
 
 print -r -- "── a commit during the forge query invalidates its proof ───────────"
 cat > "${BASE}/bin/advance-tip" <<'STUB'

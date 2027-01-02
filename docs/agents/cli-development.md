@@ -288,9 +288,10 @@ rules and the measured behaviour the code does not show.
   candidate with the reason `every commit picked into <default>`.
   `git cherry origin/<default> <branch>` marks each commit with `-`, and the
   tool also checks that each pick is exact: the same edit in another place gets
-  the same mark and does not count. A merge commit or an empty commit in the
-  branch keeps it out, and so does a checkout on it unless its remote branch is
-  gone. A pick the default branch reverted later still counts.
+  the same mark and does not count, and a commit there counts for one commit
+  of the branch. A merge commit or an empty commit in the branch keeps it out,
+  and so does a checkout on it unless its remote branch is gone. A pick the
+  default branch reverted later still counts.
 - A branch listed under `branches` with the action `held` is not a candidate:
   its remote branch is gone, its request merged at another commit than its tip
   and that comparison does not vouch for it. Before deleting it by hand, read

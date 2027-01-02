@@ -64,8 +64,9 @@ too when the server has no branch of its name: it was rebased or cherry-picked
 there. `git cherry origin/<default> <branch>` marks each such commit with -,
 and each must also be exactly what picking it there gives: the same edit in
 another place gets the same mark and is another change. A merge commit or an
-empty commit in the branch keeps it. A pick the default branch reverted later
-still counts, as the commit of a merged branch does.
+empty commit in the branch keeps it, and so does a change made again after its
+pick landed: a commit there counts for one commit here. A pick the default
+branch reverted later still counts, as the commit of a merged branch does.
 
 It also deletes branches on the server that a finished MR/PR left behind. A
 forge deletes a source branch only for a merge it performs itself with that
@@ -436,26 +437,30 @@ clean_selected_worktrees() {
 # commit's tree must also be what picking this one onto that commit's parent gives. A merge commit and an empty
 # commit have no patch id; the count at the end keeps a tip that holds one from being vouched for.
 changes_landed() {
-  local repo="$1" onto="refs/remotes/origin/$2" tip="$3" marks id c picked total
+  local repo="$1" onto="refs/remotes/origin/$2" tip="$3" marks id c t picked total
   local -i n=0
   typeset -a same=()
-  typeset -A twin=()
+  typeset -A twins=()
   marks="$(git -C "${repo}" cherry "${onto}" "${tip}" 2>/dev/null)" || return 1
   [[ -n "${marks}" && $'\n'"${marks}" != *$'\n+'* ]] || return 1
-  # The default branch's commits whose patch id a commit of the tip has, keyed by that id.
+  # The default branch's commits whose patch id a commit of the tip has, listed under that id.
   same=(${(f)"$(git -C "${repo}" rev-list --left-only --cherry-mark --no-merges "${onto}...${tip}" 2>/dev/null)"})
   same=(${${(M)same:#[=]*}#[=]})
   (( ${#same} )) || return 1
-  while read -r id c; do twin[${id}]="${c}"; done \
-    < <(print -rl -- "${same[@]}" | git -C "${repo}" diff-tree --stdin -p 2>/dev/null | git patch-id --stable)
+  while read -r id c; do twins[${id}]+=" ${c}"; done < <(print -rl -- "${same[@]}" \
+    | git -C "${repo}" diff-tree --stdin -p 2>/dev/null | git -C "${repo}" patch-id --stable 2>/dev/null)
   while read -r id c; do
-    (( ${+twin[${id}]} )) || return 1
-    picked="$(git -C "${repo}" merge-tree --write-tree --merge-base="${c}^" "${twin[${id}]}^" "${c}" 2>/dev/null)" \
-      || return 1
-    [[ "${picked}" == "$(git -C "${repo}" rev-parse --verify -q "${twin[${id}]}^{tree}" 2>/dev/null)" ]] || return 1
-    (( n++ ))
+    for t in ${=twins[${id}]-}; do
+      picked="$(git -C "${repo}" merge-tree --write-tree --merge-base="${c}^" "${t}^" "${c}" 2>/dev/null)" || continue
+      [[ "${picked}" == "$(git -C "${repo}" rev-parse --verify -q "${t}^{tree}" 2>/dev/null)" ]] || continue
+      # One commit there vouches for one commit here: a change made again after its pick landed finds none left.
+      twins[${id}]="${twins[${id}]/ ${t}/}"
+      (( n++ ))
+      continue 2
+    done
+    return 1
   done < <(git -C "${repo}" rev-list --no-merges "${onto}..${tip}" 2>/dev/null \
-    | git -C "${repo}" diff-tree --stdin -p 2>/dev/null | git patch-id --stable)
+    | git -C "${repo}" diff-tree --stdin -p 2>/dev/null | git -C "${repo}" patch-id --stable 2>/dev/null)
   total="$(git -C "${repo}" rev-list --count "${onto}..${tip}" 2>/dev/null)" || return 1
   [[ "${n}" == "${total}" ]]
 }
@@ -712,8 +717,8 @@ clean_repo() {
     fi
 
     # Every commit was picked into origin/<default>'s history: nothing is lost. A branch the server still has under
-    # this name is left to the server cleanup, which retires it with its request; one without a request there is
-    # kept on purpose, a release branch of picks for one.
+    # this name is left to the server cleanup, which retires it with its request; without a request it is one
+    # somebody keeps there.
     if ! git -C "${repo}" show-ref --verify -q "refs/remotes/origin/${branch}" \
         && changes_landed "${repo}" "${default_branch}" "${checked_sha[${branch}]}"; then
       to_delete_landed+=("${branch}")
